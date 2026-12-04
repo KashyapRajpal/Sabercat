@@ -65,7 +65,7 @@ them:
 
 | Dependency | Source | Used by |
 |------------|--------|---------|
-| GLFW 3.4 | Fetched only if no system `glfw3` is found | Viewer and Studio |
+| GLFW 3.4 | Fetched only if no system `glfw3` is found, and only when the apps, examples or tests are built. A library-only build (`sabercat_c` alone) does not fetch it | Viewer, Studio, Compare and the examples |
 | Dear ImGui 1.91.5 | Fetched | Viewer and Studio |
 | GLM 1.0.1 | Installed package or the Vulkan SDK if present, otherwise fetched (pinned) | Library |
 | VMA 3.2.1 | The Vulkan SDK if it ships VMA, otherwise fetched (pinned) | Library |

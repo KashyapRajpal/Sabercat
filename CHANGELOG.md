@@ -4,7 +4,11 @@ All notable changes to Sabercat are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [1.1.1] - 2026-12-03
+
+### Fixed
+
+- A library-only configure (`SABERCAT_BUILD_APPS`, `SABERCAT_BUILD_EXAMPLES` and `SABERCAT_BUILD_TESTS` all OFF, such as building `sabercat_c` alone) no longer fetches GLFW from GitHub. GLFW is fetched only when an app, example or test is built and no system `glfw3` is found. The build options are now declared before the GLFW decision in `CMakeLists.txt`.
 
 ## [1.1.0] - 2026-11-22
 
@@ -104,7 +108,7 @@ First public release.
 
 Numerical behavior is covered by `forward_regression_test`, which stores hashes of the forward output. Any change that alters a stored hash gets an entry under Numerics in the release that makes it.
 
-[Unreleased]: https://github.com/KashyapRajpal/Sabercat/compare/v1.1.0...HEAD
+[1.1.1]: https://github.com/KashyapRajpal/Sabercat/compare/v1.1.0...v1.1.1
 [1.1.0]: https://github.com/KashyapRajpal/Sabercat/compare/v1.0.1...v1.1.0
 [1.0.1]: https://github.com/KashyapRajpal/Sabercat/compare/v1.0.0...v1.0.1
 [1.0.0]: https://github.com/KashyapRajpal/Sabercat/releases/tag/v1.0.0

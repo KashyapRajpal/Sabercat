@@ -4,7 +4,7 @@
 cmake_minimum_required(VERSION 3.22)
 # C is enabled only for examples/c_api_test, which must compile as genuine C
 # to prove the C ABI header (c_api.h) is C-clean.
-project(Sabercat VERSION 1.1.0 LANGUAGES C CXX)
+project(Sabercat VERSION 1.1.1 LANGUAGES C CXX)
 
 # Pre-release suffix for the version string (cmake -DSABERCAT_VERSION_SUFFIX=beta.1).
 # Validated as semver pre-release identifiers. The CMake package version stays
@@ -126,10 +126,18 @@ if(NOT _sabercat_vma_dir)
     message(STATUS "VMA: fetched 3.2.1 (${vma_SOURCE_DIR})")
 endif()
 
-# GLFW is for APPLICATIONS (apps/), not the renderer library. Fetch it if it
-# isn't installed system-wide so apps can link against it.
+# GLFW is for APPLICATIONS (apps/), and for the examples and tests that open a
+# window, not the renderer library. The build options are declared here, before
+# the GLFW decision, so a library-only configure (SABERCAT_BUILD_APPS, _EXAMPLES
+# and _TESTS all OFF, for example when sabercat_c is built alone) does not fetch
+# GLFW from GitHub. The sections that use them are further down.
+option(SABERCAT_BUILD_APPS "Build applications" ${PROJECT_IS_TOP_LEVEL})
+option(SABERCAT_BUILD_EXAMPLES "Build example applications" ${PROJECT_IS_TOP_LEVEL})
+option(SABERCAT_BUILD_TESTS "Build tests" ${PROJECT_IS_TOP_LEVEL})
 if(glfw3_FOUND)
     set(SABERCAT_HAVE_GLFW TRUE)
+elseif(NOT (SABERCAT_BUILD_APPS OR SABERCAT_BUILD_EXAMPLES OR SABERCAT_BUILD_TESTS))
+    set(SABERCAT_HAVE_GLFW FALSE)
 else()
     message(STATUS "glfw3 not found - fetching via FetchContent")
     include(FetchContent)
@@ -388,13 +396,13 @@ endif()
 
 # Applications: windowed programs that consume the renderer library. Each owns
 # its own window/input and links its own windowing library (GLFW here).
-option(SABERCAT_BUILD_APPS "Build applications" ${PROJECT_IS_TOP_LEVEL})
+# SABERCAT_BUILD_APPS is declared near the GLFW section above.
 if(SABERCAT_BUILD_APPS AND SABERCAT_HAVE_GLFW)
     add_subdirectory(apps)
 endif()
 
 # Examples: small demos and smoke tests (triangle, headless device test).
-option(SABERCAT_BUILD_EXAMPLES "Build example applications" ${PROJECT_IS_TOP_LEVEL})
+# SABERCAT_BUILD_EXAMPLES is declared near the GLFW section above.
 if(SABERCAT_BUILD_EXAMPLES AND SABERCAT_HAVE_GLFW)
     add_subdirectory(examples)
     # Make the triangle the default startup project when opening the VS solution.
@@ -490,8 +498,7 @@ if(TARGET zlib)
     endif()
 endif()
 
-# Tests
-option(SABERCAT_BUILD_TESTS "Build tests" ${PROJECT_IS_TOP_LEVEL})
+# Tests (SABERCAT_BUILD_TESTS is declared near the GLFW section above)
 if(SABERCAT_BUILD_TESTS)
     enable_testing()
     add_subdirectory(tests)
