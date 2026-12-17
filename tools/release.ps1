@@ -53,8 +53,9 @@
     step before publishing succeeded):
       1. Preconditions: clean working tree (so the tested bits ARE the commit),
          and with -Publish or -PushTag: the tag is new and `stable` can
-         fast-forward. Then the repo root is mapped to a drive letter (see Build
-         paths).
+         fast-forward. The top version heading of CHANGELOG.md must be
+         `## [<version>] - <date>` and match the tag (no Unreleased section).
+         Then the repo root is mapped to a drive letter (see Build paths).
       2. Configure -BuildDir, build Debug and Release.
       3. Run the full test list in both configurations from the repo root.
          Any non-zero exit or any "[validation]" line fails the release.
@@ -697,6 +698,14 @@ if ($cmakeLists -notmatch 'project\(Sabercat\s+VERSION\s+(\d+\.\d+\.\d+)') { Fai
 $BaseVersion = $Matches[1]
 $Version = if ($VersionSuffix -ne '') { "$BaseVersion-$VersionSuffix" } else { $BaseVersion }
 $ReleaseTag = "v$Version"
+
+# The changelog names the release: no Unreleased section, and the top version
+# heading and the compare link carry the version being tagged.
+$changelog = [IO.File]::ReadAllText((Join-Path $Repo 'CHANGELOG.md'), [Text.Encoding]::UTF8)
+if ($changelog -match '(?i)unreleased') { Fail "CHANGELOG.md still has an Unreleased section; name the release heading first (## [$BaseVersion] - <date>)" }
+$topHeading = @($changelog -split "`r?`n" | Where-Object { $_.StartsWith('## [') })[0]
+if ($topHeading -notmatch ('^## \[' + [regex]::Escape($BaseVersion) + '\] - \d{4}-\d{2}-\d{2}$')) { Fail "CHANGELOG.md's top version heading must be ## [$BaseVersion] - <date> to match the tag $ReleaseTag" }
+if ($changelog -notmatch ('(?m)^\[' + [regex]::Escape($BaseVersion) + '\]: ')) { Fail "CHANGELOG.md has no compare link line starting with [$BaseVersion]: " }
 $Sha = (Invoke-Git @('rev-parse', 'HEAD')).Trim()
 $ShortSha = $Sha.Substring(0, 7)
 $Branch = (Invoke-Git @('rev-parse', '--abbrev-ref', 'HEAD')).Trim()

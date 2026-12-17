@@ -80,7 +80,7 @@ Keep commits small and focused. One concern per commit is easier to review and t
 1. Describe what the change does and why.
 2. Link related issues. Use `Fixes #123` in the description to close an issue on merge.
 3. Keep the change focused. Split unrelated work into separate pull requests.
-4. Update the documentation in `docs/` and the `README.md` for user-facing changes, and add an entry to `CHANGELOG.md` under an "Unreleased" heading.
+4. Update the documentation in `docs/` and the `README.md` for user-facing changes, and add an entry to `CHANGELOG.md` under the heading of the version being prepared (`## [<version>] - <date>`).
 5. Make sure the Debug and Release builds pass and that the GPU tests pass on your machine.
 
 ## AI-assisted contributions

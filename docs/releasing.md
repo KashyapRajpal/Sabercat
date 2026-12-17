@@ -58,7 +58,9 @@ The C API has its own version, `SABERCAT_C_API_VERSION`, in
 
    Commit the batch of work on `main`. Every commit is clean and builds. Then,
    in their own commit, bump the version (see Versioning), update CHANGELOG.md
-   and update the README download links to the new version.
+   (no Unreleased section: the top heading is `## [<version>] - <date>` with a
+   matching `[<version>]: ` compare link, and the release script fails
+   otherwise) and update the README download links to the new version.
 
    A dry run is optional but recommended before step 1:
 
