@@ -4,7 +4,7 @@ All notable changes to Sabercat are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased 1.2.0]
+## [1.2.0] - 2026-12-16
 
 ### Added
 
@@ -175,7 +175,7 @@ First public release.
 
 Numerical behavior is covered by `forward_regression_test`, which stores hashes of the forward output. Any change that alters a stored hash gets an entry under Numerics in the release that makes it.
 
-[Unreleased 1.2.0]: https://github.com/KashyapRajpal/Sabercat/compare/v1.1.1...HEAD
+[1.2.0]: https://github.com/KashyapRajpal/Sabercat/compare/v1.1.1...v1.2.0
 [1.1.1]: https://github.com/KashyapRajpal/Sabercat/compare/v1.1.0...v1.1.1
 [1.1.0]: https://github.com/KashyapRajpal/Sabercat/compare/v1.0.1...v1.1.0
 [1.0.1]: https://github.com/KashyapRajpal/Sabercat/compare/v1.0.0...v1.0.1
