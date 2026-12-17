@@ -26,8 +26,8 @@ Prebuilt packages are on the [Releases page](https://github.com/KashyapRajpal/Sa
 
 | Package | For |
 | --- | --- |
-| [sabercat-1.1.1-win64-apps.zip](https://github.com/KashyapRajpal/Sabercat/releases/download/v1.1.1/sabercat-1.1.1-win64-apps.zip) | Trying Sabercat: the Viewer, Studio and Compare, ready to run |
-| [sabercat-1.1.1-win64.zip](https://github.com/KashyapRajpal/Sabercat/releases/download/v1.1.1/sabercat-1.1.1-win64.zip) | Developers: the library, C ABI, headers and CMake package (see [docs/consuming.md](docs/consuming.md)) |
+| [sabercat-1.2.0-win64-apps.zip](https://github.com/KashyapRajpal/Sabercat/releases/download/v1.2.0/sabercat-1.2.0-win64-apps.zip) | Trying Sabercat: the Viewer, Studio and Compare, ready to run |
+| [sabercat-1.2.0-win64.zip](https://github.com/KashyapRajpal/Sabercat/releases/download/v1.2.0/sabercat-1.2.0-win64.zip) | Developers: the library, C ABI, headers and CMake package (see [docs/consuming.md](docs/consuming.md)) |
 
 You need Windows 10 or 11 (x64) and a GPU driver with Vulkan 1.3. Unzip the apps package and run `bin\Release\sabercat_viewer.exe`, `bin\Release\sabercat_studio.exe` or `bin\Release\sabercat_compare.exe`. `README.txt` in the zip covers how to run the apps and where to report problems.
 
