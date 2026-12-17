@@ -8,7 +8,9 @@ between releases. What ships today is in [CHANGELOG.md](CHANGELOG.md) and
 | Release | Theme |
 | --- | --- |
 | 1.1 | Evaluation tooling; a sorting study against popping; release packages built in CI; repository checks (headers, secrets, local paths); Zip64 and an SPZ writer; Studio editing (first part of S2) |
-| 1.5 | Hybrid rendering (triangles and splats together) with dynamic rendering and variable rate shading; a material system; reflections |
+| 1.2 (done) | Hybrid rendering (triangles and splats together) with dynamic rendering, OBJ import, triangle edge anti-aliasing (MSAA), opt-in variable rate shading and opt-in weighted blended OIT; Studio mesh layers and the transform gizmo, with project format version 2 |
+| 1.3 | Material system: a shared material table, a layered model, glTF materials and KTX2 textures |
+| 1.4 | Reflections: reflection rays through the splats, a high-frequency environment and one-bounce reflections |
 | 2.0 | Volumetric and neural rendering |
 
 Sabercat Studio phases land during 1.x as they are ready (see
@@ -27,9 +29,6 @@ Sabercat Studio phases land during 1.x as they are ready (see
   the copyright and SPDX header, when a secret or credential is committed
   (secret scanning), or when a file contains an absolute local path (such as
   a drive-letter or user-profile path).
-- **Wider test scenes.** Regular checks on user-made phone captures (for
-  example Scaniverse PLY exports) in addition to the classic research scenes.
-  Scenes stay local and are not redistributed.
 - **Sorting study.** The rasterizer sorts per tile by Gaussian center depth,
   which can pop when splats overlap. Measure the alternatives against the
   current sort for quality and cost:
@@ -56,7 +55,10 @@ Sabercat Studio phases land during 1.x as they are ready (see
   screen-space outline, the transform gizmo and general affine transforms
   follow in a later 1.x release.
 
-## 1.5: hybrid rendering and materials
+## 1.2: hybrid rendering (done)
+
+Everything in this section is done in 1.2.0. [CHANGELOG.md](CHANGELOG.md) lists what
+shipped and the known limitations.
 
 **Hybrid rendering.** Triangle meshes in the same scene as splats, with
 correct blending between the two.
@@ -71,24 +73,56 @@ correct blending between the two.
   transparent triangles and splats interpenetrate, at the cost of a larger
   sort.
 - Variable rate shading (`VK_KHR_fragment_shading_rate`) for the triangle
-  pass, and an evaluation of a matching per-tile shading rate for the splat
-  pass in screen regions with low detail.
-- An evaluation of a hardware-rasterized splat path (splats drawn as quads
-  through the graphics pipeline) next to the compute tile rasterizer, since
-  it can share the triangle pass and its depth buffer.
+  pass. It is opt-in with a default of off, because the measured gains did not
+  reach the bar set for a default.
 - Shadows and visibility through both: the acceleration structure holds
   triangles next to the Gaussian boxes.
+- **OBJ import.** Wavefront OBJ meshes load as triangle meshes beside glTF.
+- **Anti-aliasing for triangle edges.** Triangle edges would otherwise alias
+  against smooth splats. MSAA (chosen in the 1.2 plan), with hardware resolve
+  and a coverage-aware composite.
+- **Wider test scenes** (moved from 1.1). Regular checks on user-made phone
+  captures (for example Scaniverse PLY exports) in addition to the classic
+  research scenes. The scene suite harness is in 1.2 (`docs/testing.md`);
+  scenes stay local and are not redistributed.
+- **Order-independent transparency (opt-in).** Weighted blended OIT for unlit
+  transparent triangles. It is approximate, so the sorted lists stay the
+  default.
+- **Moved to 1.3 or later:** the hardware-rasterized splat evaluation (splats
+  drawn as quads through the graphics pipeline) and the splat per-tile shading
+  rate. The per-tile prototype was not built.
+- Candidates after 1.2: forward-lit order-independent transparency (lit glass
+  with OIT is refused in 1.2), and fixed-occluder gradients for meshes
+  (`backward()` is refused with meshes in 1.2).
 
-**Material system.** Replaces the single set of per-Gaussian metallic,
-roughness and base color values with materials that splats and triangles
-share.
+**Studio mesh layers and transform gizmo.** Studio places `.obj`, `.gltf` and
+`.glb` files as mesh layers that refer to their source files. Their placement,
+instances and visibility are edited with numeric fields and with a transform
+gizmo. Projects are saved in format version 2. The Viewer is view-only.
+
+| Item | Done when |
+| --- | --- |
+| Hybrid rendering | Opaque and transparent triangles composite with splats to match a CPU reference compositor on test scenes, within a stated tolerance |
+
+## 1.3: material system
+
+**Material system.** Extends the per-Gaussian metallic, roughness and base
+color values with a material table that splats and triangles share.
 
 - A material table, and a per-Gaussian (and per-triangle) material index.
 - A layered model: base metallic-roughness, plus clearcoat, sheen,
   transmission and emission.
 - Mapping to and from glTF materials (the core model and the `KHR_materials_*`
   extensions).
+- KTX2 and Basis textures (`KHR_texture_basisu`), so material textures can
+  ship in compressed form.
 - Studio's material painting (phase S5) writes material parameters.
+
+| Item | Done when |
+| --- | --- |
+| Material system | Every material layer matches a CPU port of the shading model; glTF materials round-trip through import and export |
+
+## 1.4: reflections
 
 **Reflections.**
 
@@ -96,13 +130,14 @@ share.
   rays, which need only an order-independent transmittance product, reflection
   rays composite color in depth order through many semi-transparent splats.
 - A high-frequency environment (a cube map or equirectangular map) for
-  specular, in place of today's degree-2 spherical-harmonic environment, so
-  mirror-like and metallic surfaces reflect sharply.
+  specular, alongside today's degree-2 spherical-harmonic environment, which
+  stays for diffuse light, so mirror-like and metallic surfaces reflect
+  sharply.
+- One-bounce reflections: a reflected ray may hit a surface that is itself
+  reflective, and the reflection shows that reflection once.
 
 | Item | Done when |
 | --- | --- |
-| Hybrid rendering | Opaque and transparent triangles composite with splats to match a CPU reference compositor on test scenes, within a stated tolerance |
-| Material system | Every material layer matches a CPU port of the shading model; glTF materials round-trip through import and export |
 | Reflections | Reflection rays match a CPU reference ray compositor through the splats; a chrome sphere reflects its surroundings |
 
 ## 2.0: volumetric and neural rendering
@@ -126,7 +161,7 @@ Studio phases are described in [docs/studio-design.md](docs/studio-design.md).
 | S2 | Editing. In 1.1: GPU layer merge (layer transforms applied by a kernel instead of on the host), box, sphere and rectangle selection, transform, delete, duplicate, undo. Later in 1.x: lasso, polygon and brush selection, a screen-space outline around the selected splats, a gizmo | Every operation matches a CPU reference on a synthetic cloud. Undo restores the buffers bit-exactly |
 | S3 | Trainer plugin: time-sliced training and refine-to-photo inside Studio, with an index remap after edits | A capture trains while the viewport stays interactive. Editing during training keeps the optimizer state consistent |
 | S4 | Generation: a generator plugin interface, a sidecar backend, then an in-process backend | One image becomes splats inside Studio. Both backends render the same result within a stated tolerance |
-| S5 | Material painting and relight export: a brush for material parameters (base color, roughness, metallic, normals, and the material system's layers from 1.5), a vendor glTF extension for relight data, and PLY attributes that other 3DGS tools read | A painted, relit scene exports and reloads with identical streams |
+| S5 | Material painting and relight export: a brush for material parameters (base color, roughness, metallic, normals, and the material system's layers from 1.3), a vendor glTF extension for relight data, and PLY attributes that other 3DGS tools read | A painted, relit scene exports and reloads with identical streams |
 
 Studio items that are not yet in a phase:
 
@@ -167,6 +202,6 @@ Formats that the readers do not load yet:
 ## Not planned
 
 - macOS.
-- Mesh authoring. (Hybrid rendering in 1.5 renders imported triangle meshes;
+- Mesh authoring. (Hybrid rendering in 1.2 renders imported triangle meshes;
   it does not edit them.)
 - Cloud services.

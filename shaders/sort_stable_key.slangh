@@ -1,0 +1,22 @@
+// Copyright 2026 Kashyap Rajpal
+// SPDX-License-Identifier: Apache-2.0
+
+// The Stable sort bucket of a depth, as the sort key of a transparent fragment (plan 3.2).
+//
+// This is an exact copy of the bucket expression in sort_stable_update.slang (its
+// `x` and the `(uint)floor(max(x, 0.0f))` store), without the hysteresis test, so a
+// fragment and a Gaussian at the same depth get the same key. sort_stable_update.slang
+// is a legacy kernel and is not edited to include this file. A later unit has to prove
+// the two agree (same operation order, same SPIR-V result) before the copy is trusted.
+
+#ifndef SABERCAT_SORT_STABLE_KEY_SLANGH
+#define SABERCAT_SORT_STABLE_KEY_SLANGH
+
+uint stableBucketOfDepth(float depth, float bucketsPerOctave)
+{
+    // Offset by 64 octaves so a depth down to 2^-64 stays positive before the floor.
+    float x = (log2(depth) + 64.0f) * bucketsPerOctave;
+    return (uint)floor(max(x, 0.0f));
+}
+
+#endif // SABERCAT_SORT_STABLE_KEY_SLANGH

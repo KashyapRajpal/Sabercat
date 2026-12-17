@@ -60,7 +60,7 @@ constexpr double kWheelZoomFactor = 1.1;
 constexpr const char * kDialogTag = "sabercat-compare";
 constexpr const char * kImageExtensions = "*.png;*.jpg;*.jpeg;*.webp;*.exr;*.rgba32f";
 // The scene files the window loads (see isSceneFile in scene_source.h).
-constexpr const char * kSceneExtensions = "*.ply;*.spz;*.splat;*.ksplat;*.sog;*.gltf;*.glb;meta.json";
+constexpr const char * kSceneExtensions = "*.ply;*.spz;*.splat;*.ksplat;*.sog;*.gltf;*.glb;*.obj;meta.json";
 // The video files the window loads (see isVideoFile in video_source.h).
 constexpr const char * kVideoExtensions = "*.mp4;*.m4v;*.webm";
 constexpr const char * kProjectExtension = ".sabercat-compare";

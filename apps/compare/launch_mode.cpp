@@ -70,7 +70,7 @@ FileKind classify(const std::string & path)
         return FileKind::Scene;
     }
     const std::string extension = extensionOf(path);
-    if (isOneOf(extension, {"ply", "splat", "spz", "sog", "gltf", "glb", "ksplat"}))
+    if (isOneOf(extension, {"ply", "splat", "spz", "sog", "gltf", "glb", "ksplat", "obj"}))
     {
         return FileKind::Scene;
     }

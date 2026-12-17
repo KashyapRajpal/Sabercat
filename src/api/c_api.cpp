@@ -12,6 +12,7 @@
 #include "sabercat/c_api.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <cstring>
 #include <exception>
@@ -29,6 +30,8 @@
 #include "sabercat/borrowed.h"
 #include "sabercat/device.h"
 #include "sabercat/lighting.h"
+#include "sabercat/material.h"
+#include "sabercat/mesh.h"
 #include "sabercat/render_config.h"
 #include "sabercat/renderer.h"
 
@@ -45,6 +48,11 @@ struct SabercatRenderer
     // The last forward ran with lighting enabled. Only meaningful while
     // hasForward holds (every invalidation clears that one).
     bool hasLitForward = false;
+    // The last forward drew visible mesh instances. Backward refuses such a
+    // frame (UNSUPPORTED), as Renderer::backward does; the Renderer keeps the
+    // equivalent flag private, so the C layer records it from the visible
+    // bounds, which forward() reads and does not change.
+    bool hasMeshForward = false;
 };
 
 namespace
@@ -209,6 +217,39 @@ static_assert(SABERCAT_LIGHTING_OUTPUT_LIT == static_cast<uint32_t>(sabercat::Li
                   && SABERCAT_LIGHTING_OUTPUT_DEPTH
                          == static_cast<uint32_t>(sabercat::LightingOutput::Depth),
               "SabercatLightingOutput differs from sabercat::LightingOutput");
+// Mesh enums: the C values are the C++ ones, in lockstep (plan 3.11.1).
+static_assert(SABERCAT_MESH_TRANSPARENCY_SORTED_LISTS
+                      == static_cast<uint32_t>(sabercat::MeshTransparencyMode::SortedLists)
+                  && SABERCAT_MESH_TRANSPARENCY_WEIGHTED_OIT
+                         == static_cast<uint32_t>(sabercat::MeshTransparencyMode::WeightedOIT),
+              "SabercatMeshTransparencyMode differs from sabercat::MeshTransparencyMode");
+static_assert(SABERCAT_ALPHA_OPAQUE == static_cast<uint32_t>(sabercat::AlphaMode::Opaque)
+                  && SABERCAT_ALPHA_MASK == static_cast<uint32_t>(sabercat::AlphaMode::Mask)
+                  && SABERCAT_ALPHA_BLEND == static_cast<uint32_t>(sabercat::AlphaMode::Blend),
+              "SabercatAlphaMode differs from sabercat::AlphaMode");
+static_assert(SABERCAT_MESH_INSTANCE_VISIBLE == sabercat::kMeshInstanceVisible,
+              "SABERCAT_MESH_INSTANCE_VISIBLE differs from sabercat::kMeshInstanceVisible");
+// Mesh structs: padding-free, pointers in SabercatTexture and SabercatMeshData are 8 B.
+static_assert(sizeof(SabercatMaterial) == 56 && offsetof(SabercatMaterial, emissive) == 20
+                  && offsetof(SabercatMaterial, base_color_texture) == 44
+                  && offsetof(SabercatMaterial, double_sided) == 52,
+              "SabercatMaterial is meant to be padding-free");
+static_assert(sizeof(void *) != 8
+                  || (sizeof(SabercatTexture) == 48 && offsetof(SabercatTexture, reserved0) == 36
+                      && offsetof(SabercatTexture, rgba8) == 40),
+              "SabercatTexture is meant to be padding-free");
+static_assert(sizeof(SabercatMeshPrimitive) == 16 && sizeof(SabercatMesh) == 8
+                  && sizeof(SabercatMeshInstance) == 72
+                  && offsetof(SabercatMeshInstance, mesh) == 64,
+              "mesh records are meant to be padding-free");
+static_assert(sizeof(void *) != 8
+                  || (sizeof(SabercatMeshData) == 104
+                      && offsetof(SabercatMeshData, positions) == 32
+                      && offsetof(SabercatMeshData, textures) == 96),
+              "SabercatMeshData is meant to be padding-free");
+static_assert(sizeof(SabercatMeshRenderSettings) == 36
+                  && offsetof(SabercatMeshRenderSettings, transparency_mode) == 32,
+              "SabercatMeshRenderSettings is meant to be padding-free");
 
 glm::vec3 vec3From(const float v[3])
 {
@@ -267,6 +308,382 @@ void writeOutput(T * out, T value)
     const uint32_t callerSize = out->struct_size;
     value.struct_size = callerSize;
     std::memcpy(out, &value, std::min<size_t>(callerSize, sizeof(T)));
+}
+
+// --- Mesh conversion ---
+
+// A versioned array (materials, textures): the first element's struct_size is
+// the stride and every element must repeat it. A mixed-stride array is only
+// caught when its elements disagree at the offsets they are read from.
+template <typename T>
+uint32_t versionedStride(const T * first, uint32_t count, const char * what)
+{
+    if (count == 0)
+    {
+        return static_cast<uint32_t>(sizeof(T));
+    }
+    const uint32_t stride = first->struct_size;
+    if (stride < sizeof(T) || stride % alignof(T) != 0)
+    {
+        throw std::invalid_argument(std::string(what) + "[0].struct_size must be at least "
+                                    + std::to_string(sizeof(T))
+                                    + " and a multiple of " + std::to_string(alignof(T)));
+    }
+    for (uint32_t i = 0; i < count; ++i)
+    {
+        const T & element = *reinterpret_cast<const T *>(
+            reinterpret_cast<const unsigned char *>(first) + size_t(i) * stride);
+        if (element.struct_size != stride)
+        {
+            throw std::invalid_argument(std::string(what) + "[" + std::to_string(i)
+                                        + "] has a struct_size differing from [0]'s");
+        }
+    }
+    return stride;
+}
+
+template <typename T>
+const T & versionedElement(const T * first, uint32_t stride, uint32_t index)
+{
+    return *reinterpret_cast<const T *>(reinterpret_cast<const unsigned char *>(first)
+                                        + size_t(index) * stride);
+}
+
+// A pointer must be present when its array is not empty.
+void requireArray(uint32_t count, const void * pointer, const char * what)
+{
+    if (count != 0 && pointer == nullptr)
+    {
+        throw std::invalid_argument(std::string(what) + " is NULL with a nonzero count");
+    }
+}
+
+void requireLimit(uint64_t value, uint64_t limit, const char * what)
+{
+    if (value > limit)
+    {
+        throw std::invalid_argument(std::string(what) + " is " + std::to_string(value)
+                                    + ", above the limit " + std::to_string(limit));
+    }
+}
+
+bool allFinite(const float * values, size_t count)
+{
+    for (size_t i = 0; i < count; ++i)
+    {
+        if (!std::isfinite(values[i]))
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+sabercat::Material toMaterial(const SabercatMaterial & m)
+{
+    sabercat::Material out;
+    out.baseColorFactor = glm::vec4(m.base_color[0], m.base_color[1], m.base_color[2],
+                                    m.base_color[3]);
+    out.emissiveFactor = vec3From(m.emissive);
+    out.metallicFactor = m.metallic;
+    out.roughnessFactor = m.roughness;
+    out.alphaCutoff = m.alpha_cutoff;
+    out.baseColorTexture.texture = m.base_color_texture;
+    out.baseColorTexture.texCoord = 0;
+    out.alphaMode = static_cast<sabercat::AlphaMode>(m.alpha_mode);
+    out.doubleSided = m.double_sided != 0 ? 1u : 0u;
+    return out;
+}
+
+// Builds the host scene for addMeshes from a caller's arrays. Throws
+// std::invalid_argument naming the field or element at fault. The index and
+// reference checks that need the whole scene (ranges, materials, samplers) are
+// left to Renderer::addMeshes, which runs them through validateScene.
+sabercat::MeshScene toMeshScene(const SabercatMeshData & data)
+{
+    const sabercat::MeshReadOptions limits;
+    requireLimit(data.vertex_count, limits.maxVertices, "SabercatMeshData::vertex_count");
+    requireLimit(data.index_count / 3u, limits.maxTriangles, "SabercatMeshData triangle count");
+    requireLimit(data.material_count, limits.maxMaterials, "SabercatMeshData::material_count");
+    requireLimit(data.texture_count, limits.maxTextures, "SabercatMeshData::texture_count");
+    if (data.index_count % 3u != 0)
+    {
+        throw std::invalid_argument("SabercatMeshData::index_count is not a multiple of 3");
+    }
+    // normals and uv0 are optional (NULL is their default), so only the
+    // required arrays are checked here.
+    requireArray(data.vertex_count, data.positions, "SabercatMeshData::positions");
+    requireArray(data.index_count, data.indices, "SabercatMeshData::indices");
+    requireArray(data.primitive_count, data.primitives, "SabercatMeshData::primitives");
+    requireArray(data.mesh_count, data.meshes, "SabercatMeshData::meshes");
+    requireArray(data.instance_count, data.instances, "SabercatMeshData::instances");
+    requireArray(data.material_count, data.materials, "SabercatMeshData::materials");
+    requireArray(data.texture_count, data.textures, "SabercatMeshData::textures");
+
+    if (!allFinite(data.positions, size_t(data.vertex_count) * 3))
+    {
+        throw std::invalid_argument("SabercatMeshData::positions holds a non-finite value");
+    }
+    if (data.normals != nullptr && !allFinite(data.normals, size_t(data.vertex_count) * 3))
+    {
+        throw std::invalid_argument("SabercatMeshData::normals holds a non-finite value");
+    }
+    if (data.uv0 != nullptr && !allFinite(data.uv0, size_t(data.vertex_count) * 2))
+    {
+        throw std::invalid_argument("SabercatMeshData::uv0 holds a non-finite value");
+    }
+
+    sabercat::MeshScene scene;
+
+    // Textures: sRGB only in 1.2, with the dimension and pixel caps checked
+    // before any texel is copied.
+    const uint32_t textureStride =
+        versionedStride(data.textures, data.texture_count, "SabercatMeshData::textures");
+    uint64_t textureBytes = 0;
+    for (uint32_t i = 0; i < data.texture_count; ++i)
+    {
+        const SabercatTexture & t = versionedElement(data.textures, textureStride, i);
+        const std::string where = "SabercatMeshData::textures[" + std::to_string(i) + "]";
+        if (t.srgb != 1)
+        {
+            throw std::invalid_argument(where + ".srgb must be 1: linear textures are not "
+                                                "supported in 1.2");
+        }
+        if (t.width == 0 || t.height == 0)
+        {
+            throw std::invalid_argument(where + " has zero width or height");
+        }
+        requireLimit(t.width, limits.maxTextureDimension, (where + ".width").c_str());
+        requireLimit(t.height, limits.maxTextureDimension, (where + ".height").c_str());
+        const uint64_t pixels = uint64_t(t.width) * t.height;
+        requireLimit(pixels, limits.maxTexturePixels, (where + " width * height").c_str());
+        textureBytes += pixels * 4;
+        requireLimit(textureBytes, limits.maxTotalTextureBytes,
+                     "SabercatMeshData total texture bytes");
+        if (t.rgba8 == nullptr)
+        {
+            throw std::invalid_argument(where + ".rgba8 is NULL");
+        }
+        if (t.wrap_s > 2 || t.wrap_t > 2 || t.mag_filter > 1 || t.min_filter > 1 || t.mipmap > 1)
+        {
+            throw std::invalid_argument(where + " has a sampler field out of range");
+        }
+        sabercat::MeshSampler sampler;
+        sampler.wrapS = t.wrap_s;
+        sampler.wrapT = t.wrap_t;
+        sampler.magFilter = t.mag_filter;
+        sampler.minFilter = t.min_filter;
+        sampler.mipmap = t.mipmap;
+        sabercat::MeshTexture texture;
+        texture.width = t.width;
+        texture.height = t.height;
+        texture.sampler = i; // one sampler per texture
+        texture.rgba8.assign(t.rgba8, t.rgba8 + pixels * 4);
+        scene.samplers.push_back(sampler);
+        scene.textures.push_back(std::move(texture));
+    }
+
+    // Materials.
+    const uint32_t materialStride =
+        versionedStride(data.materials, data.material_count, "SabercatMeshData::materials");
+    for (uint32_t i = 0; i < data.material_count; ++i)
+    {
+        const SabercatMaterial & m = versionedElement(data.materials, materialStride, i);
+        const std::string where = "SabercatMeshData::materials[" + std::to_string(i) + "]";
+        if (m.alpha_mode > SABERCAT_ALPHA_BLEND)
+        {
+            throw std::invalid_argument(where + ".alpha_mode is not an alpha mode");
+        }
+        if (m.base_color_texture < -1 || m.base_color_texture >= int64_t(data.texture_count))
+        {
+            throw std::invalid_argument(where + ".base_color_texture names no texture");
+        }
+        if (!allFinite(m.base_color, 4) || !allFinite(m.emissive, 3)
+            || !std::isfinite(m.metallic) || !std::isfinite(m.roughness)
+            || !std::isfinite(m.alpha_cutoff))
+        {
+            throw std::invalid_argument(where + " holds a non-finite factor");
+        }
+        const bool inRange = m.metallic >= 0.0f && m.metallic <= 1.0f && m.roughness >= 0.0f
+                             && m.roughness <= 1.0f && m.alpha_cutoff >= 0.0f
+                             && m.alpha_cutoff <= 1.0f;
+        if (!inRange)
+        {
+            throw std::invalid_argument(where
+                                        + ": metallic, roughness and alpha_cutoff are in [0, 1]");
+        }
+        scene.materials.push_back(toMaterial(m));
+    }
+
+    // Vertices and triangles. Without normals every triangle is expanded into
+    // three vertices that carry its face normal; with normals the arrays copy
+    // across unchanged.
+    const bool flatNormals = data.normals == nullptr;
+    if (flatNormals)
+    {
+        uint64_t triangles = 0;
+        for (uint32_t p = 0; p < data.primitive_count; ++p)
+        {
+            triangles += data.primitives[p].index_count / 3u;
+        }
+        requireLimit(triangles * 3, limits.maxVertices,
+                     "SabercatMeshData vertex count with flat normals (3 per triangle)");
+        scene.vertices.reserve(size_t(triangles) * 3);
+        scene.indices.reserve(size_t(triangles) * 3);
+    }
+    else
+    {
+        scene.vertices.resize(data.vertex_count);
+        for (uint32_t v = 0; v < data.vertex_count; ++v)
+        {
+            sabercat::MeshVertex & out = scene.vertices[v];
+            std::memcpy(out.position, data.positions + size_t(v) * 3, 3 * sizeof(float));
+            std::memcpy(out.normal, data.normals + size_t(v) * 3, 3 * sizeof(float));
+            if (data.uv0 != nullptr)
+            {
+                std::memcpy(out.uv0, data.uv0 + size_t(v) * 2, 2 * sizeof(float));
+            }
+            else
+            {
+                out.uv0[0] = out.uv0[1] = 0.0f;
+            }
+        }
+        scene.indices.assign(data.indices, data.indices + data.index_count);
+    }
+
+    for (uint32_t p = 0; p < data.primitive_count; ++p)
+    {
+        const SabercatMeshPrimitive & in = data.primitives[p];
+        const std::string where = "SabercatMeshData::primitives[" + std::to_string(p) + "]";
+        if (in.index_count % 3u != 0)
+        {
+            throw std::invalid_argument(where + ".index_count is not a multiple of 3");
+        }
+        if (uint64_t(in.first_index) + in.index_count > data.index_count)
+        {
+            throw std::invalid_argument(where + " reads past the index array");
+        }
+        if (in.material >= data.material_count)
+        {
+            throw std::invalid_argument(where + ".material names no material");
+        }
+        if (!flatNormals)
+        {
+            sabercat::MeshPrimitive out;
+            out.firstIndex = in.first_index;
+            out.indexCount = in.index_count;
+            out.material = in.material;
+            out.baseVertex = in.base_vertex;
+            scene.primitives.push_back(out);
+            continue;
+        }
+        // Flat normals: one vertex per corner, each triangle's own face normal.
+        sabercat::MeshPrimitive out;
+        out.firstIndex = static_cast<uint32_t>(scene.indices.size());
+        out.material = in.material;
+        out.baseVertex = 0;
+        for (uint32_t t = in.first_index; t < in.first_index + in.index_count; t += 3)
+        {
+            uint32_t corner[3];
+            glm::vec3 position[3];
+            for (int c = 0; c < 3; ++c)
+            {
+                const uint64_t source = uint64_t(data.indices[t + c]) + in.base_vertex;
+                if (source >= data.vertex_count)
+                {
+                    throw std::invalid_argument(where + " names a vertex past vertex_count");
+                }
+                corner[c] = static_cast<uint32_t>(source);
+                position[c] = vec3From(data.positions + size_t(corner[c]) * 3);
+            }
+            glm::vec3 face = glm::cross(position[1] - position[0], position[2] - position[0]);
+            const float length = glm::length(face);
+            // A degenerate triangle has no face normal; +Z keeps it finite.
+            face = length > 0.0f && std::isfinite(length) ? face / length : glm::vec3(0, 0, 1);
+            for (int c = 0; c < 3; ++c)
+            {
+                sabercat::MeshVertex vertex{};
+                vertex.position[0] = position[c].x;
+                vertex.position[1] = position[c].y;
+                vertex.position[2] = position[c].z;
+                vertex.normal[0] = face.x;
+                vertex.normal[1] = face.y;
+                vertex.normal[2] = face.z;
+                if (data.uv0 != nullptr)
+                {
+                    std::memcpy(vertex.uv0, data.uv0 + size_t(corner[c]) * 2, 2 * sizeof(float));
+                }
+                scene.indices.push_back(static_cast<uint32_t>(scene.vertices.size()));
+                scene.vertices.push_back(vertex);
+            }
+        }
+        out.indexCount = static_cast<uint32_t>(scene.indices.size()) - out.firstIndex;
+        scene.primitives.push_back(out);
+    }
+
+    for (uint32_t m = 0; m < data.mesh_count; ++m)
+    {
+        const SabercatMesh & in = data.meshes[m];
+        if (uint64_t(in.first_primitive) + in.primitive_count > data.primitive_count)
+        {
+            throw std::invalid_argument("SabercatMeshData::meshes[" + std::to_string(m)
+                                        + "] reads past the primitive array");
+        }
+        sabercat::Mesh mesh;
+        mesh.firstPrimitive = in.first_primitive;
+        mesh.primitiveCount = in.primitive_count;
+        scene.meshes.push_back(mesh);
+    }
+
+    for (uint32_t i = 0; i < data.instance_count; ++i)
+    {
+        const SabercatMeshInstance & in = data.instances[i];
+        const std::string where = "SabercatMeshData::instances[" + std::to_string(i) + "]";
+        if (in.mesh >= data.mesh_count)
+        {
+            throw std::invalid_argument(where + ".mesh names no mesh");
+        }
+        if ((in.flags & ~SABERCAT_MESH_INSTANCE_VISIBLE) != 0)
+        {
+            throw std::invalid_argument(where + ".flags has bits other than VISIBLE");
+        }
+        if (!allFinite(in.transform, 16))
+        {
+            throw std::invalid_argument(where + ".transform holds a non-finite value");
+        }
+        sabercat::MeshInstance instance;
+        // Winding flip (det < 0) is derived from the matrix by the renderer.
+        instance.objectToWorld = glm::make_mat4(in.transform);
+        instance.mesh = in.mesh;
+        instance.flags = (in.flags & SABERCAT_MESH_INSTANCE_VISIBLE) != 0
+                             ? sabercat::kMeshInstanceVisible
+                             : 0u;
+        instance.reserved0 = 0;
+        instance.reserved1 = 0;
+        scene.instances.push_back(instance);
+    }
+
+    return scene;
+}
+
+// The detail of every UNSUPPORTED mesh refusal (device without mesh rendering).
+constexpr const char * kMeshUnsupportedDetail =
+    "mesh rendering is not available on this device (sabercat_renderer_get_mesh_support is 0: "
+    "the submit queue's family lacks graphics, or dynamicRendering and "
+    "fragmentStoresAndAtomics are not enabled; a borrowed device reports 0)";
+
+sabercat::MeshRenderSettings toMeshRenderSettings(const SabercatMeshRenderSettings & s)
+{
+    sabercat::MeshRenderSettings out;
+    out.nearDepth = s.near_depth;
+    out.occlusionDepthBias = s.occlusion_depth_bias;
+    out.meshShadowBias = s.mesh_shadow_bias;
+    out.shadingRateThreshold = s.shading_rate_threshold;
+    out.msaaSamples = s.msaa_samples;
+    out.shadingRate = s.shading_rate;
+    out.maxTransparentFragments = s.max_transparent_fragments;
+    out.transparencyMode = static_cast<sabercat::MeshTransparencyMode>(s.transparency_mode);
+    return out;
 }
 
 } // namespace
@@ -623,19 +1040,24 @@ SabercatResult sabercat_renderer_forward(SabercatRenderer * renderer)
     {
         return fail(SABERCAT_ERROR_INVALID_ARGUMENT, "sabercat_renderer_forward: null");
     }
-    if (renderer->renderer->gaussianCount() == 0 || !renderer->hasCamera)
+    // A visible mesh is a scene on its own: forward renders it without Gaussians.
+    const bool visibleMeshes = renderer->renderer->meshBounds().valid;
+    if ((renderer->renderer->gaussianCount() == 0 && !visibleMeshes) || !renderer->hasCamera)
     {
         return fail(SABERCAT_ERROR_INVALID_STATE,
-                    "sabercat_renderer_forward: set a scene and a camera first");
+                    "sabercat_renderer_forward: set a scene (Gaussians or a visible mesh) and a "
+                    "camera first");
     }
     return guarded("sabercat_renderer_forward",
                    [&]
                    {
                        renderer->hasForward = false;
                        renderer->hasLitForward = false;
+                       renderer->hasMeshForward = false;
                        renderer->renderer->forward(sabercat::RenderMode::Differentiable);
                        renderer->hasForward = true;
                        renderer->hasLitForward = renderer->renderer->lightingEnabled();
+                       renderer->hasMeshForward = renderer->renderer->meshBounds().valid;
                        return SABERCAT_OK;
                    });
 }
@@ -676,6 +1098,12 @@ SabercatResult sabercat_renderer_backward(SabercatRenderer * renderer, const flo
         return fail(SABERCAT_ERROR_INVALID_STATE,
                     "sabercat_renderer_backward: no forward of the current scene to differentiate");
     }
+    if (renderer->hasMeshForward)
+    {
+        return fail(SABERCAT_ERROR_UNSUPPORTED,
+                    "sabercat_renderer_backward: backward is not supported for frames with meshes "
+                    "in 1.2");
+    }
     if (!renderer->renderer->backwardSupported())
     {
         return fail(SABERCAT_ERROR_UNSUPPORTED,
@@ -706,6 +1134,12 @@ SabercatResult sabercat_renderer_backward_view(SabercatRenderer * renderer,
         return fail(SABERCAT_ERROR_INVALID_STATE,
                     "sabercat_renderer_backward_view: no forward of the current scene to "
                     "differentiate");
+    }
+    if (renderer->hasMeshForward)
+    {
+        return fail(SABERCAT_ERROR_UNSUPPORTED,
+                    "sabercat_renderer_backward_view: backward is not supported for frames with "
+                    "meshes in 1.2");
     }
     if (!renderer->renderer->backwardSupported())
     {
@@ -769,6 +1203,12 @@ SabercatResult sabercat_renderer_backward_depth(SabercatRenderer * renderer,
                     "sabercat_renderer_backward_depth: no forward of the current scene to "
                     "differentiate");
     }
+    if (renderer->hasMeshForward)
+    {
+        return fail(SABERCAT_ERROR_UNSUPPORTED,
+                    "sabercat_renderer_backward_depth: backward is not supported for frames with "
+                    "meshes in 1.2");
+    }
     if (!renderer->renderer->backwardSupported())
     {
         return fail(SABERCAT_ERROR_UNSUPPORTED,
@@ -819,6 +1259,12 @@ SabercatResult sabercat_renderer_backward_depth_view(SabercatRenderer * renderer
         return fail(SABERCAT_ERROR_INVALID_STATE,
                     "sabercat_renderer_backward_depth_view: no forward of the current scene to "
                     "differentiate");
+    }
+    if (renderer->hasMeshForward)
+    {
+        return fail(SABERCAT_ERROR_UNSUPPORTED,
+                    "sabercat_renderer_backward_depth_view: backward is not supported for frames "
+                    "with meshes in 1.2");
     }
     if (!renderer->renderer->backwardSupported())
     {
@@ -958,8 +1404,8 @@ SabercatResult sabercat_renderer_get_device_info(SabercatRenderer * renderer,
     // What was enabled (Sabercat-owned device) or declared (borrowed device) -- the form
     // create_borrowed reads back.
     info.ray_query = r.enabledDeviceFeatures().rayQuery ? 1 : 0;
-    info.reserved0 = 0;
-    writeOutput(out, info); // a 48-byte caller gets neither later field
+    // reserved0 stays 0 (info is value-initialized).
+    writeOutput(out, info);
     return SABERCAT_OK;
 }
 
@@ -1346,6 +1792,191 @@ SabercatResult sabercat_renderer_get_lit_image_view(SabercatRenderer * renderer,
                        *out = toView(renderer->renderer->litImageView());
                        return SABERCAT_OK;
                    });
+}
+
+// --- Triangle meshes (1.2) ---
+
+SabercatResult sabercat_renderer_get_mesh_support(SabercatRenderer * renderer, int32_t * supported)
+{
+    if (!renderer || !supported)
+    {
+        return fail(SABERCAT_ERROR_INVALID_ARGUMENT,
+                    "sabercat_renderer_get_mesh_support: null argument");
+    }
+    *supported = renderer->renderer->meshesSupported() ? 1 : 0;
+    return SABERCAT_OK;
+}
+
+SabercatResult sabercat_renderer_load_meshes(SabercatRenderer * renderer, const char * path,
+                                             uint32_t * firstInstance, uint32_t * instanceCount)
+{
+    if (!renderer || !path)
+    {
+        return fail(SABERCAT_ERROR_INVALID_ARGUMENT,
+                    "sabercat_renderer_load_meshes: null argument");
+    }
+    if (!renderer->renderer->meshesSupported())
+    {
+        return fail(SABERCAT_ERROR_UNSUPPORTED,
+                    std::string("sabercat_renderer_load_meshes: ") + kMeshUnsupportedDetail);
+    }
+    return guarded("sabercat_renderer_load_meshes",
+                   [&]
+                   {
+                       const sabercat::MeshLoadResult result = renderer->renderer->loadMeshes(path);
+                       if (firstInstance)
+                       {
+                           *firstInstance = result.firstInstance;
+                       }
+                       if (instanceCount)
+                       {
+                           *instanceCount = result.instanceCount;
+                       }
+                       return SABERCAT_OK;
+                   });
+}
+
+SabercatResult sabercat_renderer_add_meshes(SabercatRenderer * renderer,
+                                            const SabercatMeshData * data, uint32_t * firstInstance)
+{
+    if (!renderer || !data || data->struct_size < sizeof(SabercatMeshData))
+    {
+        return fail(SABERCAT_ERROR_INVALID_ARGUMENT,
+                    "sabercat_renderer_add_meshes: null argument or struct_size too small");
+    }
+    if (!renderer->renderer->meshesSupported())
+    {
+        return fail(SABERCAT_ERROR_UNSUPPORTED,
+                    std::string("sabercat_renderer_add_meshes: ") + kMeshUnsupportedDetail);
+    }
+    return guarded("sabercat_renderer_add_meshes",
+                   [&]
+                   {
+                       const sabercat::MeshLoadResult result =
+                           renderer->renderer->addMeshes(toMeshScene(*data));
+                       if (firstInstance)
+                       {
+                           *firstInstance = result.firstInstance;
+                       }
+                       return SABERCAT_OK;
+                   });
+}
+
+SabercatResult sabercat_renderer_clear_meshes(SabercatRenderer * renderer)
+{
+    if (!renderer)
+    {
+        return fail(SABERCAT_ERROR_INVALID_ARGUMENT,
+                    "sabercat_renderer_clear_meshes: null argument");
+    }
+    return guarded("sabercat_renderer_clear_meshes",
+                   [&]
+                   {
+                       renderer->renderer->clearMeshes();
+                       return SABERCAT_OK;
+                   });
+}
+
+SabercatResult sabercat_renderer_get_mesh_instance_count(SabercatRenderer * renderer,
+                                                         uint32_t * outCount)
+{
+    if (!renderer || !outCount)
+    {
+        return fail(SABERCAT_ERROR_INVALID_ARGUMENT,
+                    "sabercat_renderer_get_mesh_instance_count: null argument");
+    }
+    *outCount = renderer->renderer->meshInstanceCount();
+    return SABERCAT_OK;
+}
+
+SabercatResult sabercat_renderer_set_mesh_instance_transform(SabercatRenderer * renderer,
+                                                             uint32_t instance, const float m[16])
+{
+    if (!renderer || !m)
+    {
+        return fail(SABERCAT_ERROR_INVALID_ARGUMENT,
+                    "sabercat_renderer_set_mesh_instance_transform: null argument");
+    }
+    if (instance >= renderer->renderer->meshInstanceCount())
+    {
+        return fail(SABERCAT_ERROR_INVALID_ARGUMENT,
+                    "sabercat_renderer_set_mesh_instance_transform: instance "
+                        + std::to_string(instance) + " is out of range");
+    }
+    return guarded("sabercat_renderer_set_mesh_instance_transform",
+                   [&]
+                   {
+                       renderer->renderer->setMeshInstanceTransform(instance, glm::make_mat4(m));
+                       return SABERCAT_OK;
+                   });
+}
+
+SabercatResult sabercat_renderer_set_mesh_instance_visible(SabercatRenderer * renderer,
+                                                           uint32_t instance, int32_t visible)
+{
+    if (!renderer)
+    {
+        return fail(SABERCAT_ERROR_INVALID_ARGUMENT,
+                    "sabercat_renderer_set_mesh_instance_visible: null argument");
+    }
+    if (instance >= renderer->renderer->meshInstanceCount())
+    {
+        return fail(SABERCAT_ERROR_INVALID_ARGUMENT,
+                    "sabercat_renderer_set_mesh_instance_visible: instance "
+                        + std::to_string(instance) + " is out of range");
+    }
+    return guarded("sabercat_renderer_set_mesh_instance_visible",
+                   [&]
+                   {
+                       renderer->renderer->setMeshInstanceVisible(instance, visible != 0);
+                       return SABERCAT_OK;
+                   });
+}
+
+SabercatResult sabercat_renderer_set_mesh_render_settings(
+    SabercatRenderer * renderer, const SabercatMeshRenderSettings * settings)
+{
+    if (!renderer || !settings || settings->struct_size < sizeof(SabercatMeshRenderSettings))
+    {
+        return fail(SABERCAT_ERROR_INVALID_ARGUMENT,
+                    "sabercat_renderer_set_mesh_render_settings: null/short struct");
+    }
+    // Checked before the cast to the C++ enum; the C++ validator covers the rest.
+    if (settings->transparency_mode > SABERCAT_MESH_TRANSPARENCY_WEIGHTED_OIT)
+    {
+        return fail(SABERCAT_ERROR_INVALID_ARGUMENT,
+                    "sabercat_renderer_set_mesh_render_settings: transparency_mode is neither "
+                    "SORTED_LISTS nor WEIGHTED_OIT");
+    }
+    return guarded("sabercat_renderer_set_mesh_render_settings",
+                   [&]
+                   {
+                       renderer->renderer->setMeshRenderSettings(toMeshRenderSettings(*settings));
+                       return SABERCAT_OK;
+                   });
+}
+
+SabercatResult sabercat_renderer_get_mesh_render_settings(SabercatRenderer * renderer,
+                                                          SabercatMeshRenderSettings * out)
+{
+    if (!renderer || !out || out->struct_size < sizeof(SabercatMeshRenderSettings))
+    {
+        return fail(SABERCAT_ERROR_INVALID_ARGUMENT,
+                    "sabercat_renderer_get_mesh_render_settings: null argument or struct_size too "
+                    "small");
+    }
+    const sabercat::MeshRenderSettings & s = renderer->renderer->meshRenderSettings();
+    SabercatMeshRenderSettings value{};
+    value.near_depth = s.nearDepth;
+    value.occlusion_depth_bias = s.occlusionDepthBias;
+    value.mesh_shadow_bias = s.meshShadowBias;
+    value.shading_rate_threshold = s.shadingRateThreshold;
+    value.msaa_samples = s.msaaSamples;
+    value.shading_rate = s.shadingRate;
+    value.max_transparent_fragments = s.maxTransparentFragments;
+    value.transparency_mode = static_cast<uint32_t>(s.transparencyMode);
+    writeOutput(out, value);
+    return SABERCAT_OK;
 }
 
 } // extern "C"

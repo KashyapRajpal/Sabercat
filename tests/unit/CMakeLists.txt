@@ -15,6 +15,40 @@ endif()
 add_test(NAME command_buffer_test COMMAND $<TARGET_FILE:sabercat_command_buffer_test>)
 set_tests_properties(command_buffer_test PROPERTIES LABELS cpu TIMEOUT 60)
 
+# Host mesh readers (OBJ and MTL, glTF triangles, asset paths, probing) on fixtures
+# generated in a scratch folder. CPU only: it creates no Vulkan device.
+add_executable(sabercat_mesh_io_test mesh_io_test.cpp)
+target_link_libraries(sabercat_mesh_io_test PRIVATE sabercat)
+target_include_directories(sabercat_mesh_io_test PRIVATE ${PROJECT_SOURCE_DIR}/src/renderer)
+if(TARGET zlib)
+    add_custom_command(TARGET sabercat_mesh_io_test POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                $<TARGET_FILE:zlib> $<TARGET_FILE_DIR:sabercat_mesh_io_test>)
+endif()
+add_test(NAME mesh_io_test COMMAND $<TARGET_FILE:sabercat_mesh_io_test>)
+set_tests_properties(mesh_io_test PROPERTIES LABELS cpu TIMEOUT 300)
+
+# C ABI layout guard. Compiled as C against the public header only: every
+# struct size and field offset in include/sabercat/c_api.h is checked at
+# compile time. Nothing is linked; the test just runs the asserts.
+add_executable(sabercat_c_abi_layout_test c_abi_layout_test.c)
+set_target_properties(sabercat_c_abi_layout_test PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON)
+target_include_directories(sabercat_c_abi_layout_test PRIVATE ${PROJECT_SOURCE_DIR}/include)
+add_test(NAME c_abi_layout_test COMMAND $<TARGET_FILE:sabercat_c_abi_layout_test>)
+set_tests_properties(c_abi_layout_test PROPERTIES LABELS cpu TIMEOUT 60)
+
+# SPIR-V manifest: the SHA-256 of every shipped .comp.spv kernel must match
+# tests/spirv/manifest-sdk-<ver>.txt (checked by tests/spirv/check_spirv_manifest.cmake).
+# It is a CMake script, so it needs no GPU. It is registered before the optional
+# sabercat_compare block so that it runs even when no application is built.
+add_test(NAME spirv_manifest_test COMMAND ${CMAKE_COMMAND}
+        -DSABERCAT_SHADER_DIR=${SABERCAT_SHADER_DIR}
+        -DMANIFEST_DIR=${PROJECT_SOURCE_DIR}/tests/spirv
+        -DSLANGC=${SLANGC}
+        -P ${PROJECT_SOURCE_DIR}/tests/spirv/check_spirv_manifest.cmake)
+set_tests_properties(spirv_manifest_test PROPERTIES LABELS cpu TIMEOUT 60
+    SKIP_REGULAR_EXPRESSION "\\[SKIP\\]")
+
 # Golden-output test for the image comparison CLI. It runs sabercat_compare on
 # fixed fixtures and compares stdout, stderr, the exit code and any PNG it writes
 # byte-for-byte with files captured from a known-good build (see
@@ -50,6 +84,14 @@ if(TARGET sabercat_compare)
     set_tests_properties(test_cli_hdr PROPERTIES LABELS cpu TIMEOUT 600)
 endif()
 
+# Source scan of the read-only Viewer (apps/viewer/*.cpp): no project write path and no editing
+# control (see viewer_readonly_scan.cmake). A CMake script with no GPU; it needs only the Viewer
+# sources, so it is registered before the early return below.
+add_test(NAME viewer_readonly_scan COMMAND ${CMAKE_COMMAND}
+        -DVIEWER_DIR=${PROJECT_SOURCE_DIR}/apps/viewer
+        -P ${CMAKE_CURRENT_SOURCE_DIR}/viewer_readonly_scan.cmake)
+set_tests_properties(viewer_readonly_scan PROPERTIES LABELS cpu TIMEOUT 60)
+
 #
 # One executable covers the GPU-free parts of the apps: the orbit camera, the
 # Studio's document model and the app policy. It links their libraries, so it
@@ -63,14 +105,19 @@ add_executable(sabercat_unit_test
     main.cpp
     test_app_policy.cpp
     test_blue_noise.cpp
+    test_debug_gate.cpp
     test_edit_history.cpp
     test_edit_math.cpp
     test_file_association.cpp
     test_file_dialog.cpp
+    test_gizmo.cpp
+    test_gizmo_targets.cpp
+    test_mesh_placement.cpp
     test_orbit_camera.cpp
     test_studio_state.cpp
     test_surface_format.cpp
     test_system_info.cpp
+    test_transform_fields.cpp
 )
 # The image comparison tool is optional with the apps; its test is added only
 # when that library is built.

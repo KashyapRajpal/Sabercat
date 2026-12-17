@@ -16,6 +16,7 @@ Sabercat's own source code is copyright 2026 Kashyap Rajpal.
 | zstd (Meta) | 1.5.6 | Linked into spz, so it is linked into libsabercat. Static library shipped in the install. Used under its BSD-3-Clause option. | BSD-3-Clause |
 | libwebp (Google) | 1.6.0 | Linked into libsabercat (decode-only `webpdecoder`, for SOG scenes) and into sabercat_compare (WebP input). Static library shipped in the install. | BSD-3-Clause (with PATENTS grant) |
 | nlohmann/json | 3.12.0 | Header-only. Compiled into libsabercat (glTF, SOG and manifest JSON). Headers are not shipped. | MIT |
+| stb_image (Sean Barrett) | commit 6b5799b (header v2.34) | Compiled into libsabercat (`src/renderer/stb_image_impl.cpp`) for PNG and JPEG textures in mesh scenes. Fetched at configure time, SHA-256-pinned. Not shipped. | MIT or public domain (the user's choice; both texts below) |
 | Vulkan Memory Allocator (VMA) | 3.2.1 | Header-only, compiled into libsabercat (`src/renderer/vma_impl.cpp`) and used by public headers. From the Vulkan SDK when present, otherwise fetched at build time. Shipped in the SDK package's `include/vma/`. | MIT |
 | GLM | 1.0.1 | Header-only. Used by public and internal headers. From the Vulkan SDK when present, otherwise fetched at build time. Shipped in the SDK package's `include/glm/`. | MIT |
 | GLFW | 3.4 | Apps and examples only. Not part of libsabercat and not in the install. | zlib |
@@ -202,6 +203,48 @@ constitute direct or contributory patent infringement, or inducement of
 patent infringement, then any patent rights granted to you under this License
 for these implementations of WebM shall terminate as of the date such
 litigation is filed.
+```
+
+### stb_image, commit 6b5799b (MIT or public domain)
+
+Text source: stb_image.h at commit 6b5799bae8a1fe3792691ef4b72ae26434c3e799, fetched by CMake from https://raw.githubusercontent.com/nothings/stb/6b5799bae8a1fe3792691ef4b72ae26434c3e799/stb_image.h and SHA256-pinned. Upstream: https://github.com/nothings/stb. The license notice is the one at the end of that header, reproduced in full below.
+
+```text
+ALTERNATIVE A - MIT License
+Copyright (c) 2017 Sean Barrett
+Permission is hereby granted, free of charge, to any person obtaining a copy of
+this software and associated documentation files (the "Software"), to deal in
+the Software without restriction, including without limitation the rights to
+use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies
+of the Software, and to permit persons to whom the Software is furnished to do
+so, subject to the following conditions:
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+-------------------------------------------------------------------------------
+ALTERNATIVE B - Public Domain (www.unlicense.org)
+This is free and unencumbered software released into the public domain.
+Anyone is free to copy, modify, publish, use, compile, sell, or distribute this
+software, either in source code form or as a compiled binary, for any purpose,
+commercial or non-commercial, and by any means.
+In jurisdictions that recognize copyright laws, the author or authors of this
+software dedicate any and all copyright interest in the software to the public
+domain. We make this dedication for the benefit of the public at large and to
+the detriment of our heirs and successors. We intend this dedication to be an
+overt act of relinquishment in perpetuity of all present and future rights to
+this software under copyright law.
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN
+ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION
+WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 ```
 
 ### nlohmann/json 3.12.0 (MIT)

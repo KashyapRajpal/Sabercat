@@ -1,0 +1,216 @@
+// Copyright 2026 Kashyap Rajpal
+// SPDX-License-Identifier: Apache-2.0
+
+// Records, bindings and helpers of the lit (two-layer) triangle passes (plan 3.3, 8.9).
+// Shared by mesh_opaque_lit, mesh_resolve_lit, mesh_transparent_lit, gbuffer_rasterize_mesh
+// and deferred_lighting_mesh. The C++ mirror is src/renderer/mesh_lit_layout.h, which
+// static_asserts the sizes below. Everything here is internal, not ABI.
+//
+// Descriptor binding table (set 0 unless stated). A kernel uses only the entries it lists.
+//
+//   mesh_opaque_lit (graphics, dynamic rendering: three RGBA16F color attachments, D32 as mesh_opaque)
+//     set 0, binding 0  uniform buffer          MeshLitFrameParams (112 B)  vert | frag
+//     set 0, binding 1  storage buffer          MeshInstanceGpu[]           vert
+//     set 0, binding 2  storage buffer          MeshMaterialGpu[]           frag
+//     set 0, binding 3  storage buffer          MeshVertexGpu[]             vert
+//     set 1, binding 0  combined image sampler  base color (per material)   frag
+//     push constant     MeshDrawPush, 16 B      vert | frag
+//     color 0 = T1 RGBA16F: (unit world normal xyz, roughness)
+//     color 1 = T2 RGBA16F: (linear base color rgb = factor * texture, metallic)
+//     color 2 = T3 RGBA16F: (emissive rgb, 1.0)
+//
+//   mesh_resolve_lit (compute, 8x8, one kernel for every sample count)
+//     set 0, binding 0  sampled image           depth, Texture2D<float> (MAX-resolved for MSAA)
+//     set 0, binding 1  sampled image RGBA16F   T1 (resolved)
+//     set 0, binding 2  sampled image RGBA16F   T2 (resolved)
+//     set 0, binding 3  sampled image RGBA16F   T3 (resolved; alpha = coverage under MSAA)
+//     set 0, binding 4  storage image RG32F     opaqueDC (dO, cov), as mesh_resolve
+//     set 0, binding 5  storage image RGBA32F  layer B0 (below)
+//     set 0, binding 6  storage image RGBA32F  layer B1 (below)
+//     set 0, binding 7  storage image RGBA32F  layer B2 (below)
+//     push constant     MeshResolvePush, 16 B  compute
+//
+//   mesh_transparent_lit (graphics, no color attachment, D32 LOAD, no depth write, as mesh_transparent)
+//     set 0, binding 0  uniform buffer          MeshLitFrameParams          vert | frag
+//     set 0, binding 1  storage buffer          MeshInstanceGpu[]           vert
+//     set 0, binding 2  storage buffer          MeshMaterialGpu[]           frag
+//     set 0, binding 3  storage buffer          MeshVertexGpu[]             vert
+//     set 0, binding 11 storage buffer RW       MeshFragmentGpu[] (16 B, the unlit record)  frag
+//     set 0, binding 13 storage buffer RW       fragment counter block (mesh_common.slangh)  frag
+//     set 0, binding 14 storage buffer RW       MeshLitExtraGpu[] (20 B, same index)        frag
+//     set 1, binding 0  combined image sampler  base color (per material)   frag
+//     push constant     MeshDrawPush, 16 B      vert | frag
+//
+//   gbuffer_rasterize_mesh (compute, 16x16 tiles; the tile_rasterize_mesh walk)
+//     set 0, binding 0  storage buffer          ProjectedGaussian[]
+//     set 0, binding 1  storage buffer          sortedValues (uint)
+//     set 0, binding 2  storage buffer          tileRanges (uint2)
+//     set 0, binding 3  storage buffer          Surfel[] (relight_prepare, per Gaussian)
+//     set 0, binding 4  storage buffer RW       layer A plane 1: (sum w n xyz, sum w z)
+//     set 0, binding 5  storage buffer RW       layer A plane 2: (sum w base rgb, sum w roughness)
+//     set 0, binding 6  storage buffer RW       layer A plane 3: (sum w metallic, sum w ambient, covA, 0)
+//     set 0, binding 7  storage buffer RW       layer A plane 4: (sum w emission rgb, 0)
+//     set 0, binding 9  uniform buffer          MeshLayerParams, 16 B
+//     set 0, binding 10 storage image RG32F     opaqueDC (dO, cov), read with Load
+//     set 0, binding 11 storage buffer          MeshFragmentGpu[] (read)
+//     set 0, binding 12 storage image R32F      Tf, the front-walk transmittance T
+//     set 0, binding 14 storage buffer          MeshLitExtraGpu[] (read)
+//     push constant     CameraUniforms, 128 B  compute
+//
+//   deferred_lighting_mesh (compute, 16x16)
+//     set 0, binding 0  storage buffer          layer A plane 1 (read)
+//     set 0, binding 1  storage buffer          layer A plane 2 (read)
+//     set 0, binding 2  storage buffer          layer A plane 3 (read)
+//     set 0, binding 3  storage buffer          layer A plane 4 (read)
+//     set 0, binding 4  storage image RGBA32F   layer B0 (read with Load)
+//     set 0, binding 5  storage image RGBA32F   layer B1 (read)
+//     set 0, binding 6  storage image RGBA32F   layer B2 (read)
+//     set 0, binding 7  storage image RG32F     opaqueDC (read)
+//     set 0, binding 8  storage image R32F      Tf (read)
+//     set 0, binding 9  storage buffer          GpuLight[] (relight_common.slangh)
+//     set 0, binding 10 storage buffer          LightingParams[1]
+//     set 0, binding 11 storage buffer          visibilityA [light][pixel] float, SABERCAT_MAX_LIGHTS layers
+//     set 0, binding 12 storage buffer          visibilityB [light][pixel] float, same layout
+//     set 0, binding 13 storage buffer RW       litBuffer float4 (row-major width*height)
+//     set 0, binding 14 storage image RGBA32F   litImage (the composed output)
+//     no push constant
+//
+// Layer A (gbuffer_rasterize_mesh) and layer B (mesh_resolve_lit) are defined in the
+// comments below and in plan 3.3. Both are premultiplied or normalized as stated there, and
+// every value is in the same space as relight_prepare's surfels (asset/world space).
+//
+// Layer A: the splat and transparent-fragment walk of the front entries, plus the behind
+// entries weighted by (1 - cov), as in plan 3.1.3. Each plane is a sum of weights w_i times a
+// value, where the weights sum to covA. Dividing by covA gives the surface value.
+//   plane 1: (sum w n, sum w z)          n is the unit normal, z the linear camera depth d = -z
+//   plane 2: (sum w base, sum w rough)
+//   plane 3: (sum w metal, sum w ambient, covA, 0)   ambient is 1 for fragments
+//   plane 4: (sum w emission, 0)         transparent fragments only; splats have no emission
+//
+// Layer B (mesh_resolve_lit, RGBA32F, normalized by coverage, zero where cov = 0):
+//   B0 = (N'.xyz, roughness)   N' = normalize(T1.xyz), (0,0,1) if degenerate; roughness = T1.w / cov
+//   B1 = (base.rgb, metallic)  base = T2.rgb / cov (linear); metallic = T2.a / cov
+//   B2 = (emission.rgb, 0)     emission = T3.rgb / cov; the w channel is reserved, zero
+// Layer B's receiver is the exact dO of opaqueDC, not the layer A depth.
+
+#ifndef SABERCAT_MESH_LIT_COMMON_SLANGH
+#define SABERCAT_MESH_LIT_COMMON_SLANGH
+
+#include "mesh_common.slangh"
+
+// Lit payload binding (set 0), shared by the lit transparent and gbuffer kernels.
+#define SABERCAT_MESH_LIT_EXTRA_BINDING 14
+
+// Lit transparent payload (binding 14), 20 B. Same index as the MeshFragmentGpu record.
+// normalOct is the octahedral unit normal as snorm16 x (low half) and y (high half).
+// The baseRG, baseBRough and metalEmisR fields are packHalf2x16 pairs, low half first.
+// base is linear (not the display color of the unlit record).
+struct MeshLitExtraGpu // 20 B
+{
+    uint normalOct;     // 0
+    uint baseRG;        // 4: (base.r, base.g)
+    uint baseBRough;    // 8: (base.b, roughness)
+    uint metalEmisR;    // 12: (metallic, emissive.r)
+    uint emisGB;        // 16: (emissive.g, emissive.b)
+};
+
+// Frame data of the lit opaque and transparent passes (uniform buffer, binding 0). 112 B.
+// The camera position is the world-space position, used for the double-sided normal flip
+// (relight_prepare's rule: flip to face the camera).
+struct MeshLitFrameParams
+{
+    MeshFrameParams frame;  // 0, 96 B, the mesh_opaque frame data
+    float4 cameraPosition;  // 96: xyz world camera position, w zero
+};
+
+// Two packHalf2x16 fields, low half first (the same order as meshPackHalf2).
+float2 meshUnpackHalf2(uint packed)
+{
+    return float2(meshHalfToFloat(packed & 0xFFFFu), meshHalfToFloat(packed >> 16u));
+}
+
+// Octahedral encoding of a unit normal (Cigolle et al. 2014), quantized to snorm16 per axis.
+// A zero vector encodes as +z.
+uint meshLitEncodeNormal(float3 n)
+{
+    const float s = abs(n.x) + abs(n.y) + abs(n.z);
+    const float3 q = s > 0.0f ? n / s : float3(0.0f, 0.0f, 1.0f);
+    float2 e = q.xy;
+    if (q.z < 0.0f)
+    {
+        e = (1.0f - abs(q.yx)) * float2(q.x >= 0.0f ? 1.0f : -1.0f, q.y >= 0.0f ? 1.0f : -1.0f);
+    }
+    const int xi = int(round(clamp(e.x, -1.0f, 1.0f) * 32767.0f));
+    const int yi = int(round(clamp(e.y, -1.0f, 1.0f) * 32767.0f));
+    return (asuint(xi) & 0xFFFFu) | ((asuint(yi) & 0xFFFFu) << 16u);
+}
+
+// The unit normal of meshLitEncodeNormal's word.
+float3 meshLitDecodeNormal(uint packed)
+{
+    const int xi = asint(packed << 16u) >> 16;
+    const int yi = asint(packed) >> 16;
+    const float2 f = clamp(float2(float(xi), float(yi)) * (1.0f / 32767.0f), -1.0f, 1.0f);
+    float3 n = float3(f.x, f.y, 1.0f - abs(f.x) - abs(f.y));
+    const float t = max(-n.z, 0.0f);
+    n.xy += float2(n.x >= 0.0f ? -t : t, n.y >= 0.0f ? -t : t);
+    const float len = length(n);
+    return len > 0.0f ? n / len : float3(0.0f, 0.0f, 1.0f);
+}
+
+// Lit fragment fields of a MeshLitExtraGpu.
+float3 meshLitFragmentBase(MeshLitExtraGpu e)
+{
+    const float2 rg = meshUnpackHalf2(e.baseRG);
+    const float2 br = meshUnpackHalf2(e.baseBRough);
+    return float3(rg.x, rg.y, br.x);
+}
+
+float meshLitFragmentRoughness(MeshLitExtraGpu e)
+{
+    return meshUnpackHalf2(e.baseBRough).y;
+}
+
+float meshLitFragmentMetallic(MeshLitExtraGpu e)
+{
+    return meshUnpackHalf2(e.metalEmisR).x;
+}
+
+float3 meshLitFragmentEmission(MeshLitExtraGpu e)
+{
+    const float2 re = meshUnpackHalf2(e.metalEmisR);
+    const float2 gb = meshUnpackHalf2(e.emisGB);
+    return float3(re.y, gb.x, gb.y);
+}
+
+// World-space normal of a vertex, the cofactor transform of mesh_opaque's vsMain. The
+// result is unit length and sign-corrected for det < 0 (kMeshInstanceFlipWinding).
+float3 meshLitWorldNormal(MeshInstanceGpu inst, MeshVertexGpu v)
+{
+    const float3 n = float3(v.nx, v.ny, v.nz);
+    float3 nw = float3(inst.cof00 * n.x + inst.cof01 * n.y + inst.cof02 * n.z,
+                       inst.cof10 * n.x + inst.cof11 * n.y + inst.cof12 * n.z,
+                       inst.cof20 * n.x + inst.cof21 * n.y + inst.cof22 * n.z);
+    const float len2 = dot(nw, nw);
+    nw = len2 > 0.0f ? nw * rsqrt(len2) : float3(0.0f, 0.0f, 1.0f);
+    if ((inst.flags & kMeshInstanceFlipWinding) != 0u)
+    {
+        nw = -nw;
+    }
+    return nw;
+}
+
+// The shading normal of a surface point: unit length, and for double-sided materials flipped
+// to face the camera (relight_prepare.slang:77-80). Single-sided back faces are culled.
+float3 meshLitShadingNormal(float3 n, float3 worldPos, float3 cameraPos, bool doubleSided)
+{
+    const float len = length(n);
+    float3 unit = len > 0.0f ? n / len : float3(0.0f, 0.0f, 1.0f);
+    if (doubleSided && dot(unit, cameraPos - worldPos) < 0.0f)
+    {
+        unit = -unit;
+    }
+    return unit;
+}
+
+#endif

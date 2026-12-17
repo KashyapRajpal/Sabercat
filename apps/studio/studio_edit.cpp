@@ -62,11 +62,28 @@ uint32_t countOf(const ProjectLayer & layer)
     return static_cast<uint32_t>(layer.cloud->count());
 }
 
-// A world edit that changes nothing: no translation, no rotation, unit scale.
-bool isNoOpEdit(const TransformParams & params)
+// Throws std::invalid_argument for a world edit the transform cannot use.
+void checkWorldEdit(const glm::dmat3 & rotation, double scale, const glm::dvec3 & translation,
+                    const glm::dvec3 & pivot)
 {
-    return params.translation == glm::vec3(0.0f) && params.rotationDegrees == glm::vec3(0.0f)
-           && params.scale == 1.0f;
+    if (!(scale > 0.0) || !std::isfinite(scale))
+    {
+        throw std::invalid_argument("Studio: the transform scale must be a positive, finite number");
+    }
+    for (int axis = 0; axis < 3; ++axis)
+    {
+        if (!std::isfinite(translation[axis]) || !std::isfinite(pivot[axis]))
+        {
+            throw std::invalid_argument("Studio: the transform translation and pivot must be finite");
+        }
+        for (int row = 0; row < 3; ++row)
+        {
+            if (!std::isfinite(rotation[axis][row]))
+            {
+                throw std::invalid_argument("Studio: the transform rotation must be finite");
+            }
+        }
+    }
 }
 
 // Throws std::invalid_argument for a parameter the transform cannot use.
@@ -85,35 +102,18 @@ void checkTransformParams(const TransformParams & params)
     }
 }
 
-// The layer-space form of the world edit `params`, about its pivot. The pivot of a
-// selection centroid is read from the layer's data, so the caller must have restored
-// the pre-preview values first.
-LayerTransform layerSpaceOf(EditPass & pass, const ProjectLayer & layer, LayerEditState & es,
-                            const TransformParams & params)
+// The layer-space form of the world edit (rotation, scale, translation) about `pivot`, for a
+// layer placed by `layerTransform`. The identity edit gives the identity layer-space transform,
+// so the selection is not rewritten. The layer's placement does not change while a preview is
+// applied, so this may be taken before the preview is restored.
+LayerTransform worldLayerSpace(const LayerTransform & layerTransform, const glm::dmat3 & rotation, double scale,
+                               const glm::dvec3 & translation, const glm::dvec3 & pivot)
 {
-    if (isNoOpEdit(params))
+    if (rotation == glm::dmat3(1.0) && scale == 1.0 && translation == glm::dvec3(0.0))
     {
         return LayerTransform{};
     }
-    glm::dvec3 pivot(0.0);
-    switch (params.pivot)
-    {
-    case PivotMode::SelectionCentroid:
-    {
-        const MaskCentroid centroid = pass.maskedCentroid(*layer.cloud, *es.mask);
-        pivot = similarityOf(layer.transform).apply(centroid.centroid());
-        break;
-    }
-    case PivotMode::LayerOrigin:
-        pivot = glm::dvec3(layer.transform.translation);
-        break;
-    case PivotMode::WorldOrigin:
-        break;
-    }
-    const glm::dmat3 rotation = glm::mat3_cast(glm::dquat(glm::radians(glm::dvec3(params.rotationDegrees))));
-    const Similarity world = worldEditAboutPivot(rotation, static_cast<double>(params.scale),
-                                                 glm::dvec3(params.translation), pivot);
-    return layerSpaceEdit(layer.transform, world);
+    return layerSpaceEdit(layerTransform, worldEditAboutPivot(rotation, scale, translation, pivot));
 }
 
 // Runs one selection change on the active layer. `change(pass, layer, mask, count)`
@@ -188,6 +188,10 @@ const char * whyNotEditable(const StudioState & state)
         return "No layer selected";
     }
     const ProjectLayer & layer = state.project.layers[static_cast<size_t>(state.selectedLayer)];
+    if (layer.isMesh())
+    {
+        return "Selection tools work on splat layers";
+    }
     if (!layer.cloud)
     {
         return "The layer has no Gaussians";
@@ -362,9 +366,82 @@ uint32_t selectedCountOfActiveLayer(const StudioState & state)
 
 // --- Transform --------------------------------------------------------------
 
-void previewTransform(StudioState & state, Renderer & renderer, const TransformParams & params)
+namespace
+{
+
+// The rotation of a TransformParams: XYZ Euler degrees, glm's convention.
+glm::dmat3 rotationOf(const TransformParams & params)
+{
+    return glm::mat3_cast(glm::dquat(glm::radians(glm::dvec3(params.rotationDegrees))));
+}
+
+// The checks and the pivot a TransformParams edit starts from, on the active layer, which must be
+// editable and have a selection. A preview on another layer is canceled first. The selection
+// centroid is read after that, and a preview started without a frozen centroid (the gizmo's) is
+// canceled first, so the centroid is always the original one.
+glm::dvec3 prepareParamsEdit(StudioState & state, Renderer & renderer, const TransformParams & params)
 {
     checkTransformParams(params);
+    ProjectLayer & layer = requireEditable(state);
+    TransformPreview & preview = state.edit.preview;
+    if (preview.active && preview.layerId != layer.id)
+    {
+        // The preview is on another layer: that layer's data goes back first.
+        cancelTransformPreview(state, renderer);
+    }
+    ensureLayerGpu(state, renderer, layer);
+    if (editStateOf(state, layer).selectedCount == 0)
+    {
+        throw std::runtime_error("Studio: select Gaussians before transforming them");
+    }
+    switch (params.pivot)
+    {
+    case PivotMode::SelectionCentroid:
+        if (preview.active && !preview.centroidCached)
+        {
+            cancelTransformPreview(state, renderer);
+        }
+        return selectionCentroidWorld(state, renderer);
+    case PivotMode::LayerOrigin:
+        return glm::dvec3(layer.transform.translation);
+    case PivotMode::WorldOrigin:
+        break;
+    }
+    return glm::dvec3(0.0);
+}
+
+} // namespace
+
+glm::dvec3 selectionCentroidWorld(const StudioState & state, Renderer & renderer)
+{
+    const char * why = whyNotEditable(state);
+    if (*why != '\0')
+    {
+        throw std::runtime_error(std::string(why) + ": select a visible, unlocked layer to edit it");
+    }
+    const ProjectLayer & layer = state.project.layers[static_cast<size_t>(state.selectedLayer)];
+    const TransformPreview & preview = state.edit.preview;
+    if (preview.active && preview.layerId == layer.id && preview.centroidCached)
+    {
+        return preview.centroidWorld;
+    }
+    if (preview.active && !preview.appliedLayerSpace.isIdentity())
+    {
+        throw std::runtime_error("Studio: a transform preview is applied and its selection centroid was not frozen");
+    }
+    const auto it = state.edit.layers.find(layer.id);
+    if (it == state.edit.layers.end() || it->second.mask == nullptr || it->second.selectedCount == 0)
+    {
+        throw std::runtime_error("Studio: select Gaussians first");
+    }
+    const MaskCentroid centroid = renderer.editPass().maskedCentroid(*layer.cloud, *it->second.mask);
+    return similarityOf(layer.transform).apply(centroid.centroid());
+}
+
+void previewWorldEdit(StudioState & state, Renderer & renderer, const glm::dmat3 & rotation, double scale,
+                      const glm::dvec3 & translation, const glm::dvec3 & pivot)
+{
+    checkWorldEdit(rotation, scale, translation, pivot);
     ProjectLayer & layer = requireEditable(state);
     TransformPreview & preview = state.edit.preview;
     if (preview.active && preview.layerId != layer.id)
@@ -379,6 +456,8 @@ void previewTransform(StudioState & state, Renderer & renderer, const TransformP
         throw std::runtime_error("Studio: select Gaussians before transforming them");
     }
     EditPass & pass = renderer.editPass();
+    // Taken before anything changes, so a throw leaves no half-started preview.
+    const LayerTransform layerSpace = worldLayerSpace(layer.transform, rotation, scale, translation, pivot);
 
     if (!preview.active)
     {
@@ -392,6 +471,7 @@ void previewTransform(StudioState & state, Renderer & renderer, const TransformP
         preview.hostStaleBefore = es.hostStale;
         preview.appliedLayerSpace = LayerTransform{};
         preview.renderer = &renderer;
+        preview.centroidCached = false;
         preview.active = true;
     }
     else if (!preview.appliedLayerSpace.isIdentity())
@@ -400,13 +480,25 @@ void previewTransform(StudioState & state, Renderer & renderer, const TransformP
         preview.appliedLayerSpace = LayerTransform{};
     }
 
-    // After the restore, so a selection-centroid pivot is the original centroid.
-    const LayerTransform layerSpace = layerSpaceOf(pass, layer, es, params);
     pass.transformSelected(*layer.cloud, *es.mask, layerSpace);
     preview.appliedLayerSpace = layerSpace;
     es.localBounds = widenedBounds(preview.baseBounds, layerSpace);
     es.hostStale = true;
     state.sceneDirty = true;
+}
+
+void previewTransform(StudioState & state, Renderer & renderer, const TransformParams & params)
+{
+    const glm::dvec3 pivot = prepareParamsEdit(state, renderer, params);
+    const bool starting = !state.edit.preview.active;
+    previewWorldEdit(state, renderer, rotationOf(params), static_cast<double>(params.scale),
+                     glm::dvec3(params.translation), pivot);
+    if (starting && params.pivot == PivotMode::SelectionCentroid)
+    {
+        // Frozen when the preview starts, and kept until it commits or cancels.
+        state.edit.preview.centroidWorld = pivot;
+        state.edit.preview.centroidCached = true;
+    }
 }
 
 void cancelTransformPreview(StudioState & state)
@@ -449,7 +541,15 @@ void cancelTransformPreview(StudioState & state, Renderer & renderer)
 
 void commitTransform(StudioState & state, Renderer & renderer, const TransformParams & params)
 {
-    previewTransform(state, renderer, params);
+    const glm::dvec3 pivot = prepareParamsEdit(state, renderer, params);
+    commitWorldEdit(state, renderer, rotationOf(params), static_cast<double>(params.scale),
+                    glm::dvec3(params.translation), pivot);
+}
+
+void commitWorldEdit(StudioState & state, Renderer & renderer, const glm::dmat3 & rotation, double scale,
+                     const glm::dvec3 & translation, const glm::dvec3 & pivot)
+{
+    previewWorldEdit(state, renderer, rotation, scale, translation, pivot);
     TransformPreview & preview = state.edit.preview;
     const std::string layerId = preview.layerId;
     const LayerTransform layerSpace = preview.appliedLayerSpace;

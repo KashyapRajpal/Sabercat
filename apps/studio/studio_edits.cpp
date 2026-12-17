@@ -10,6 +10,7 @@
 #include "sabercat/renderer.h"
 
 #include <algorithm>
+#include <cstring>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -244,6 +245,30 @@ std::size_t cloudBytes(const ProjectLayer & layer)
     return cloud.count() * perGaussian;
 }
 
+// The host footprint of a layer's content, as the budget counts it: a cloud's (cloudBytes),
+// or a mesh layer's scene (vertices, indices and texture pixels). 0 when the layer has neither.
+std::size_t layerBytes(const ProjectLayer & layer)
+{
+    if (layer.cloud)
+        return cloudBytes(layer);
+    if (layer.mesh)
+        return meshSceneBytes(layer.mesh->scene.get());
+    return 0;
+}
+
+// True when the layer `id` is a mesh layer. False when the project has no such layer.
+bool isMeshLayer(const StudioState & state, const std::string & id)
+{
+    for (const ProjectLayer & layer : state.project.layers)
+    {
+        if (layer.id == id)
+        {
+            return layer.isMesh();
+        }
+    }
+    return false;
+}
+
 // The error for a layer-list or layer-property command whose layer is not in the project.
 std::runtime_error missingLayer(const std::string & id)
 {
@@ -330,8 +355,9 @@ void restoreLayer(StudioState & state, const ProjectLayer & layer, int index, La
 
 // --- LayerOpCommand ---------------------------------------------------------
 
-LayerOpCommand::LayerOpCommand(StudioState & stateRef, std::string id, std::string text, std::size_t byteCount)
-    : state(&stateRef), layerId(std::move(id)), m_label(std::move(text)), m_bytes(byteCount)
+LayerOpCommand::LayerOpCommand(StudioState & stateRef, std::string id, std::string text, std::size_t byteCount,
+                               bool mesh)
+    : state(&stateRef), layerId(std::move(id)), m_label(std::move(text)), m_bytes(byteCount), m_mesh(mesh)
 {
 }
 
@@ -355,23 +381,37 @@ ProjectLayer & LayerOpCommand::layer()
     return state->project.layers[static_cast<size_t>(index)];
 }
 
-void LayerOpCommand::markChanged()
+void LayerOpCommand::markChanged(LayerChange kind)
 {
     state->dirty = true;
-    state->sceneDirty = true;
+    if (!m_mesh)
+    {
+        // A splat layer: every change is a splat merge, as before the mesh layers.
+        state->sceneDirty = true;
+        return;
+    }
+    if (kind == LayerChange::Structure)
+    {
+        state->meshesDirty = true;
+    }
+    else if (kind == LayerChange::Placement)
+    {
+        state->meshPlacementDirty = true;
+    }
 }
 
 void LayerOpCommand::setSelection(int index)
 {
     const int count = static_cast<int>(state->project.layers.size());
     state->selectedLayer = std::clamp(index, -1, count - 1);
+    state->selectedInstance = -1;
 }
 
 // --- AddLayerCommand --------------------------------------------------------
 
 AddLayerCommand::AddLayerCommand(StudioState & stateRef, const ProjectLayer & added, int index,
                                  int selectedBefore, int selectedAfter)
-    : LayerOpCommand(stateRef, added.id, "Add layer " + added.name, cloudBytes(added)),
+    : LayerOpCommand(stateRef, added.id, "Add layer " + added.name, layerBytes(added), added.isMesh()),
       m_index(index),
       m_selectedBefore(selectedBefore),
       m_selectedAfter(selectedAfter)
@@ -389,7 +429,7 @@ void AddLayerCommand::undo()
     ReplayGuard replay(state->edit);
     m_held = takeLayer(*state, layerId, m_index, m_node);
     setSelection(m_selectedBefore);
-    markChanged();
+    markChanged(LayerChange::Structure);
 }
 
 void AddLayerCommand::redo()
@@ -402,14 +442,14 @@ void AddLayerCommand::redo()
     restoreLayer(*state, *m_held, m_index, m_node);
     m_held.reset();
     setSelection(m_selectedAfter);
-    markChanged();
+    markChanged(LayerChange::Structure);
 }
 
 // --- RemoveLayerCommand -----------------------------------------------------
 
 RemoveLayerCommand::RemoveLayerCommand(StudioState & stateRef, ProjectLayer removed, LayerEditNode node,
                                        int index, int selectedBefore, int selectedAfter)
-    : LayerOpCommand(stateRef, removed.id, "Remove layer " + removed.name, cloudBytes(removed)),
+    : LayerOpCommand(stateRef, removed.id, "Remove layer " + removed.name, layerBytes(removed), removed.isMesh()),
       m_index(index),
       m_selectedBefore(selectedBefore),
       m_selectedAfter(selectedAfter),
@@ -428,7 +468,7 @@ void RemoveLayerCommand::undo()
     restoreLayer(*state, *m_held, m_index, m_node);
     m_held.reset();
     setSelection(m_selectedBefore);
-    markChanged();
+    markChanged(LayerChange::Structure);
 }
 
 void RemoveLayerCommand::redo()
@@ -436,14 +476,14 @@ void RemoveLayerCommand::redo()
     ReplayGuard replay(state->edit);
     m_held = takeLayer(*state, layerId, m_index, m_node);
     setSelection(m_selectedAfter);
-    markChanged();
+    markChanged(LayerChange::Structure);
 }
 
 // --- MoveLayerCommand -------------------------------------------------------
 
 MoveLayerCommand::MoveLayerCommand(StudioState & stateRef, std::string id, int fromIndex, int toIndex,
                                    int selectedBefore, int selectedAfter)
-    : LayerOpCommand(stateRef, id, "Move layer " + nameOfLayer(stateRef, id), 0),
+    : LayerOpCommand(stateRef, id, "Move layer " + nameOfLayer(stateRef, id), 0, isMeshLayer(stateRef, id)),
       m_fromIndex(fromIndex),
       m_toIndex(toIndex),
       m_selectedBefore(selectedBefore),
@@ -456,7 +496,7 @@ void MoveLayerCommand::undo()
     ReplayGuard replay(state->edit);
     moveTo(m_fromIndex);
     setSelection(m_selectedBefore);
-    markChanged();
+    markChanged(LayerChange::Structure);
 }
 
 void MoveLayerCommand::redo()
@@ -464,7 +504,7 @@ void MoveLayerCommand::redo()
     ReplayGuard replay(state->edit);
     moveTo(m_toIndex);
     setSelection(m_selectedAfter);
-    markChanged();
+    markChanged(LayerChange::Structure);
 }
 
 void MoveLayerCommand::moveTo(int index)
@@ -493,7 +533,7 @@ void MoveLayerCommand::moveTo(int index)
 
 RenameLayerCommand::RenameLayerCommand(StudioState & stateRef, std::string id, std::string before,
                                        std::string after)
-    : LayerOpCommand(stateRef, id, "Rename layer", before.size() + after.size()),
+    : LayerOpCommand(stateRef, id, "Rename layer", before.size() + after.size(), false),
       m_before(std::move(before)),
       m_after(std::move(after))
 {
@@ -503,20 +543,20 @@ void RenameLayerCommand::undo()
 {
     ReplayGuard replay(state->edit);
     layer().name = m_before;
-    markChanged();
+    markChanged(LayerChange::Metadata);
 }
 
 void RenameLayerCommand::redo()
 {
     ReplayGuard replay(state->edit);
     layer().name = m_after;
-    markChanged();
+    markChanged(LayerChange::Metadata);
 }
 
 // --- LayerVisibilityCommand -------------------------------------------------
 
 LayerVisibilityCommand::LayerVisibilityCommand(StudioState & stateRef, std::string id, bool before, bool after)
-    : LayerOpCommand(stateRef, id, (after ? "Show layer " : "Hide layer ") + nameOfLayer(stateRef, id), 0),
+    : LayerOpCommand(stateRef, id, (after ? "Show layer " : "Hide layer ") + nameOfLayer(stateRef, id), 0, isMeshLayer(stateRef, id)),
       m_before(before),
       m_after(after)
 {
@@ -526,21 +566,21 @@ void LayerVisibilityCommand::undo()
 {
     ReplayGuard replay(state->edit);
     layer().visible = m_before;
-    markChanged();
+    markChanged(LayerChange::Placement);
 }
 
 void LayerVisibilityCommand::redo()
 {
     ReplayGuard replay(state->edit);
     layer().visible = m_after;
-    markChanged();
+    markChanged(LayerChange::Placement);
 }
 
 // --- LayerTransformCommand --------------------------------------------------
 
 LayerTransformCommand::LayerTransformCommand(StudioState & stateRef, std::string id, const LayerTransform & before,
                                              const LayerTransform & after)
-    : LayerOpCommand(stateRef, id, "Layer transform " + nameOfLayer(stateRef, id), 0),
+    : LayerOpCommand(stateRef, id, "Layer transform " + nameOfLayer(stateRef, id), 0, isMeshLayer(stateRef, id)),
       m_before(before),
       m_after(after)
 {
@@ -550,14 +590,247 @@ void LayerTransformCommand::undo()
 {
     ReplayGuard replay(state->edit);
     layer().transform = m_before;
-    markChanged();
+    markChanged(LayerChange::Placement);
 }
 
 void LayerTransformCommand::redo()
 {
     ReplayGuard replay(state->edit);
     layer().transform = m_after;
-    markChanged();
+    markChanged(LayerChange::Placement);
 }
+
+// --- Mesh layers and grouped steps ------------------------------------------
+
+namespace
+{
+
+// The mesh record of `layer`, which must be a mesh layer. Throws std::runtime_error otherwise.
+ProjectMeshLayer & meshOf(ProjectLayer & layer)
+{
+    if (!layer.mesh)
+    {
+        throw std::runtime_error("Studio: layer " + layer.id + " is not a mesh layer");
+    }
+    return *layer.mesh;
+}
+
+// Puts a source state into a mesh record (the scene is shared, the path is absolute).
+void applySource(ProjectMeshLayer & mesh, const MeshSourceState & source)
+{
+    mesh.scene = source.scene;
+    mesh.sourcePath = source.sourcePath;
+    mesh.problem = source.problem;
+    mesh.warnings = source.warnings;
+    mesh.sourceBytes = source.sourceBytes;
+    mesh.instanceCount = source.instanceCount;
+}
+
+} // namespace
+
+MeshSourceState sourceOf(const ProjectMeshLayer & mesh)
+{
+    MeshSourceState source;
+    source.scene = mesh.scene;
+    source.sourcePath = mesh.sourcePath;
+    source.problem = mesh.problem;
+    source.warnings = mesh.warnings;
+    source.sourceBytes = mesh.sourceBytes;
+    source.instanceCount = mesh.instanceCount;
+    return source;
+}
+
+std::size_t meshSceneBytes(const MeshScene * scene)
+{
+    if (scene == nullptr)
+    {
+        return 0;
+    }
+    std::size_t bytes = scene->vertices.size() * sizeof(MeshVertex) + scene->indices.size() * sizeof(uint32_t);
+    for (const MeshTexture & texture : scene->textures)
+    {
+        bytes += texture.rgba8.size();
+    }
+    return bytes;
+}
+
+bool sameMeshPlacement(const MeshLayerPlacement & a, const MeshLayerPlacement & b)
+{
+    // MeshLayerPlacement has no padding (a static_assert in project.h), so the bytes are the value.
+    return std::memcmp(&a, &b, sizeof a) == 0;
+}
+
+#if SABERCAT_STUDIO_INSTANCE_EDITING
+bool sameMeshOverride(const std::optional<MeshInstanceOverride> & a, const std::optional<MeshInstanceOverride> & b)
+{
+    if (a.has_value() != b.has_value())
+    {
+        return false;
+    }
+    return !a.has_value() || std::memcmp(&*a, &*b, sizeof(MeshInstanceOverride)) == 0;
+}
+
+std::optional<MeshInstanceOverride> meshOverrideOf(const std::vector<MeshInstanceOverride> & overrides,
+                                                   uint32_t instance)
+{
+    const auto it = std::lower_bound(overrides.begin(), overrides.end(), instance,
+                                     [](const MeshInstanceOverride & o, uint32_t i) { return o.instance < i; });
+    if (it != overrides.end() && it->instance == instance)
+    {
+        return *it;
+    }
+    return std::nullopt;
+}
+
+void setMeshOverrideOf(std::vector<MeshInstanceOverride> & overrides, uint32_t instance,
+                       const std::optional<MeshInstanceOverride> & value)
+{
+    const auto it = std::lower_bound(overrides.begin(), overrides.end(), instance,
+                                     [](const MeshInstanceOverride & o, uint32_t i) { return o.instance < i; });
+    const bool present = it != overrides.end() && it->instance == instance;
+    if (!value)
+    {
+        if (present)
+        {
+            overrides.erase(it);
+        }
+        return;
+    }
+    MeshInstanceOverride stored = *value;
+    stored.instance = instance;
+    if (present)
+    {
+        *it = stored;
+    }
+    else
+    {
+        overrides.insert(it, stored);
+    }
+}
+#endif
+
+// --- CompoundCommand --------------------------------------------------------
+
+CompoundCommand::CompoundCommand(std::string text, std::vector<std::unique_ptr<EditCommand>> children)
+    : m_label(std::move(text)), m_children(std::move(children)), m_bytes(0)
+{
+    for (const std::unique_ptr<EditCommand> & child : m_children)
+    {
+        if (!child)
+        {
+            throw std::invalid_argument("Studio: a grouped step has no command");
+        }
+        m_bytes += child->bytes();
+    }
+}
+
+void CompoundCommand::undo()
+{
+    for (auto it = m_children.rbegin(); it != m_children.rend(); ++it)
+    {
+        (*it)->undo();
+    }
+}
+
+void CompoundCommand::redo()
+{
+    for (const std::unique_ptr<EditCommand> & child : m_children)
+    {
+        child->redo();
+    }
+}
+
+std::string CompoundCommand::label() const
+{
+    return m_label;
+}
+
+std::size_t CompoundCommand::bytes() const
+{
+    return m_bytes;
+}
+
+// --- MeshPlacementCommand ---------------------------------------------------
+
+MeshPlacementCommand::MeshPlacementCommand(StudioState & stateRef, std::string id, const MeshLayerPlacement & before,
+                                           const MeshLayerPlacement & after)
+    : LayerOpCommand(stateRef, id, "Mesh placement " + nameOfLayer(stateRef, id), 0, true),
+      m_before(before),
+      m_after(after)
+{
+}
+
+void MeshPlacementCommand::undo()
+{
+    ReplayGuard replay(state->edit);
+    meshOf(layer()).placement = m_before;
+    markChanged(LayerChange::Placement);
+}
+
+void MeshPlacementCommand::redo()
+{
+    ReplayGuard replay(state->edit);
+    meshOf(layer()).placement = m_after;
+    markChanged(LayerChange::Placement);
+}
+
+// --- RelinkMeshLayerCommand -------------------------------------------------
+
+RelinkMeshLayerCommand::RelinkMeshLayerCommand(StudioState & stateRef, std::string id, std::string text,
+                                               MeshSourceState before, MeshSourceState after)
+    : LayerOpCommand(stateRef, id, std::move(text),
+                     meshSceneBytes(before.scene.get()) + meshSceneBytes(after.scene.get()), true),
+      m_before(std::move(before)),
+      m_after(std::move(after))
+{
+}
+
+void RelinkMeshLayerCommand::undo()
+{
+    ReplayGuard replay(state->edit);
+    applySource(meshOf(layer()), m_before);
+    markChanged(LayerChange::Structure);
+}
+
+void RelinkMeshLayerCommand::redo()
+{
+    ReplayGuard replay(state->edit);
+    applySource(meshOf(layer()), m_after);
+    markChanged(LayerChange::Structure);
+}
+
+#if SABERCAT_STUDIO_INSTANCE_EDITING
+// --- MeshInstanceCommand ----------------------------------------------------
+
+MeshInstanceCommand::MeshInstanceCommand(StudioState & stateRef, std::string id, uint32_t instance,
+                                         std::optional<MeshInstanceOverride> before,
+                                         std::optional<MeshInstanceOverride> after)
+    : LayerOpCommand(stateRef, id, "Mesh instance " + nameOfLayer(stateRef, id) + " " + std::to_string(instance),
+                     2 * sizeof(MeshInstanceOverride), true),
+      m_instance(instance),
+      m_before(before),
+      m_after(after)
+{
+}
+
+void MeshInstanceCommand::undo()
+{
+    ReplayGuard replay(state->edit);
+    put(m_before);
+    markChanged(LayerChange::Placement);
+}
+
+void MeshInstanceCommand::redo()
+{
+    ReplayGuard replay(state->edit);
+    put(m_after);
+    markChanged(LayerChange::Placement);
+}
+
+void MeshInstanceCommand::put(const std::optional<MeshInstanceOverride> & value)
+{
+    setMeshOverrideOf(meshOf(layer()).overrides, m_instance, value);
+}
+#endif
 
 } // namespace sabercat::studio

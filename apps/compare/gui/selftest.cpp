@@ -2191,12 +2191,17 @@ SceneFiles writeSyntheticScenes(sabercat::Renderer & host, const std::string & o
 class ScratchScene
 {
   public:
+    // meshPath, when not empty, adds the file's meshes to the splat scene (a mixed frame).
     ScratchScene(const sabercat::Renderer & host, const std::string & shaderDir, const std::string & path,
-                 uint32_t width, uint32_t height)
+                 uint32_t width, uint32_t height, const std::string & meshPath = std::string())
         : m_renderer(std::make_unique<sabercat::Renderer>(width, height, sabercat::DepthLayout::DepthCoverageFront))
     {
         m_renderer->initializeBorrowed(host.vulkanContext(), host.enabledDeviceFeatures(), shaderDir);
         m_renderer->loadScene(path.c_str());
+        if (!meshPath.empty())
+        {
+            m_renderer->loadMeshes(meshPath);
+        }
     }
     ~ScratchScene()
     {
@@ -2370,6 +2375,177 @@ void checkSceneRenders(GpuContext & context, sabercat::Renderer & host, const Sc
                 results.fail(std::string("scene ") + formats[f] + " has no partial coverage or no background gaps");
             }
         }
+    }
+}
+
+// A little-endian 32-bit word, appended to a binary string.
+void appendLe32(std::string & out, uint32_t value)
+{
+    for (int shift = 0; shift < 32; shift += 8)
+    {
+        out.push_back(static_cast<char>((value >> shift) & 0xffu));
+    }
+}
+
+void appendLeFloat(std::string & out, float value)
+{
+    uint32_t bits = 0;
+    std::memcpy(&bits, &value, sizeof(bits));
+    appendLe32(out, bits);
+}
+
+// A binary glTF with no splats: a red triangle and a green quad (two triangles) in the unit
+// cube, facing the orbit camera's default pose. Written to outDir; no repository asset.
+void writeMeshGlb(const std::string & path)
+{
+    const float positions[] = {
+        -0.8f, -0.6f, 0.0f, 0.2f, -0.6f, 0.0f, -0.3f, 0.5f, 0.0f,                       // triangle
+        0.3f,  -0.5f, 0.0f, 0.8f, -0.5f, 0.0f, 0.8f, 0.4f, 0.0f, 0.3f, 0.4f, 0.0f,    // quad
+    };
+    const uint16_t triangleIndices[3] = {0, 1, 2};
+    const uint16_t quadIndices[6] = {0, 1, 2, 0, 2, 3};
+    // Offsets: triangle positions 0..36, quad positions 36..84, indices 84..90 and 90..102.
+    std::string bin;
+    for (const float value : positions)
+    {
+        appendLeFloat(bin, value);
+    }
+    for (const uint16_t index : triangleIndices)
+    {
+        bin.push_back(static_cast<char>(index & 0xffu));
+        bin.push_back(static_cast<char>(index >> 8));
+    }
+    for (const uint16_t index : quadIndices)
+    {
+        bin.push_back(static_cast<char>(index & 0xffu));
+        bin.push_back(static_cast<char>(index >> 8));
+    }
+    const std::string json =
+        R"({"asset":{"version":"2.0"},"scene":0,"scenes":[{"nodes":[0]}],"nodes":[{"mesh":0}],)"
+        R"("meshes":[{"primitives":[{"attributes":{"POSITION":0},"indices":2,"material":0},)"
+        R"({"attributes":{"POSITION":1},"indices":3,"material":1}]}],)"
+        R"("materials":[{"pbrMetallicRoughness":{"baseColorFactor":[1,0,0,1],"metallicFactor":0,"roughnessFactor":1}},)"
+        R"({"pbrMetallicRoughness":{"baseColorFactor":[0,1,0,1],"metallicFactor":0,"roughnessFactor":1}}],)"
+        R"("accessors":[{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3","min":[-0.8,-0.6,0],"max":[0.2,0.5,0]},)"
+        R"({"bufferView":1,"componentType":5126,"count":4,"type":"VEC3","min":[0.3,-0.5,0],"max":[0.8,0.4,0]},)"
+        R"({"bufferView":2,"componentType":5123,"count":3,"type":"SCALAR"},)"
+        R"({"bufferView":3,"componentType":5123,"count":6,"type":"SCALAR"}],)"
+        R"("bufferViews":[{"buffer":0,"byteOffset":0,"byteLength":36},{"buffer":0,"byteOffset":36,"byteLength":48},)"
+        R"({"buffer":0,"byteOffset":84,"byteLength":6},{"buffer":0,"byteOffset":90,"byteLength":12}],)"
+        R"("buffers":[{"byteLength":102}]})";
+    std::string jsonChunk = json;
+    while (jsonChunk.size() % 4 != 0)
+    {
+        jsonChunk.push_back(' ');
+    }
+    while (bin.size() % 4 != 0)
+    {
+        bin.push_back('\0');
+    }
+    std::string file = "glTF";
+    appendLe32(file, 2);
+    appendLe32(file, static_cast<uint32_t>(12 + 8 + jsonChunk.size() + 8 + bin.size()));
+    appendLe32(file, static_cast<uint32_t>(jsonChunk.size()));
+    appendLe32(file, 0x4E4F534Au); // "JSON"
+    file += jsonChunk;
+    appendLe32(file, static_cast<uint32_t>(bin.size()));
+    appendLe32(file, 0x004E4942u); // "BIN\0"
+    file += bin;
+    std::ofstream out(pathFromUtf8(path), std::ios::binary);
+    out.write(file.data(), static_cast<std::streamsize>(file.size()));
+    if (!out.good())
+    {
+        throw std::runtime_error("could not write " + path);
+    }
+}
+
+// Mesh scenes (1.2): a mesh-only GLB through SceneSource loads, renders a non-empty frame,
+// repeats it bit for bit (and so does a second source of the same file), and has no depth
+// layout, since a frame with meshes and no splats runs no splat stop. A mixed frame (the
+// synthetic PLY and the same triangles on one renderer) exports its Differentiable depth:
+// finite wherever it is covered, and bit-identical across two forwards.
+void checkMeshScene(GpuContext & context, sabercat::Renderer & host, const SceneFiles & files,
+                    const std::string & outDir, const std::string & shaderDir, Results & results)
+{
+    if (!host.meshesSupported())
+    {
+        std::cout << "[SKIP] mesh scenes: this device cannot render meshes" << std::endl;
+        return;
+    }
+    const std::string glb = joinPath(outDir, "synthetic_mesh.glb");
+    writeMeshGlb(glb);
+    SceneSettings settings;
+    settings.width = kSceneWidth;
+    settings.height = kSceneHeight;
+    const sabercat::Camera camera = sceneCamera(0).toCamera(kSceneWidth, kSceneHeight);
+
+    SceneSource source(context, host, glb, settings, false);
+    if (source.status() != SourceStatus::Ready)
+    {
+        results.fail("mesh scene did not load: " + source.statusMessage());
+        return;
+    }
+    const bool rendered = source.render(camera, 1);
+    const std::vector<float> color = downloadFloats(context, source.color(), kScenePixels * 4);
+    const AlphaCensus census = alphaCensus(color);
+
+    SceneSource twin(context, host, glb, settings, false);
+    const bool twinRendered = twin.render(camera, 1);
+    const std::vector<float> twinColor = downloadFloats(context, twin.color(), kScenePixels * 4);
+    const size_t twinMismatches = bitMismatches(color, twinColor);
+
+    const bool repeated = source.render(camera, 2); // the camera generation moved: a fresh render
+    const std::vector<float> again = downloadFloats(context, source.color(), kScenePixels * 4);
+    const size_t repeatMismatches = bitMismatches(color, again);
+
+    float probe[4] = {};
+    uint32_t probeCount = 0;
+    const bool noDepth = !source.hasSplats() && !source.depth().valid() && !source.readDepthRaw(0, 0, probe, probeCount)
+        && source.hostData() == nullptr;
+    const bool painted = census.partial + census.opaque > 0;
+    std::cout << strf("[selftest] mesh scene: rendered=%d/%d/%d painted=%d (opaque=%zu partial=%zu empty=%zu) "
+                      "repeat mismatches=%zu twin mismatches=%zu no depth=%d\n",
+                      rendered ? 1 : 0, twinRendered ? 1 : 0, repeated ? 1 : 0, painted ? 1 : 0, census.opaque,
+                      census.partial, census.empty, repeatMismatches, twinMismatches, noDepth ? 1 : 0);
+    if (!rendered || !twinRendered || !repeated || !painted || repeatMismatches != 0 || twinMismatches != 0
+        || !noDepth)
+    {
+        results.fail("mesh scene: not rendered, not painted, not deterministic, or a depth layout was exposed");
+    }
+
+    // Mixed frame: the synthetic splats and the triangles on one renderer.
+    ScratchScene mixed(host, shaderDir, files.ply, kSceneWidth, kSceneHeight, glb);
+    mixed.renderer().setCamera(camera);
+    mixed.renderer().forward(RenderMode::Differentiable);
+    const std::vector<float> depthA = mixed.renderer().readDepth();
+    mixed.renderer().forward(RenderMode::Differentiable);
+    const std::vector<float> depthB = mixed.renderer().readDepth();
+    size_t covered = 0;
+    size_t badDepth = 0;
+    if (depthA.size() != kScenePixels * 4)
+    {
+        results.fail("mixed depth export has the wrong size");
+        return;
+    }
+    for (size_t i = 0; i < kScenePixels; ++i)
+    {
+        const float depth = depthA[i * 4];
+        const float coverage = depthA[i * 4 + 1];
+        if (coverage > 0.0f)
+        {
+            ++covered;
+            if (!std::isfinite(depth) || depth <= 0.0f)
+            {
+                ++badDepth;
+            }
+        }
+    }
+    const size_t depthMismatches = bitMismatches(depthA, depthB);
+    std::cout << strf("[selftest] mixed depth export: covered=%zu bad=%zu repeat mismatches=%zu\n", covered,
+                      badDepth, depthMismatches);
+    if (covered == 0 || badDepth != 0 || depthMismatches != 0)
+    {
+        results.fail("mixed depth export: no coverage, a non-finite covered depth, or a non-repeatable depth");
     }
 }
 
@@ -4509,6 +4685,8 @@ void runSceneChecks(sabercat::Renderer & host, GpuContext & context, MetricsGpu 
         return;
     }
     guardedCheck("scene renders", results, [&] { checkSceneRenders(context, host, files, shaderDir, results); });
+    guardedCheck("mesh scene", results,
+                 [&] { checkMeshScene(context, host, files, outDir, shaderDir, results); });
     guardedCheck("scene debug views", results, [&]
     {
         SceneSettings settings;

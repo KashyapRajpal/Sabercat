@@ -64,11 +64,13 @@ const char * formatName(SceneFormat format)
         return "KSPLAT";
     case SceneFormat::SOG:
         return "SOG";
+    case SceneFormat::OBJ:
+        return "OBJ";
     }
     return "?";
 }
 
-constexpr size_t kFormatCount = 7;
+constexpr size_t kFormatCount = 8;
 
 void writeBytes(const std::string & path, const std::string & bytes)
 {
@@ -128,6 +130,7 @@ int main()
         writeBytes("v1.2/nested.ply", "ply\nformat binary_little_endian 1.0\n");
         fs::create_directories("cloud.v1.dir");
         writeBytes("cloud.v1.dir/manifest.json", "{}");
+        writeBytes("scene.obj", "v 0 0 0\n");
 
         // (a) every format, every case the loader dispatches on.
         const DetectCase detectCases[] = {
@@ -149,6 +152,7 @@ int main()
             {"MANIFEST.JSON", SceneFormat::CLOUD_V1},
             {"missing.json", SceneFormat::CLOUD_V1},
             {"cloud.v1.dir", SceneFormat::CLOUD_V1}, // a directory, no extension
+            {"scene.obj", SceneFormat::OBJ},
         };
         std::set<SceneFormat> seen;
         for (const DetectCase & c : detectCases)
@@ -216,6 +220,8 @@ int main()
                     [&] { loadScene(device, "does_not_exist.glb"); });
         expectThrow("loadScene reports an unsupported extension", "unsupported file extension",
                     [&] { loadScene(device, "readme.txt"); });
+        expectThrow("loadScene refuses an OBJ file and names loadMeshes", "holds meshes; use loadMeshes",
+                    [&] { loadScene(device, "scene.obj"); });
 
         device.shutdown();
     }

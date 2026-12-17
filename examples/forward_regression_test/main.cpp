@@ -3,15 +3,20 @@
 
 // Forward-output regression test.
 //
-// Renders four fixed scenes built in code and compares an FNV-1a 64-bit hash
-// of each output image's exact bytes with the stored constants in kExpected.
+// Renders the fixed scenes built in code, plus the extended rows in kExtendedRows,
+// and compares an FNV-1a 64-bit hash of each output's exact bytes with the stored
+// constants in kExpected.
 // Forward output is bitwise reproducible on a given device and driver, so any
 // change to the forward pass's output bits fails this test until the change is
 // acknowledged and documented. Backward is not covered: fp32 atomics make it
 // non-reproducible.
 //
-// Coverage: color and alpha from readImage(). The forward depth image has no
-// public readback, so it is not hashed.
+// Coverage: the original rows hash readImage() (color and alpha). The extended
+// rows add the lit image, the G-buffer planes, the depth output and the sort
+// modes; each row says what it hashes in kExtendedRows. The P5 mesh rows
+// (mesh_opaque_box, mesh_glass_sorted) add an opaque box and three BLEND
+// triangles over the rotated_sh3 cloud, 1x, SortedLists; they skip without mesh
+// support.
 //
 // Inputs come from a seeded xorshift32 generator. Every float is built with
 // exact or correctly rounded operations only (integer to float by powers of
@@ -36,12 +41,17 @@
 #include <cstdio>
 #include <cstring>
 #include <exception>
+#include <functional>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
 
 #include "sabercat/camera.h"
+#include "sabercat/device.h"
+#include "sabercat/material.h"
+#include "sabercat/mesh.h"
 #include "sabercat/renderer.h"
 
 #include "../common/shader_dir.h"
@@ -99,6 +109,22 @@ constexpr ExpectedHash kExpected[] = {
     {"rotated_sh3", 0x84e0f48c68dd8c89ULL},
     {"rotated_sh3_aa", 0xe07019535b419da0ULL},
     {"edge_odd_sh3", 0xfa090278f0c41de1ULL},
+    // P0.2 rows: recorded on 1.1.0 code (f3ade96) on the reference device.
+    {"lit_env_dir", 0x195efe0312bc0ecdULL},
+    {"lit_pcss", 0x37d410969ca7d403ULL},
+    {"gbuffer_planes", 0xfac514cc9337c9b7ULL},
+    {"depth_dcf", 0x2146034d42ad7f4bULL},
+    {"sort_stable", 0xf8d5e32f036dde06ULL},
+    {"sort_tileray", 0x6ee60d9bf70a1ea8ULL},
+    {"sort_window16", 0xf5531112c16cb88dULL},
+    {"sort_hybrid8", 0x97d4f1a0f9f319d2ULL},
+    {"sort_stochastic4", 0x7fe1a95c437e79e3ULL},
+    {"lit_rt", 0xed0cb1ce0456074eULL},
+    // P5 rows: triangle meshes over the rotated_sh3 cloud, recorded on the 1.2.0 tree.
+    {"mesh_opaque_box", 0xa93d2cbb6085252bULL},
+    {"mesh_glass_sorted", 0xe4e1dd201345df92ULL},
+    // P5b row: the mesh_glass_sorted fixture with WeightedOIT, 1x, Viewer, Default order.
+    {"mesh_glass_oit", 0xe1c25869b8eed9f2ULL},
 };
 
 // xorshift32 (Marsaglia, 2003). Its output is an exact function of the seed,
@@ -500,6 +526,463 @@ const ExpectedHash * findExpected(const char * scene)
     return nullptr;
 }
 
+// ---- Extended rows (P0.2) ----
+//
+// Rows beyond the original four. They share one scene (rotated_sh3, built once
+// in main) and differ only in what they render and how it is configured. Each
+// render uses a fresh Renderer, as renderScene() does, so no state carries over
+// from one render to the next.
+
+// What one row renders. `hashed` is the data the row freezes. `context` is an
+// RGBA image for the mean and coverage columns, which are context only.
+struct RowRender
+{
+    std::vector<float> hashed;
+    std::vector<float> context;
+    DeviceIdentity device;
+    bool skipped = false; // the device lacks a feature the row needs
+    const char * skipReason = nullptr; // what a skipped row names; null means no ray query
+};
+
+RowRender fromRendered(Rendered rendered)
+{
+    RowRender out;
+    out.context = rendered.image;
+    out.hashed = std::move(rendered.image);
+    out.device = std::move(rendered.device);
+    return out;
+}
+
+// One row as main() runs it. `render` makes one fresh render. main() calls it
+// `renders` times and compares the hashes of the results.
+struct RowCheck
+{
+    const char * name;
+    uint32_t width;
+    uint32_t height;
+    uint32_t renders;
+    // A disagreement excludes the row from the compared set instead of failing
+    // the test. Only lit_rt uses this; its determinism is not yet established.
+    bool excludeIfNondeterministic;
+    std::function<RowRender()> render;
+};
+
+// What an extended row renders and hashes.
+enum class RowKind : uint32_t
+{
+    Lit,     // readLitImage() of a Viewer forward with lighting on
+    GBuffer, // the three readGBuffer() planes of the same forward
+    Depth,   // readDepth() of a Differentiable forward with DepthCoverageFront
+    Viewer,  // readImage() of a Viewer forward with a SortSettings mode
+};
+
+struct ExtendedRow
+{
+    const char * name;
+    RowKind kind;
+    ShadowMode shadows; // Lit: the shadow source (ShadowMode::None where unused)
+    SortMode sort;      // Viewer: the sort order (SortMode::Default where unused)
+    uint32_t renders;
+    bool excludeIfNondeterministic;
+};
+
+// The extended rows, in the order --print lists them.
+constexpr ExtendedRow kExtendedRows[] = {
+    {"lit_env_dir", RowKind::Lit, ShadowMode::None, SortMode::Default, 2, false},
+    {"lit_pcss", RowKind::Lit, ShadowMode::PCSS, SortMode::Default, 2, false},
+    {"gbuffer_planes", RowKind::GBuffer, ShadowMode::None, SortMode::Default, 2, false},
+    {"depth_dcf", RowKind::Depth, ShadowMode::None, SortMode::Default, 2, false},
+    {"sort_stable", RowKind::Viewer, ShadowMode::None, SortMode::Stable, 2, false},
+    {"sort_tileray", RowKind::Viewer, ShadowMode::None, SortMode::TileRayDepth, 2, false},
+    {"sort_window16", RowKind::Viewer, ShadowMode::None, SortMode::PixelWindow, 2, false},
+    {"sort_hybrid8", RowKind::Viewer, ShadowMode::None, SortMode::Hybrid, 2, false},
+    {"sort_stochastic4", RowKind::Viewer, ShadowMode::None, SortMode::Stochastic, 2, false},
+    {"lit_rt", RowKind::Lit, ShadowMode::RayTraced, SortMode::Default, 3, true},
+};
+
+// Host input for a scene's Gaussians. renderScene() builds the same thing inline;
+// it is kept as is so the original rows' code path does not change.
+GaussianHostInput gaussianInput(const Scene & scene)
+{
+    GaussianHostInput input;
+    input.count = scene.gaussians.count();
+    input.means = scene.gaussians.means.data();
+    input.scales = scene.gaussians.scales.data();
+    input.rotations = scene.gaussians.rotations.data();
+    input.opacities = scene.gaussians.opacities.data();
+    input.shCoefficients = scene.gaussians.sh.data();
+    input.shDegree = scene.shDegree;
+    input.antialiased = scene.antialiased;
+    return input;
+}
+
+// A fresh headless renderer with the scene and camera set, before any forward.
+std::unique_ptr<Renderer> makeRenderer(const Scene & scene, DepthLayout depthLayout)
+{
+    auto renderer = std::make_unique<Renderer>(scene.width, scene.height, depthLayout);
+    if (!renderer->initialize({}, true, testShaderDir()))
+    {
+        throw std::runtime_error("Renderer::initialize failed (a Vulkan 1.3 device is required)");
+    }
+    renderer->setGaussians(gaussianInput(scene));
+    renderer->setCamera(scene.camera);
+    return renderer;
+}
+
+// Throws if a readback is not the size the row expects, so a short or long
+// readback cannot be hashed silently.
+void requireSize(const std::vector<float> & values, size_t expected, const char * what)
+{
+    if (values.size() != expected)
+    {
+        throw std::runtime_error(std::string(what) + " returned " + std::to_string(values.size())
+                                 + " floats, expected " + std::to_string(expected));
+    }
+}
+
+// Appends a G-buffer plane as x, y, z, w per pixel.
+void appendPlane(std::vector<float> & out, const std::vector<glm::vec4> & plane)
+{
+    for (const glm::vec4 & v : plane)
+    {
+        out.insert(out.end(), {v.x, v.y, v.z, v.w});
+    }
+}
+
+// Literal lights for the lit rows. The direction is a unit vector in exact
+// arithmetic (0.6^2 + 0.8^2 = 1), and every value is a literal, never computed
+// from trig, so the inputs are the same in Debug and Release.
+void enableLighting(Renderer & renderer, ShadowMode shadows)
+{
+    Light sun;
+    sun.type = LightType::Directional;
+    sun.direction = glm::vec3(0.6f, -0.8f, 0.0f);
+    sun.color = glm::vec3(1.0f);
+    sun.intensity = 2.0f;
+    sun.castsShadows = 1;
+    renderer.setLights({sun});
+
+    // Radiance SH of degree 2: small multiples of 1/32 in the lower bands.
+    EnvironmentLight environment;
+    environment.sh[0] = glm::vec3(0.5f);
+    environment.sh[1] = glm::vec3(0.125f, 0.0f, 0.0f);
+    environment.sh[2] = glm::vec3(0.0f, 0.125f, 0.0f);
+    environment.sh[3] = glm::vec3(0.0f, 0.0f, 0.125f);
+    environment.sh[4] = glm::vec3(0.0625f, 0.0f, 0.0f);
+    environment.sh[5] = glm::vec3(0.0f, 0.0625f, 0.0f);
+    environment.sh[6] = glm::vec3(0.0f, 0.0f, 0.0625f);
+    environment.sh[7] = glm::vec3(0.03125f, 0.0f, 0.0f);
+    environment.sh[8] = glm::vec3(0.0f, 0.03125f, 0.0f);
+    environment.intensity = 1.0f;
+    renderer.setEnvironment(environment);
+
+    // The light cameras frame this sphere. It must hold the whole cloud: its
+    // corners sit about 2.08 from the origin, plus the splats' extent.
+    ShadowSettings shadowSettings;
+    shadowSettings.mode = shadows;
+    shadowSettings.focusCenter = glm::vec3(0.0f);
+    shadowSettings.focusRadius = 2.5f;
+    renderer.setShadowSettings(shadowSettings);
+
+    renderer.setLightingEnabled(true);
+}
+
+// Lit Viewer forward; hashes readLitImage(). A ray-traced row without ray query
+// is skipped, not failed.
+RowRender renderLit(const Scene & scene, ShadowMode shadows)
+{
+    const std::unique_ptr<Renderer> renderer = makeRenderer(scene, DepthLayout::None);
+    RowRender out;
+    out.device = identify(*renderer);
+    if (shadows == ShadowMode::RayTraced && !renderer->deviceFeatures().rayQuery)
+    {
+        out.skipped = true;
+        return out;
+    }
+
+    enableLighting(*renderer, shadows);
+    renderer->forward(RenderMode::Viewer);
+    out.hashed = renderer->readLitImage();
+    requireSize(out.hashed, static_cast<size_t>(scene.width) * scene.height * 4, "readLitImage()");
+    out.context = out.hashed;
+    return out;
+}
+
+// The same lit configuration as lit_env_dir (no shadows); hashes the three G-buffer
+// planes in plane order, each as x, y, z, w per pixel.
+RowRender renderGBuffer(const Scene & scene)
+{
+    const std::unique_ptr<Renderer> renderer = makeRenderer(scene, DepthLayout::None);
+    enableLighting(*renderer, ShadowMode::None);
+    renderer->forward(RenderMode::Viewer);
+
+    const Renderer::GBufferData planes = renderer->readGBuffer();
+    const size_t pixels = static_cast<size_t>(scene.width) * scene.height;
+    RowRender out;
+    out.device = identify(*renderer);
+    appendPlane(out.hashed, planes.normalDepth);
+    appendPlane(out.hashed, planes.baseRoughness);
+    appendPlane(out.hashed, planes.metalAmbientCoverage);
+    requireSize(out.hashed, pixels * 3 * 4, "readGBuffer() planes");
+    out.context = renderer->readLitImage();
+    return out;
+}
+
+// Differentiable forward with DepthCoverageFront (4 floats per pixel); hashes
+// readDepth(). The image is context.
+RowRender renderDepth(const Scene & scene)
+{
+    const std::unique_ptr<Renderer> renderer = makeRenderer(scene, DepthLayout::DepthCoverageFront);
+    renderer->forward(RenderMode::Differentiable);
+
+    RowRender out;
+    out.device = identify(*renderer);
+    out.hashed = renderer->readDepth();
+    requireSize(out.hashed, static_cast<size_t>(scene.width) * scene.height * 4, "readDepth()");
+    out.context = renderer->readImage();
+    return out;
+}
+
+// The settings a sort row uses. The fields a mode does not read keep their
+// defaults, and the ones it reads are set explicitly, so a change to a default
+// shows up in this row. Hybrid runs its own 8-pixel window and ignores
+// pixelWindow.
+SortSettings sortSettingsFor(SortMode mode)
+{
+    SortSettings settings;
+    settings.mode = mode;
+    settings.pixelWindow = 16;
+    settings.stochasticSamples = 4;
+    return settings;
+}
+
+// Viewer forward with a sort mode; hashes readImage(). The Stochastic row is
+// the first frame of its renderer. The Stochastic history restarts on a new
+// scene's first forward, and a fresh renderer has never run one, so the frame is
+// frame 0 with no accumulated history (the public API has no resetStochastic();
+// ForwardPass has one, and Renderer calls it internally).
+RowRender renderViewer(const Scene & scene, SortMode mode)
+{
+    const std::unique_ptr<Renderer> renderer = makeRenderer(scene, DepthLayout::None);
+    renderer->setSortSettings(sortSettingsFor(mode));
+    renderer->forward(RenderMode::Viewer);
+
+    RowRender out;
+    out.device = identify(*renderer);
+    out.hashed = renderer->readImage();
+    requireSize(out.hashed, static_cast<size_t>(scene.width) * scene.height * 4, "readImage()");
+    out.context = out.hashed;
+    return out;
+}
+
+RowRender renderExtended(const ExtendedRow & row, const Scene & scene)
+{
+    switch (row.kind)
+    {
+    case RowKind::Lit:
+        return renderLit(scene, row.shadows);
+    case RowKind::GBuffer:
+        return renderGBuffer(scene);
+    case RowKind::Depth:
+        return renderDepth(scene);
+    case RowKind::Viewer:
+        return renderViewer(scene, row.sort);
+    }
+    throw std::logic_error("renderExtended: unknown RowKind");
+}
+
+// Adds every extended row to `rows`. Each copies its table entry and refers to
+// the shared scene, which outlives main's loop.
+void appendExtendedRows(std::vector<RowCheck> & rows, const Scene & scene)
+{
+    for (const ExtendedRow & row : kExtendedRows)
+    {
+        rows.push_back({row.name, scene.width, scene.height, row.renders, row.excludeIfNondeterministic,
+                        [row, &scene]() { return renderExtended(row, scene); }});
+    }
+}
+
+// ---- Mesh rows (P5) ----
+//
+// Rows that render triangle meshes over the rotated_sh3 cloud, on a fresh renderer each, as the
+// other rows do. Both are 1x Viewer frames with the default mesh settings (SortedLists, Default).
+// A device without mesh support skips the row, as a device without ray query skips lit_rt.
+
+// One triangle of a row's mesh, with its index into the row's materials.
+struct MeshTriangle
+{
+    glm::vec3 p[3];
+    uint32_t material;
+};
+
+// One tilted triangle over the lower-left half of [x0, x1] x [y0, y1], with depth zAtX0 + slope *
+// (x - x0), counter-clockwise in xy so it faces +z. Glass uses single triangles: two triangles that
+// share an edge tie in depth along it, which gives exact and bucket ties at MSAA seams (plan A6).
+void appendTriangle(std::vector<MeshTriangle> & out, float x0, float x1, float y0, float y1, float zAtX0, float slope,
+                    uint32_t material)
+{
+    const auto zOf = [&](float x) { return zAtX0 + slope * (x - x0); };
+    const glm::vec3 c0(x0, y0, zOf(x0));
+    const glm::vec3 c1(x1, y0, zOf(x1));
+    const glm::vec3 c3(x0, y1, zOf(x0));
+    out.push_back({{c0, c1, c3}, material});
+}
+
+// One visible instance with the identity transform. Each triangle is its own primitive, with the
+// flat normal of its face.
+MeshScene buildMeshScene(const std::vector<MeshTriangle> & triangles, const std::vector<Material> & materials)
+{
+    MeshScene scene;
+    scene.materials = materials;
+    for (size_t t = 0; t < triangles.size(); ++t)
+    {
+        const MeshTriangle & tri = triangles[t];
+        glm::vec3 normal = glm::cross(tri.p[1] - tri.p[0], tri.p[2] - tri.p[0]);
+        const float length = glm::length(normal);
+        normal = length > 0.0f ? normal / length : glm::vec3(0.0f, 0.0f, 1.0f);
+
+        MeshPrimitive primitive{};
+        primitive.firstIndex = static_cast<uint32_t>(scene.indices.size());
+        primitive.indexCount = 3;
+        primitive.material = tri.material;
+        primitive.baseVertex = 0;
+        for (uint32_t k = 0; k < 3; ++k)
+        {
+            MeshVertex vertex{};
+            vertex.position[0] = tri.p[k].x;
+            vertex.position[1] = tri.p[k].y;
+            vertex.position[2] = tri.p[k].z;
+            vertex.normal[0] = normal.x;
+            vertex.normal[1] = normal.y;
+            vertex.normal[2] = normal.z;
+            scene.vertices.push_back(vertex);
+            scene.indices.push_back(static_cast<uint32_t>(3 * t + k));
+        }
+        scene.primitives.push_back(primitive);
+    }
+
+    Mesh mesh;
+    mesh.name = "row";
+    mesh.firstPrimitive = 0;
+    mesh.primitiveCount = static_cast<uint32_t>(triangles.size());
+    scene.meshes.push_back(mesh);
+
+    MeshInstance instance{};
+    instance.mesh = 0;
+    instance.flags = kMeshInstanceVisible;
+    scene.instances.push_back(instance);
+    return scene;
+}
+
+// mesh_opaque_box: an opaque axis-aligned box centered in the cloud. Double-sided, so the
+// winding of its faces does not decide what is drawn.
+MeshScene boxScene()
+{
+    Material material;
+    material.name = "box";
+    material.baseColorFactor = glm::vec4(0.85f, 0.45f, 0.25f, 1.0f);
+    material.alphaMode = AlphaMode::Opaque;
+    material.doubleSided = 1;
+
+    const glm::vec3 lo(-0.35f, -0.25f, -0.3f);
+    const glm::vec3 hi(0.35f, 0.25f, 0.3f);
+    glm::vec3 c[8];
+    for (uint32_t i = 0; i < 8; ++i)
+    {
+        c[i] = glm::vec3((i & 1u) != 0 ? hi.x : lo.x, (i & 2u) != 0 ? hi.y : lo.y, (i & 4u) != 0 ? hi.z : lo.z);
+    }
+    const uint32_t faces[6][4] = {{0, 1, 3, 2}, {4, 6, 7, 5}, {0, 4, 5, 1}, {2, 3, 7, 6}, {0, 2, 6, 4}, {1, 5, 7, 3}};
+    std::vector<MeshTriangle> triangles;
+    for (const uint32_t * f : faces)
+    {
+        triangles.push_back({{c[f[0]], c[f[1]], c[f[2]]}, 0});
+        triangles.push_back({{c[f[0]], c[f[2]], c[f[3]]}, 0});
+    }
+    return buildMeshScene(triangles, {material});
+}
+
+// mesh_glass_sorted: three BLEND triangles with alpha 0.3, 0.5 and 0.7, each crossing the front of the
+// cloud at its own tilt, so the fragments sort between the splats in different places. The surfaces
+// are 0.8 apart in depth where they overlap on screen (C in front of A, B behind A), so no two
+// fragments share a depth or a Stable bucket at a pixel (plan A6).
+MeshScene glassScene()
+{
+    const float alphas[3] = {0.3f, 0.5f, 0.7f};
+    const glm::vec3 colors[3] = {glm::vec3(0.9f, 0.3f, 0.2f), glm::vec3(0.2f, 0.8f, 0.3f),
+                                 glm::vec3(0.2f, 0.4f, 0.95f)};
+    std::vector<Material> materials;
+    for (uint32_t m = 0; m < 3; ++m)
+    {
+        Material material;
+        material.name = "glass";
+        material.baseColorFactor = glm::vec4(colors[m], alphas[m]);
+        material.alphaMode = AlphaMode::Blend;
+        materials.push_back(material);
+    }
+    std::vector<MeshTriangle> triangles;
+    appendTriangle(triangles, -1.0f, 1.0f, -0.9f, 0.9f, 0.6f, 0.5f, 0);
+    appendTriangle(triangles, -1.0f, 1.0f, -0.8f, 0.8f, 0.1f, -0.4f, 1);
+    appendTriangle(triangles, -0.8f, 0.8f, -0.9f, 0.9f, 1.4f, 0.5f, 2);
+    return buildMeshScene(triangles, materials);
+}
+
+// A mesh row: the meshes over the scene's cloud, one Viewer forward, hashes readImage(). The
+// transparency mode is SortedLists unless a row asks for WeightedOIT (mesh_glass_oit).
+RowRender renderMeshRow(const Scene & scene, const MeshScene & mesh,
+                        MeshTransparencyMode transparency = MeshTransparencyMode::SortedLists)
+{
+    const std::unique_ptr<Renderer> renderer = makeRenderer(scene, DepthLayout::None);
+    RowRender out;
+    out.device = identify(*renderer);
+    if (!renderer->meshesSupported())
+    {
+        out.skipped = true;
+        out.skipReason = "the device cannot run mesh rendering (meshesSupported() is false)";
+        return out;
+    }
+    if (transparency != MeshTransparencyMode::SortedLists)
+    {
+        MeshRenderSettings settings = renderer->meshRenderSettings();
+        settings.transparencyMode = transparency;
+        renderer->setMeshRenderSettings(settings);
+    }
+    renderer->addMeshes(mesh);
+    renderer->forward(RenderMode::Viewer);
+    out.hashed = renderer->readImage();
+    requireSize(out.hashed, static_cast<size_t>(scene.width) * scene.height * 4, "readImage()");
+    out.context = out.hashed;
+    return out;
+}
+
+// The word the timing line uses. "two" is what the original rows always printed.
+const char * renderCountWord(uint32_t renders)
+{
+    return renders == 3 ? "three" : "two";
+}
+
+bool allEqual(const std::vector<uint64_t> & values)
+{
+    for (uint64_t value : values)
+    {
+        if (value != values.front())
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Marks the kExpected entry named `name`, if there is one, as seen. A skipped row
+// is still a row of this test, so the STALE check must not flag its entry.
+void markSeen(std::vector<bool> & seen, const char * name)
+{
+    const ExpectedHash * entry = findExpected(name);
+    if (entry != nullptr)
+    {
+        seen[static_cast<size_t>(entry - kExpected)] = true;
+    }
+}
+
 } // namespace
 
 int main(int argc, char ** argv)
@@ -521,6 +1004,27 @@ int main(int argc, char ** argv)
     try
     {
         const std::vector<Scene> scenes = buildScenes();
+        // The extended rows' scene, built once here (the same scene as the rotated_sh3 row).
+        const Scene litScene = buildRotatedScene("rotated_sh3", false);
+
+        std::vector<RowCheck> rows;
+        for (const Scene & scene : scenes)
+        {
+            rows.push_back({scene.name, scene.width, scene.height, 2, false,
+                            [&scene]() { return fromRendered(renderScene(scene)); }});
+        }
+        appendExtendedRows(rows, litScene);
+
+        const MeshScene boxMesh = boxScene();
+        const MeshScene glassMesh = glassScene();
+        rows.push_back({"mesh_opaque_box", litScene.width, litScene.height, 2, false,
+                        [&litScene, &boxMesh]() { return renderMeshRow(litScene, boxMesh); }});
+        rows.push_back({"mesh_glass_sorted", litScene.width, litScene.height, 2, false,
+                        [&litScene, &glassMesh]() { return renderMeshRow(litScene, glassMesh); }});
+        rows.push_back({"mesh_glass_oit", litScene.width, litScene.height, 2, false,
+                        [&litScene, &glassMesh]()
+                        { return renderMeshRow(litScene, glassMesh, MeshTransparencyMode::WeightedOIT); }});
+
         bool failed = false;
         bool mismatched = false;
         bool haveDevice = false;
@@ -533,15 +1037,20 @@ int main(int argc, char ** argv)
         }
         else
         {
-            std::printf("forward_regression_test: %zu scenes, each rendered twice on fresh renderers\n",
-                        scenes.size());
+            std::printf("forward_regression_test: %zu rows, each rendered twice on fresh renderers "
+                        "(lit_rt three times)\n",
+                        rows.size());
         }
 
-        for (const Scene & scene : scenes)
+        for (const RowCheck & row : rows)
         {
             const auto start = std::chrono::steady_clock::now();
-            const Rendered first = renderScene(scene);
-            const Rendered second = renderScene(scene);
+            const RowRender first = row.render();
+            std::vector<uint64_t> hashes{fnv1a64(first.hashed)};
+            for (uint32_t i = 1; i < row.renders && !first.skipped; ++i)
+            {
+                hashes.push_back(fnv1a64(row.render().hashed));
+            }
             const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
 
             if (!haveDevice)
@@ -568,64 +1077,87 @@ int main(int argc, char ** argv)
                 }
             }
 
-            const uint64_t hash = fnv1a64(first.image);
-            const uint64_t repeat = fnv1a64(second.image);
-            double mean = 0.0;
-            double coverage = 0.0;
-            imageStats(first.image, mean, coverage);
-
-            if (hash != repeat)
+            if (first.skipped)
             {
-                failed = true;
-                std::printf("NONDETERMINISM scene '%s': two renders in one process gave 0x%016llx and 0x%016llx. "
-                            "This is a driver, race or uninitialized-read problem, not a numerics change.\n",
-                            scene.name, static_cast<unsigned long long>(hash),
-                            static_cast<unsigned long long>(repeat));
+                markSeen(seen, row.name);
+                std::printf("%s[SKIP] %s: %s; row not run\n", printOnly ? "// " : "", row.name,
+                            first.skipReason != nullptr
+                                ? first.skipReason
+                                : "the device has no ray query, which ShadowMode::RayTraced needs");
                 continue;
             }
 
+            const uint64_t hash = hashes[0];
+            if (!allEqual(hashes))
+            {
+                if (row.excludeIfNondeterministic)
+                {
+                    std::printf("%s: NONDETERMINISTIC (%u renders differ); row excluded\n", row.name, row.renders);
+                    continue;
+                }
+                failed = true;
+                std::printf("NONDETERMINISM scene '%s': two renders in one process gave 0x%016llx and 0x%016llx. "
+                            "This is a driver, race or uninitialized-read problem, not a numerics change.\n",
+                            row.name, static_cast<unsigned long long>(hashes[0]),
+                            static_cast<unsigned long long>(hashes[1]));
+                continue;
+            }
+
+            double mean = 0.0;
+            double coverage = 0.0;
+            imageStats(first.context, mean, coverage);
+
             if (printOnly)
             {
-                std::printf("    {\"%s\", 0x%016llxULL},  // %ux%u mean %.6f coverage %.6f\n", scene.name,
-                            static_cast<unsigned long long>(hash), scene.width, scene.height, mean, coverage);
+                std::printf("    {\"%s\", 0x%016llxULL},  // %ux%u mean %.6f coverage %.6f\n", row.name,
+                            static_cast<unsigned long long>(hash), row.width, row.height, mean, coverage);
                 continue;
             }
 
             if (!onReference)
             {
-                std::printf("  %-16s %3ux%-3u hash 0x%016llx  mean %.6f  coverage %.6f  not compared  (%.2f s for two renders)\n",
-                            scene.name, scene.width, scene.height, static_cast<unsigned long long>(hash), mean,
-                            coverage, seconds);
+                std::printf("  %-16s %3ux%-3u hash 0x%016llx  mean %.6f  coverage %.6f  not compared  (%.2f s for %s renders)\n",
+                            row.name, row.width, row.height, static_cast<unsigned long long>(hash), mean,
+                            coverage, seconds, renderCountWord(row.renders));
                 continue;
             }
 
-            const ExpectedHash * expected = findExpected(scene.name);
+            const ExpectedHash * expected = findExpected(row.name);
             const char * status = "ok";
             if (expected == nullptr)
             {
                 failed = true;
                 mismatched = true;
                 status = "NO STORED HASH";
-                std::printf("MISMATCH scene '%s': no entry in kExpected (actual 0x%016llx)\n", scene.name,
+                std::printf("MISMATCH scene '%s': no entry in kExpected (actual 0x%016llx)\n", row.name,
                             static_cast<unsigned long long>(hash));
             }
             else
             {
                 seen[static_cast<size_t>(expected - kExpected)] = true;
-                if (expected->hash != hash)
+                if (expected->hash == 0)
+                {
+                    // A 0 is the placeholder a new row carries until its hash is pasted from --print.
+                    failed = true;
+                    mismatched = true;
+                    status = "PLACEHOLDER";
+                    std::printf("PLACEHOLDER scene '%s': kExpected holds the placeholder 0x0; paste the hash from --print\n",
+                                row.name);
+                }
+                else if (expected->hash != hash)
                 {
                     failed = true;
                     mismatched = true;
                     status = "MISMATCH";
-                    std::printf("MISMATCH scene '%s': expected 0x%016llx, actual 0x%016llx\n", scene.name,
+                    std::printf("MISMATCH scene '%s': expected 0x%016llx, actual 0x%016llx\n", row.name,
                                 static_cast<unsigned long long>(expected->hash),
                                 static_cast<unsigned long long>(hash));
                 }
             }
 
-            std::printf("  %-16s %3ux%-3u hash 0x%016llx  mean %.6f  coverage %.6f  %s  (%.2f s for two renders)\n",
-                        scene.name, scene.width, scene.height, static_cast<unsigned long long>(hash), mean,
-                        coverage, status, seconds);
+            std::printf("  %-16s %3ux%-3u hash 0x%016llx  mean %.6f  coverage %.6f  %s  (%.2f s for %s renders)\n",
+                        row.name, row.width, row.height, static_cast<unsigned long long>(hash), mean,
+                        coverage, status, seconds, renderCountWord(row.renders));
         }
 
         if (printOnly)

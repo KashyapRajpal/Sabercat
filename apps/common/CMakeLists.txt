@@ -11,8 +11,11 @@
 # unit tests link it without a window or a Vulkan device.
 add_library(sabercat_app_core STATIC
     app_policy.cpp
+    app_state.cpp
     asset_scan.cpp
+    debug_gate.cpp
     log_files.cpp
+    project_scene.cpp
     shader_dir.cpp
     system_info.cpp
 )
@@ -20,6 +23,8 @@ target_include_directories(sabercat_app_core PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}
 )
 target_link_libraries(sabercat_app_core PUBLIC sabercat)
+# nlohmann/json parses the app-state block (app_state.cpp); no header of this library needs it.
+target_link_libraries(sabercat_app_core PRIVATE nlohmann_json::nlohmann_json)
 
 # resolveShaderDir()'s build-tree fallback: where the compiled SPIR-V lives.
 target_compile_definitions(sabercat_app_core PRIVATE

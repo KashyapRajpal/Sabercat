@@ -39,7 +39,15 @@
  *    create_borrowed (declaring no ray query), and ray_query is reported;
  *  - depth output: a 32-byte desc reads depth_layout as NONE, layout 3 is
  *    refused, and layout 2's read_depth / get_depth_view match read_image's
- *    alpha bit for bit.
+ *    alpha bit for bit;
+ *  - triangle meshes (1.2): sabercat_renderer_get_mesh_support (1 on this GPU,
+ *    0 on a borrowed context), the refusals of every mesh entry point (short structs, null pointers with
+ *    counts, indices, references, materials, textures and their caps), a
+ *    mesh-only forward whose center pixel is the material color, backward
+ *    UNSUPPORTED after a mesh frame (and a splat-only frame after clear_meshes
+ *    differentiating again), the settings round trip, load_meshes of an OBJ
+ *    and of MeshInSplats.glb when present, and a borrowed renderer's
+ *    UNSUPPORTED.
  */
 #include <math.h>
 #include <stddef.h>
@@ -2650,6 +2658,658 @@ static void testDepthGradient(const SabercatRendererDesc * desc, const SabercatC
     sabercat_renderer_destroy(r);
 }
 
+/* ---- Triangle meshes (1.2) ----
+ *
+ * The checks read numbers, not pictures. The center triangle lies in the
+ * plane z = 0 and covers the image center (camera: meshCamera(), 3 units back,
+ * fx 50), so the center pixel carries its material color. The side triangle is
+ * off the image and carries a 2x2 texture. */
+
+#ifndef SABERCAT_TEST_ASSET_DIR
+#define SABERCAT_TEST_ASSET_DIR "assets"
+#endif
+
+#define MESH_W 64
+#define MESH_H 48
+#define MESH_PIXELS (MESH_W * MESH_H)
+
+static const float kCenterTriangle[9] = {-0.8f, -0.8f, 0.0f, 0.8f, -0.8f, 0.0f, 0.0f, 0.8f, 0.0f};
+static const uint32_t kTriangleIndices[3] = {0, 1, 2};
+static const float kSideTriangle[9] = {4.0f, -0.5f, 0.0f, 5.0f, -0.5f, 0.0f, 4.0f, 0.5f, 0.0f};
+static const float kSideNormals[9] = {0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 1.0f};
+static const float kSideUv[6] = {0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 1.0f};
+static const uint8_t kTexels[16] = {255, 0, 0, 255, 0, 255, 0, 255,
+                                    0, 0, 255, 255, 255, 255, 255, 255};
+static const uint8_t kAnyTexel[4] = {0, 0, 0, 0};
+
+static SabercatCamera meshCamera(void)
+{
+    SabercatCamera c;
+    memset(&c, 0, sizeof(c));
+    c.struct_size = sizeof(c);
+    c.camera_to_world[0] = c.camera_to_world[5] = c.camera_to_world[10] = c.camera_to_world[15] =
+        1.0f;
+    c.camera_to_world[14] = 3.0f;
+    c.fx = 50.0f;
+    c.fy = 50.0f;
+    c.cx = MESH_W / 2.0f;
+    c.cy = MESH_H / 2.0f;
+    return c;
+}
+
+static void identityMatrix(float m[16])
+{
+    memset(m, 0, 16 * sizeof(float));
+    m[0] = m[5] = m[10] = m[15] = 1.0f;
+}
+
+static SabercatMaterial factorMaterial(float r, float g, float b)
+{
+    SabercatMaterial m;
+    memset(&m, 0, sizeof(m));
+    m.struct_size = sizeof(m);
+    m.base_color[0] = r;
+    m.base_color[1] = g;
+    m.base_color[2] = b;
+    m.base_color[3] = 1.0f;
+    m.roughness = 1.0f;
+    m.alpha_cutoff = 0.5f;
+    m.base_color_texture = -1;
+    m.alpha_mode = SABERCAT_ALPHA_OPAQUE;
+    return m;
+}
+
+/* The center triangle: no normals (flat ones are computed), one factor material,
+ * one visible instance. The arrays are the caller's, so they outlive the call. */
+static SabercatMeshData centerTriangleData(SabercatMaterial * mat, SabercatMeshPrimitive * prim,
+                                           SabercatMesh * mesh, SabercatMeshInstance * inst)
+{
+    SabercatMeshData data;
+    memset(&data, 0, sizeof(data));
+    *mat = factorMaterial(0.2f, 0.8f, 0.3f);
+    prim->first_index = 0;
+    prim->index_count = 3;
+    prim->material = 0;
+    prim->base_vertex = 0;
+    mesh->first_primitive = 0;
+    mesh->primitive_count = 1;
+    identityMatrix(inst->transform);
+    inst->mesh = 0;
+    inst->flags = SABERCAT_MESH_INSTANCE_VISIBLE;
+    data.struct_size = sizeof(data);
+    data.vertex_count = 3;
+    data.positions = kCenterTriangle;
+    data.index_count = 3;
+    data.indices = kTriangleIndices;
+    data.primitive_count = 1;
+    data.primitives = prim;
+    data.mesh_count = 1;
+    data.meshes = mesh;
+    data.instance_count = 1;
+    data.instances = inst;
+    data.material_count = 1;
+    data.materials = mat;
+    return data;
+}
+
+/* The side triangle: normals, uv, and one textured material (texture 0). */
+static SabercatMeshData sideTriangleData(SabercatMaterial * mat, SabercatTexture * tex,
+                                         SabercatMeshPrimitive * prim, SabercatMesh * mesh,
+                                         SabercatMeshInstance * inst)
+{
+    SabercatMeshData data;
+    memset(&data, 0, sizeof(data));
+    *mat = factorMaterial(1.0f, 1.0f, 1.0f);
+    mat->base_color_texture = 0;
+    memset(tex, 0, sizeof(*tex));
+    tex->struct_size = sizeof(*tex);
+    tex->width = 2;
+    tex->height = 2;
+    tex->srgb = 1;
+    tex->mag_filter = 1;
+    tex->min_filter = 1;
+    tex->mipmap = 1;
+    tex->rgba8 = kTexels;
+    prim->first_index = 0;
+    prim->index_count = 3;
+    prim->material = 0;
+    prim->base_vertex = 0;
+    mesh->first_primitive = 0;
+    mesh->primitive_count = 1;
+    identityMatrix(inst->transform);
+    inst->mesh = 0;
+    inst->flags = SABERCAT_MESH_INSTANCE_VISIBLE;
+    data.struct_size = sizeof(data);
+    data.vertex_count = 3;
+    data.positions = kSideTriangle;
+    data.normals = kSideNormals;
+    data.uv0 = kSideUv;
+    data.index_count = 3;
+    data.indices = kTriangleIndices;
+    data.primitive_count = 1;
+    data.primitives = prim;
+    data.mesh_count = 1;
+    data.meshes = mesh;
+    data.instance_count = 1;
+    data.instances = inst;
+    data.material_count = 1;
+    data.materials = mat;
+    data.texture_count = 1;
+    data.textures = tex;
+    return data;
+}
+
+/* A triangle OBJ in the temp folder. Returns 0 when it cannot be written. */
+static int writeObjTriangle(char * path, size_t size)
+{
+    FILE * f;
+    const char * dir = getenv("TEMP");
+    if (dir == NULL || dir[0] == '\0')
+    {
+        dir = getenv("TMP");
+    }
+    if (dir == NULL || dir[0] == '\0')
+    {
+        dir = ".";
+    }
+    snprintf(path, size, "%s/sabercat_c_api_test_triangle.obj", dir);
+    f = fopen(path, "w");
+    if (f == NULL)
+    {
+        return 0;
+    }
+    fprintf(f, "v -0.8 -0.8 0\nv 0.8 -0.8 0\nv 0 0.8 0\nf 1 2 3\n");
+    return fclose(f) == 0;
+}
+
+/* The center pixel is the material color (sRGB of the linear factor): opaque,
+ * and green dominant for the factor (0.2, 0.8, 0.3). */
+static int centerIsGreen(const float * image)
+{
+    const size_t i = ((size_t)(MESH_H / 2) * MESH_W + MESH_W / 2) * 4;
+    return image[i + 3] > 0.99f && image[i + 1] > image[i] && image[i + 1] > image[i + 2];
+}
+
+static int coveredPixels(const float * image)
+{
+    int n = 0, i;
+    for (i = 0; i < MESH_PIXELS; ++i)
+    {
+        n += image[i * 4 + 3] > 0.5f ? 1 : 0;
+    }
+    return n;
+}
+
+/* A renderer with the mesh camera set. */
+static SabercatRenderer * newMeshRenderer(const SabercatRendererDesc * base)
+{
+    SabercatRenderer * r = makeRenderer(base, MESH_W, MESH_H);
+    SabercatCamera cam = meshCamera();
+    CHECK(sabercat_renderer_set_camera(r, &cam) == SABERCAT_OK, "set_camera (mesh renderer)");
+    return r;
+}
+
+/* Mesh support on this GPU through sabercat_renderer_get_mesh_support. */
+static void testMeshSupport(const SabercatRendererDesc * base)
+{
+    SabercatRenderer * r = makeRenderer(base, MESH_W, MESH_H);
+    int32_t supported = -1;
+    CHECK(sabercat_renderer_get_mesh_support(r, &supported) == SABERCAT_OK && supported == 1,
+          "get_mesh_support must report 1 on this GPU");
+    CHECK(sabercat_renderer_get_mesh_support(r, NULL) == SABERCAT_ERROR_INVALID_ARGUMENT,
+          "get_mesh_support with a null out pointer must be INVALID_ARGUMENT");
+    printf("mesh support: %d\n", supported);
+    sabercat_renderer_destroy(r);
+}
+
+/* Every mesh entry point's refusals, each INVALID_ARGUMENT with a message, and
+ * no instance added by any of them. */
+static void testMeshErrors(const SabercatRendererDesc * base)
+{
+    SabercatRenderer * r = makeRenderer(base, MESH_W, MESH_H);
+    SabercatMaterial mat, mats2[2];
+    SabercatMeshPrimitive prim;
+    SabercatMesh mesh;
+    SabercatMeshInstance inst;
+    SabercatMeshData data, bad;
+    SabercatMeshPrimitive badPrim;
+    SabercatMesh badMesh;
+    SabercatMeshInstance badInst;
+    SabercatMaterial badMat;
+    SabercatMaterial side;
+    SabercatTexture tex;
+    SabercatMeshPrimitive sidePrim;
+    SabercatMesh sideMesh;
+    SabercatMeshInstance sideInst;
+    SabercatMeshData sideData;
+    float nanPositions[9];
+    float nanTransform[16];
+    uint32_t first = 0, count = 99;
+
+    data = centerTriangleData(&mat, &prim, &mesh, &inst);
+    EXPECT_INVALID(sabercat_renderer_add_meshes(NULL, &data, &first), "add_meshes(NULL renderer)");
+    EXPECT_INVALID(sabercat_renderer_add_meshes(r, NULL, &first), "add_meshes(NULL data)");
+    bad = data;
+    bad.struct_size = (uint32_t)sizeof(data) - 4;
+    EXPECT_INVALID(sabercat_renderer_add_meshes(r, &bad, &first),
+                   "add_meshes with a short struct_size");
+
+    /* Null pointers with nonzero counts. */
+    bad = data;
+    bad.positions = NULL;
+    EXPECT_INVALID(sabercat_renderer_add_meshes(r, &bad, NULL), "NULL positions");
+    bad = data;
+    bad.indices = NULL;
+    EXPECT_INVALID(sabercat_renderer_add_meshes(r, &bad, NULL), "NULL indices");
+    bad = data;
+    bad.primitives = NULL;
+    EXPECT_INVALID(sabercat_renderer_add_meshes(r, &bad, NULL), "NULL primitives");
+    bad = data;
+    bad.meshes = NULL;
+    EXPECT_INVALID(sabercat_renderer_add_meshes(r, &bad, NULL), "NULL meshes");
+    bad = data;
+    bad.instances = NULL;
+    EXPECT_INVALID(sabercat_renderer_add_meshes(r, &bad, NULL), "NULL instances");
+    bad = data;
+    bad.materials = NULL;
+    EXPECT_INVALID(sabercat_renderer_add_meshes(r, &bad, NULL), "NULL materials");
+
+    /* Counts and references. */
+    bad = data;
+    bad.index_count = 2;
+    EXPECT_INVALID(sabercat_renderer_add_meshes(r, &bad, NULL),
+                   "index_count 2 (not a triangle list)");
+    badPrim = prim;
+    badPrim.index_count = 6; /* past the 3 indices */
+    bad = data;
+    bad.primitives = &badPrim;
+    EXPECT_INVALID(sabercat_renderer_add_meshes(r, &bad, NULL), "a primitive past the index array");
+    badPrim = prim;
+    badPrim.material = 1; /* one material only */
+    bad = data;
+    bad.primitives = &badPrim;
+    EXPECT_INVALID(sabercat_renderer_add_meshes(r, &bad, NULL), "a primitive naming material 1");
+    badMesh = mesh;
+    badMesh.primitive_count = 2; /* one primitive only */
+    bad = data;
+    bad.meshes = &badMesh;
+    EXPECT_INVALID(sabercat_renderer_add_meshes(r, &bad, NULL), "a mesh past the primitive array");
+    badInst = inst;
+    badInst.mesh = 1; /* one mesh only */
+    bad = data;
+    bad.instances = &badInst;
+    EXPECT_INVALID(sabercat_renderer_add_meshes(r, &bad, NULL), "an instance naming mesh 1");
+    badInst = inst;
+    badInst.flags = 3u; /* bit 1 is not defined */
+    bad = data;
+    bad.instances = &badInst;
+    EXPECT_INVALID(sabercat_renderer_add_meshes(r, &bad, NULL), "an instance with unknown flags");
+    memcpy(nanTransform, inst.transform, sizeof(nanTransform));
+    nanTransform[12] = NAN;
+    badInst = inst;
+    memcpy(badInst.transform, nanTransform, sizeof(nanTransform));
+    bad = data;
+    bad.instances = &badInst;
+    EXPECT_INVALID(sabercat_renderer_add_meshes(r, &bad, NULL), "an instance with a NaN transform");
+    memcpy(nanPositions, kCenterTriangle, sizeof(nanPositions));
+    nanPositions[4] = NAN;
+    bad = data;
+    bad.positions = nanPositions;
+    EXPECT_INVALID(sabercat_renderer_add_meshes(r, &bad, NULL), "a NaN position");
+    bad = data;
+    bad.vertex_count = (uint32_t)1 << 29; /* above the 2^28 limit */
+    EXPECT_INVALID(sabercat_renderer_add_meshes(r, &bad, NULL), "vertex_count above the limit");
+
+    /* Materials: struct_size, mixed stride, alpha mode, texture index, factors. */
+    badMat = mat;
+    badMat.struct_size = (uint32_t)sizeof(mat) - 4;
+    bad = data;
+    bad.materials = &badMat;
+    EXPECT_INVALID(sabercat_renderer_add_meshes(r, &bad, NULL),
+                   "a material with a short struct_size");
+    mats2[0] = mat;
+    mats2[1] = mat;
+    mats2[1].struct_size = (uint32_t)sizeof(mat) + 8;
+    bad = data;
+    bad.material_count = 2;
+    bad.materials = mats2;
+    EXPECT_INVALID(sabercat_renderer_add_meshes(r, &bad, NULL), "a mixed-stride materials array");
+    badMat = mat;
+    badMat.alpha_mode = 3;
+    bad = data;
+    bad.materials = &badMat;
+    EXPECT_INVALID(sabercat_renderer_add_meshes(r, &bad, NULL), "alpha_mode 3");
+    badMat = mat;
+    badMat.base_color_texture = 0; /* no textures in this scene */
+    bad = data;
+    bad.materials = &badMat;
+    EXPECT_INVALID(sabercat_renderer_add_meshes(r, &bad, NULL), "a texture index without textures");
+    badMat = mat;
+    badMat.metallic = 2.0f;
+    bad = data;
+    bad.materials = &badMat;
+    EXPECT_INVALID(sabercat_renderer_add_meshes(r, &bad, NULL), "metallic 2");
+
+    /* Textures: the 1.2 sRGB rule, dimension and pixel caps, sampler fields. */
+    sideData = sideTriangleData(&side, &tex, &sidePrim, &sideMesh, &sideInst);
+    tex.srgb = 0;
+    EXPECT_INVALID(sabercat_renderer_add_meshes(r, &sideData, NULL), "a linear texture (srgb 0)");
+    tex.srgb = 1;
+    tex.width = 16385;
+    EXPECT_INVALID(sabercat_renderer_add_meshes(r, &sideData, NULL), "a texture 16385 wide");
+    tex.width = 16384;
+    tex.height = 16384;
+    EXPECT_INVALID(sabercat_renderer_add_meshes(r, &sideData, NULL), "a texture of 2^28 pixels");
+    tex.width = 0;
+    tex.height = 2;
+    EXPECT_INVALID(sabercat_renderer_add_meshes(r, &sideData, NULL), "a texture of zero width");
+    tex.width = 2;
+    tex.rgba8 = NULL;
+    EXPECT_INVALID(sabercat_renderer_add_meshes(r, &sideData, NULL), "a texture with a NULL rgba8");
+    tex.rgba8 = kAnyTexel;
+    tex.wrap_s = 3;
+    EXPECT_INVALID(sabercat_renderer_add_meshes(r, &sideData, NULL), "a wrap mode 3");
+    tex.wrap_s = 0;
+    tex.struct_size = (uint32_t)sizeof(tex) - 4;
+    EXPECT_INVALID(sabercat_renderer_add_meshes(r, &sideData, NULL),
+                   "a texture with a short struct_size");
+    tex.struct_size = sizeof(tex);
+
+    /* None of the refused calls above added an instance. */
+    CHECK(sabercat_renderer_get_mesh_instance_count(r, &count) == SABERCAT_OK && count == 0,
+          "refused mesh calls must add no instance");
+    EXPECT_INVALID(sabercat_renderer_get_mesh_instance_count(r, NULL),
+                   "get_mesh_instance_count(NULL)");
+    EXPECT_INVALID(sabercat_renderer_set_mesh_instance_transform(r, 0, nanTransform),
+                   "set_mesh_instance_transform on an unknown instance");
+    EXPECT_INVALID(sabercat_renderer_set_mesh_instance_visible(r, 0, 1),
+                   "set_mesh_instance_visible on an unknown instance");
+    EXPECT_INVALID(sabercat_renderer_set_mesh_instance_transform(r, 0, NULL),
+                   "set_mesh_instance_transform(NULL matrix)");
+
+    /* A good add after all the refusals: flat normals, one instance, index 0. */
+    CHECK(sabercat_renderer_add_meshes(r, &data, &first) == SABERCAT_OK && first == 0,
+          "add_meshes of the center triangle");
+    CHECK(sabercat_renderer_get_mesh_instance_count(r, &count) == SABERCAT_OK && count == 1,
+          "one instance after the good add");
+    sabercat_renderer_destroy(r);
+}
+
+/* Frames: a mesh-only forward, instance transform and visibility, the settings
+ * round trip, backward refused after a mesh frame, and a splat-and-mesh frame. */
+static void testMeshFrames(const SabercatRendererDesc * base)
+{
+    SabercatRenderer * r = newMeshRenderer(base);
+    SabercatMaterial mat;
+    SabercatMeshPrimitive prim;
+    SabercatMesh mesh;
+    SabercatMeshInstance inst;
+    SabercatMeshData data;
+    SabercatMeshRenderSettings settings, before, shortSettings;
+    SabercatBufferView view;
+    SabercatGaussians in;
+    static float image[MESH_PIXELS * 4], dImage[MESH_PIXELS * 4];
+    float identity[16];
+    uint32_t first = 0, count = 0;
+
+    data = centerTriangleData(&mat, &prim, &mesh, &inst);
+    CHECK(sabercat_renderer_add_meshes(r, &data, &first) == SABERCAT_OK && first == 0,
+          "add_meshes (frames)");
+
+    /* Visibility and transform. The identity keeps the triangle on the center. */
+    CHECK(sabercat_renderer_set_mesh_instance_visible(r, 0, 0) == SABERCAT_OK,
+          "hide the only instance");
+    CHECK(sabercat_renderer_forward(r) == SABERCAT_ERROR_INVALID_STATE,
+          "forward with no Gaussians and no visible mesh must be INVALID_STATE");
+    CHECK(sabercat_renderer_set_mesh_instance_visible(r, 0, 1) == SABERCAT_OK,
+          "show the instance again");
+    identityMatrix(identity);
+    CHECK(sabercat_renderer_set_mesh_instance_transform(r, 0, identity) == SABERCAT_OK,
+          "set_mesh_instance_transform (identity)");
+
+    /* A mesh-only forward: the triangle's color is at the center. */
+    CHECK(sabercat_renderer_forward(r) == SABERCAT_OK, "mesh-only forward");
+    CHECK(sabercat_renderer_read_image(r, image, MESH_PIXELS * 4) == SABERCAT_OK,
+          "read_image after a mesh-only forward");
+    CHECK(centerIsGreen(image), "mesh-only frame: center pixel is not the material color");
+    CHECK(coveredPixels(image) > 50, "mesh-only frame covers too few pixels");
+    printf("mesh frame: center (%.3f, %.3f, %.3f, a %.3f), %d covered pixels\n",
+           image[((MESH_H / 2) * MESH_W + MESH_W / 2) * 4 + 0],
+           image[((MESH_H / 2) * MESH_W + MESH_W / 2) * 4 + 1],
+           image[((MESH_H / 2) * MESH_W + MESH_W / 2) * 4 + 2],
+           image[((MESH_H / 2) * MESH_W + MESH_W / 2) * 4 + 3], coveredPixels(image));
+
+    /* A mesh frame cannot be differentiated. */
+    CHECK(sabercat_renderer_backward(r, dImage, MESH_PIXELS * 4) == SABERCAT_ERROR_UNSUPPORTED
+              && strstr(sabercat_last_error(), "meshes") != NULL,
+          "backward after a mesh frame must be UNSUPPORTED");
+    view.buffer = 1; /* never dereferenced: the refusal comes first */
+    view.offset = 0;
+    view.size = (uint64_t)MESH_PIXELS * 16;
+    view.stride = 16;
+    CHECK(sabercat_renderer_backward_view(r, &view) == SABERCAT_ERROR_UNSUPPORTED,
+          "backward_view after a mesh frame must be UNSUPPORTED");
+    CHECK(sabercat_renderer_backward_depth(r, dImage, MESH_PIXELS * 4, NULL, 0)
+              == SABERCAT_ERROR_UNSUPPORTED,
+          "backward_depth after a mesh frame must be UNSUPPORTED");
+    CHECK(sabercat_renderer_backward_depth_view(r, &view, NULL) == SABERCAT_ERROR_UNSUPPORTED,
+          "backward_depth_view after a mesh frame must be UNSUPPORTED");
+
+    /* Settings: defaults, a round trip, refusals that keep the current values. */
+    memset(&settings, 0, sizeof(settings));
+    settings.struct_size = sizeof(settings);
+    CHECK(sabercat_renderer_get_mesh_render_settings(r, &settings) == SABERCAT_OK
+              && settings.msaa_samples == 1 && settings.shading_rate == 0
+              && settings.transparency_mode == SABERCAT_MESH_TRANSPARENCY_SORTED_LISTS
+              && settings.max_transparent_fragments == (1u << 23)
+              && fabs(settings.near_depth - 0.01f) < 1e-6f,
+          "default mesh render settings");
+    before = settings;
+    settings.transparency_mode = SABERCAT_MESH_TRANSPARENCY_WEIGHTED_OIT;
+    CHECK(sabercat_renderer_set_mesh_render_settings(r, &settings) == SABERCAT_OK,
+          "set WEIGHTED_OIT");
+    memset(&settings, 0, sizeof(settings));
+    settings.struct_size = sizeof(settings);
+    CHECK(sabercat_renderer_get_mesh_render_settings(r, &settings) == SABERCAT_OK
+              && settings.transparency_mode == SABERCAT_MESH_TRANSPARENCY_WEIGHTED_OIT,
+          "transparency_mode round trip");
+    settings.transparency_mode = 2; /* not a mode */
+    EXPECT_INVALID(sabercat_renderer_set_mesh_render_settings(r, &settings),
+                   "transparency_mode 2");
+    settings = before;
+    settings.msaa_samples = 3;
+    EXPECT_INVALID(sabercat_renderer_set_mesh_render_settings(r, &settings), "msaa_samples 3");
+    settings = before;
+    settings.near_depth = 0.0f;
+    EXPECT_INVALID(sabercat_renderer_set_mesh_render_settings(r, &settings), "near_depth 0");
+    settings = before;
+    settings.shading_rate = 2;
+    EXPECT_INVALID(sabercat_renderer_set_mesh_render_settings(r, &settings), "shading_rate 2");
+    settings = before;
+    settings.max_transparent_fragments = 0;
+    EXPECT_INVALID(sabercat_renderer_set_mesh_render_settings(r, &settings),
+                   "max_transparent_fragments 0");
+    settings = before;
+    shortSettings = settings;
+    shortSettings.struct_size = (uint32_t)sizeof(settings) - 4;
+    EXPECT_INVALID(sabercat_renderer_set_mesh_render_settings(r, &shortSettings),
+                   "set_mesh_render_settings with a short struct_size");
+    EXPECT_INVALID(sabercat_renderer_get_mesh_render_settings(r, &shortSettings),
+                   "get_mesh_render_settings with a short struct_size");
+    CHECK(sabercat_renderer_get_mesh_render_settings(r, &settings) == SABERCAT_OK
+              && settings.transparency_mode == SABERCAT_MESH_TRANSPARENCY_WEIGHTED_OIT,
+          "refused settings must keep the current values");
+    settings.transparency_mode = SABERCAT_MESH_TRANSPARENCY_SORTED_LISTS;
+    settings.msaa_samples = 4;
+    CHECK(sabercat_renderer_set_mesh_render_settings(r, &settings) == SABERCAT_OK, "set MSAA 4");
+    CHECK(sabercat_renderer_forward(r) == SABERCAT_OK
+              && sabercat_renderer_read_image(r, image, MESH_PIXELS * 4) == SABERCAT_OK
+              && centerIsGreen(image),
+          "MSAA 4 mesh frame: center pixel");
+    settings.msaa_samples = 1;
+    CHECK(sabercat_renderer_set_mesh_render_settings(r, &settings) == SABERCAT_OK, "set MSAA 1");
+
+    /* A splat and a mesh in one frame: backward is still refused. */
+    in = gaussiansDesc(g_means, g_scales, g_rotations, g_opacities, g_sh);
+    CHECK(sabercat_renderer_set_gaussians(r, &in) == SABERCAT_OK, "set_gaussians beside meshes");
+    CHECK(sabercat_renderer_forward(r) == SABERCAT_OK
+              && sabercat_renderer_read_image(r, image, MESH_PIXELS * 4) == SABERCAT_OK,
+          "splat and mesh forward");
+    CHECK(sabercat_renderer_backward(r, dImage, MESH_PIXELS * 4) == SABERCAT_ERROR_UNSUPPORTED,
+          "backward after a splat and mesh frame must be UNSUPPORTED");
+
+    /* Clearing the meshes: a splat-only forward is differentiable again. */
+    CHECK(sabercat_renderer_clear_meshes(r) == SABERCAT_OK, "clear_meshes");
+    CHECK(sabercat_renderer_get_mesh_instance_count(r, &count) == SABERCAT_OK && count == 0,
+          "clear_meshes leaves no instance");
+    CHECK(sabercat_renderer_forward(r) == SABERCAT_OK
+              && sabercat_renderer_backward(r, dImage, MESH_PIXELS * 4) == SABERCAT_OK,
+          "a splat-only frame after clear_meshes must differentiate");
+
+    /* Neither Gaussians nor meshes: forward is INVALID_STATE again. */
+    CHECK(sabercat_renderer_clear_scene(r) == SABERCAT_OK, "clear_scene");
+    CHECK(sabercat_renderer_forward(r) == SABERCAT_ERROR_INVALID_STATE,
+          "forward with neither Gaussians nor meshes must be INVALID_STATE");
+    sabercat_renderer_destroy(r);
+}
+
+/* Host arrays: a texture, the flat and the normal-bearing forms, and the
+ * material and instance readback after the add. */
+static void testMeshAdd(const SabercatRendererDesc * base)
+{
+    SabercatRenderer * r = newMeshRenderer(base);
+    SabercatMaterial mat, sideMat;
+    SabercatMeshPrimitive prim, sidePrim;
+    SabercatMesh mesh, sideMesh;
+    SabercatMeshInstance inst, sideInst;
+    SabercatMeshData data, sideData;
+    SabercatTexture tex;
+    static float image[MESH_PIXELS * 4];
+    uint32_t first = 99, count = 0;
+
+    data = centerTriangleData(&mat, &prim, &mesh, &inst);
+    sideData = sideTriangleData(&sideMat, &tex, &sidePrim, &sideMesh, &sideInst);
+    CHECK(sabercat_renderer_add_meshes(r, &data, &first) == SABERCAT_OK && first == 0,
+          "add the center triangle");
+    CHECK(sabercat_renderer_add_meshes(r, &sideData, &first) == SABERCAT_OK && first == 1,
+          "add the textured side triangle: first instance 1");
+    CHECK(sabercat_renderer_get_mesh_instance_count(r, &count) == SABERCAT_OK && count == 2,
+          "two instances after two adds");
+    /* first_instance may be NULL. */
+    CHECK(sabercat_renderer_add_meshes(r, &sideData, NULL) == SABERCAT_OK,
+          "add_meshes with a NULL first_instance");
+    CHECK(sabercat_renderer_get_mesh_instance_count(r, &count) == SABERCAT_OK && count == 3,
+          "three instances");
+    CHECK(sabercat_renderer_set_mesh_instance_visible(r, 2, 0) == SABERCAT_OK,
+          "hide the third instance");
+    CHECK(sabercat_renderer_forward(r) == SABERCAT_OK
+              && sabercat_renderer_read_image(r, image, MESH_PIXELS * 4) == SABERCAT_OK
+              && centerIsGreen(image),
+          "frame with the textured triangle off the image");
+    CHECK(sabercat_renderer_clear_meshes(r) == SABERCAT_OK
+              && sabercat_renderer_get_mesh_instance_count(r, &count) == SABERCAT_OK && count == 0,
+          "clear_meshes after the adds");
+    sabercat_renderer_destroy(r);
+}
+
+/* Files: an OBJ (always), the GLB of the test scenes when present, and the
+ * refusals of a missing file or an unknown extension. */
+static void testMeshLoad(const SabercatRendererDesc * base)
+{
+    SabercatRenderer * r = newMeshRenderer(base);
+    char objPath[512], glbPath[512];
+    uint32_t first = 99, count = 99, total = 0;
+    FILE * glb;
+
+    CHECK(writeObjTriangle(objPath, sizeof(objPath)),
+          "cannot write the test OBJ to the temp folder");
+    CHECK(sabercat_renderer_load_meshes(r, objPath, &first, &count) == SABERCAT_OK
+              && first == 0 && count == 1,
+          "load_meshes of the test OBJ: first 0, one instance");
+    total = count;
+
+    snprintf(glbPath, sizeof(glbPath), "%s/gltf/khr-test-scenes/MeshInSplats.glb",
+             SABERCAT_TEST_ASSET_DIR);
+    glb = fopen(glbPath, "rb");
+    if (glb != NULL)
+    {
+        fclose(glb);
+        CHECK(sabercat_renderer_load_meshes(r, glbPath, &first, &count) == SABERCAT_OK
+                  && first == total,
+              "load_meshes of MeshInSplats.glb appends after the OBJ");
+        total += count;
+        printf("load_meshes MeshInSplats.glb: %u instances\n", count);
+    }
+    else
+    {
+        printf("load_meshes MeshInSplats.glb: not present, skipped\n");
+    }
+
+    /* Optional outputs may be NULL. */
+    CHECK(sabercat_renderer_load_meshes(r, objPath, NULL, NULL) == SABERCAT_OK,
+          "load_meshes with NULL outputs");
+    total += 1;
+    EXPECT_INVALID(sabercat_renderer_load_meshes(NULL, objPath, NULL, NULL),
+                   "load_meshes(NULL renderer)");
+    EXPECT_INVALID(sabercat_renderer_load_meshes(r, NULL, NULL, NULL), "load_meshes(NULL path)");
+    CHECK(sabercat_renderer_load_meshes(r, "sabercat_missing_file.obj", NULL, NULL)
+                  == SABERCAT_ERROR_RUNTIME
+              && strlen(sabercat_last_error()) > 0,
+          "load_meshes of a missing file must be RUNTIME with a message");
+    CHECK(sabercat_renderer_load_meshes(r, "sabercat_unknown.txt", NULL, NULL)
+              == SABERCAT_ERROR_RUNTIME,
+          "load_meshes of an unknown extension must be RUNTIME");
+    CHECK(sabercat_renderer_get_mesh_instance_count(r, &count) == SABERCAT_OK && count == total,
+          "instance count after the loads");
+    CHECK(sabercat_renderer_clear_meshes(r) == SABERCAT_OK, "clear_meshes after the loads");
+    remove(objPath);
+    sabercat_renderer_destroy(r);
+}
+
+/* A borrowed renderer reports mesh support 0 and refuses to load meshes. */
+static void testMeshBorrowed(const SabercatRendererDesc * base)
+{
+    SabercatRenderer * owner = newMeshRenderer(base);
+    SabercatRenderer * borrowed = NULL;
+    SabercatRendererDesc d = *base;
+    SabercatDeviceInfo info;
+    SabercatMaterial mat;
+    SabercatMeshPrimitive prim;
+    SabercatMesh mesh;
+    SabercatMeshInstance inst;
+    SabercatMeshData data;
+    uint32_t count = 99;
+
+    memset(&info, 0, sizeof(info));
+    info.struct_size = sizeof(info);
+    CHECK(sabercat_renderer_get_device_info(owner, &info) == SABERCAT_OK,
+          "device info for the borrowed mesh check");
+    d.width = MESH_W;
+    d.height = MESH_H;
+    CHECK(sabercat_renderer_create_borrowed(&d, &info, &borrowed) == SABERCAT_OK
+              && borrowed != NULL,
+          "create_borrowed for the mesh check");
+    if (borrowed != NULL)
+    {
+        int32_t supported = -1;
+        CHECK(sabercat_renderer_get_mesh_support(borrowed, &supported) == SABERCAT_OK
+                  && supported == 0,
+              "a borrowed renderer reports mesh support 0");
+        data = centerTriangleData(&mat, &prim, &mesh, &inst);
+        CHECK(sabercat_renderer_add_meshes(borrowed, &data, NULL) == SABERCAT_ERROR_UNSUPPORTED
+                  && strstr(sabercat_last_error(), "get_mesh_support") != NULL,
+              "add_meshes on a borrowed renderer must be UNSUPPORTED");
+        CHECK(sabercat_renderer_load_meshes(borrowed, "sabercat_missing.obj", NULL, NULL)
+                  == SABERCAT_ERROR_UNSUPPORTED,
+              "load_meshes on a borrowed renderer must be UNSUPPORTED");
+        CHECK(sabercat_renderer_get_mesh_instance_count(borrowed, &count) == SABERCAT_OK
+                  && count == 0,
+              "a borrowed renderer has no instances");
+        sabercat_renderer_destroy(borrowed); /* before the owner */
+    }
+    sabercat_renderer_destroy(owner);
+}
+
 int main(void)
 {
     SabercatRenderer * r = NULL;
@@ -3117,6 +3777,14 @@ int main(void)
         testDepthOutput(&desc, &camera);
         testDepthGradient(&desc, &camera);
     }
+
+    /* -- Triangle meshes (1.2). -- */
+    testMeshSupport(&desc);
+    testMeshErrors(&desc);
+    testMeshFrames(&desc);
+    testMeshAdd(&desc);
+    testMeshLoad(&desc);
+    testMeshBorrowed(&desc);
 
     sabercat_renderer_destroy(r);
 

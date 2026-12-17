@@ -16,13 +16,23 @@
 #include "relight_panel.h"
 #include "studio_edit.h"
 
+#include "project_scene.h"
 #include "sabercat/layer_transform.h"
 #include "sabercat/project.h"
 
+#include <cstdint>
+#include <map>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
+
+// Per-instance editing of mesh layers. apps/studio/CMakeLists.txt passes the option
+// SABERCAT_STUDIO_INSTANCE_EDITING to sabercat_studio_core; the default matches the option.
+#ifndef SABERCAT_STUDIO_INSTANCE_EDITING
+#define SABERCAT_STUDIO_INSTANCE_EDITING 1
+#endif
 
 namespace sabercat
 {
@@ -39,12 +49,18 @@ struct StudioState
 {
     Project project; // layers in order; appStateJson is rebuilt on every save
     std::string projectPath; // empty until the project is saved or opened
-    int selectedLayer = -1;  // index into project.layers, -1 for none
-    bool dirty = false;      // unsaved changes to the project (not the camera or the selection)
+    std::map<std::string, app::MeshLayerRange> meshRanges; // renderer instance range per mesh layer id
+    int selectedLayer = -1;    // index into project.layers, -1 for none
+    int selectedInstance = -1; // instance of the selected mesh layer the Inspector acts on; -1 = the layer
+    bool dirty = false;        // unsaved changes to the project (not the camera or the selection)
 
-    // The renderer's scene is the merge of the visible layers. Set whenever
-    // layers, visibility or transforms change; rebuildScene() clears it.
+    // The renderer's splat scene is the merge of the visible splat layers. Set whenever splat
+    // layers, their visibility or transforms change; rebuildScene() clears it.
     bool sceneDirty = true;
+    // The renderer's meshes are stale: applyMeshLayers() rebuilds them in list order.
+    bool meshesDirty = false;
+    // A mesh placement, instance or visibility changed: updateMeshLayerPlacement() runs.
+    bool meshPlacementDirty = false;
     double lastRebuildMs = 0.0; // wall time of the last rebuildScene(), for the UI
 
     // The editing model of the active layer: selection masks, the undo history,
@@ -68,7 +84,17 @@ std::string nextLayerId(const Project & project);
 // the file, with the identity transform. Selects the new layer. Throws on a bad
 // file (the project is unchanged). Recorded in the undo history (AddLayerCommand)
 // unless a command is replaying. A transform preview on another layer stays.
+// A mesh-only file (.obj, or a glTF with triangles and no splats) becomes one mesh layer
+// that references the file (ProjectMeshLayer), with identity placement. A mixed glTF adds
+// two layers in one undo step: "<stem>" (the splats) and "<stem> (meshes)". When the device
+// cannot render meshes, a mesh-only file throws the device's reason (Device::requireMeshRendering)
+// and loads nothing, and a mixed glTF adds its splat layer only, with a warning. A bad file
+// throws and changes nothing.
 void addLayerFromFile(StudioState & state, Device & device, const std::string & path);
+
+// The layer with `id`, or nullptr when there is none.
+ProjectLayer * findLayerById(StudioState & state, const std::string & id);
+const ProjectLayer * findLayerById(const StudioState & state, const std::string & id);
 
 // Removes the selected layer, with its edit state. Returns false (changing nothing)
 // if there is no selection or the layer is locked. Recorded in the undo history
@@ -105,6 +131,45 @@ bool setLayerTransform(StudioState & state, int index, const LayerTransform & tr
 // range, when the transform is unchanged, or while a command is replaying.
 bool commitLayerTransformEdit(StudioState & state, int index, const LayerTransform & before);
 
+// --- Mesh layers ----------------------------------------------------------
+//
+// Mesh layers are edited by id (findLayerById). A mesh layer refuses a locked edit and any
+// call on a splat layer (false, changing nothing); a missing id also returns false. Live
+// setters change the state and set meshPlacementDirty, and are not recorded; the commit
+// functions record one step when the value changed bit for bit (the drag pattern of
+// setLayerTransform / commitLayerTransformEdit).
+
+// Sets the placement of mesh layer `id` (live, not recorded). Throws std::invalid_argument
+// when the placement is not finite or a scale is not positive.
+bool setMeshPlacement(StudioState & state, const std::string & id, const MeshLayerPlacement & placement);
+// Records the end of a placement drag (MeshPlacementCommand) when the placement differs bit
+// for bit from `before`. Returns true when a command was pushed.
+bool commitMeshPlacementEdit(StudioState & state, const std::string & id, const MeshLayerPlacement & before);
+
+// Points mesh layer `id` at `path` (a file read with readMeshes; throws, changing nothing,
+// when it cannot be read). Overrides are kept. One undo step (RelinkMeshLayerCommand).
+bool relinkMeshLayer(StudioState & state, const std::string & id, const std::string & path);
+// Reads the layer's source again from its stored path, one undo step. Throws when the file
+// cannot be read, changing nothing.
+bool reloadMeshLayer(StudioState & state, const std::string & id);
+
+#if SABERCAT_STUDIO_INSTANCE_EDITING
+// Sets (or, with nullopt, removes) the override of instance `instance` of mesh layer `id`
+// (live, not recorded). The override's own `instance` field is set to `instance`. Throws
+// std::out_of_range when the source has no such instance, and std::invalid_argument for a
+// non-finite matrix.
+bool setMeshInstanceOverride(StudioState & state, const std::string & id, uint32_t instance,
+                             const std::optional<MeshInstanceOverride> & override);
+// Records the end of an instance edit (MeshInstanceCommand) when the override of `instance`
+// differs bit for bit from `before`. Returns true when a command was pushed.
+bool commitMeshInstanceEdit(StudioState & state, const std::string & id, uint32_t instance,
+                            const std::optional<MeshInstanceOverride> & before);
+#endif
+
+// The bounds Frame all uses: currentSceneBounds(state) united with the renderer's mesh bounds
+// (Renderer::meshBounds, the visible instances in world space). Invalid when neither exists.
+SceneBounds currentUnionBounds(StudioState & state, const Renderer & renderer);
+
 // The visible layers, in order, as mergeLayers() takes them.
 std::vector<std::pair<const GaussianCloud *, LayerTransform>> visibleLayers(const StudioState & state);
 
@@ -137,18 +202,21 @@ void openProject(StudioState & state, Renderer & renderer, const std::string & p
 // file holds the edits. Throws (projectPath and dirty unchanged) on failure.
 void saveProject(StudioState & state, const std::string & path);
 
-// Writes the merged visible layers as one binary PLY. Restores any transform preview
-// first, then syncs stale layers to the host. Throws if none is visible.
+// The exports write the visible SPLAT layers only. With mesh layers in the project they
+// log "mesh layers are not exported" once. Each throws "No visible splat layers to export"
+// when no splat layer is visible.
+//
+// Writes the merged visible splat layers as one binary PLY. Restores any transform preview
+// first, then syncs stale layers to the host.
 void exportPly(StudioState & state, Device & device, const std::string & path);
 
-// Writes one glTF node per visible layer, transform and name included, as a GLB.
-// Restores any transform preview first, then syncs stale layers to the host. Throws if
-// none is visible.
+// Writes one glTF node per visible splat layer, transform and name included, as a GLB.
+// Restores any transform preview first, then syncs stale layers to the host.
 void exportGlb(StudioState & state, const std::string & path);
 
-// Writes the merged visible layers as one SPZ (the default container, version 3).
-// Restores any transform preview first, then syncs stale layers to the host. Throws if
-// none is visible, or if the scene cannot be written (see SPZWriter).
+// Writes the merged visible splat layers as one SPZ (the default container, version 3).
+// Restores any transform preview first, then syncs stale layers to the host. Also throws
+// if the scene cannot be written (see SPZWriter).
 void exportSpz(StudioState & state, Device & device, const std::string & path);
 
 // --- App state ------------------------------------------------------------

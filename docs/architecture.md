@@ -68,6 +68,7 @@ noted.
 | Editing | `edit_pass.h`, `selection_mask.h`, `edit_math.h`, `highlight_settings.h` | `edit_pass.cpp`, `selection_mask.cpp`, `edit_math.cpp`, `highlight_pass.{h,cpp}` (internal) |
 | Lighting, shadows, bake | `lighting.h`, `relight_pass.h`, `shadow_pass.h`, `visibility_pass.h`, `gaussian_acceleration_structure.h` | `lighting.cpp`, `relight_pass.cpp`, `shadow_pass.cpp`, `visibility_pass.cpp`, `gaussian_acceleration_structure.cpp` |
 | Facade and C ABI | `renderer.h`, `c_api.h` | `renderer.cpp`, `src/api/c_api.cpp` |
+| Triangle meshes | `mesh.h`, `material.h`, `obj_reader.h`, `renderer.h` (mesh calls) | `mesh_pass.cpp`, `mesh_set.cpp`, `mesh_settings.cpp`, `obj_reader.cpp`, `scene_acceleration_structure.cpp`, `texture.cpp`, `image_decoder.cpp`, `asset_path.cpp` |
 | Helpers | `parallel_for.h`, `approx.h`, `version.h.in` | none |
 
 Kernels are in `shaders/`. See [shaders.md](shaders.md).
@@ -134,9 +135,11 @@ No kernel uses them.
 ### Shutdown order
 
 `Device::shutdown()` frees the VMA allocator that every `Buffer` and `Image`
-destructor calls. `Renderer::shutdown()` therefore resets the Gaussian cloud,
-the forward pass and the debug visualizer, in that order, before it calls
-`Device::shutdown()`. A surface is destroyed after its swapchain and before
+destructor calls. `Renderer::shutdown()` therefore resets, in this order, the scene acceleration
+structure, the mesh pass, the mesh set, the backward, visibility, shadow, relight,
+forward, highlight and edit passes, the debug visualizer and the Gaussian cloud,
+and only then calls `Device::shutdown()`. Meshes, passes and acceleration
+structures all hold buffers and images from the device's allocator. A surface is destroyed after its swapchain and before
 the instance.
 
 ---
@@ -340,8 +343,10 @@ the swapchain does not encode them a second time.
 
 Out-of-date and suboptimal results from acquire or present trigger
 `recreateSwapchain()`. The forward pass renders into its own offscreen image,
-so the swapchain format does not matter. No render pass or graphics pipeline
-is used.
+so the swapchain format does not matter. The splat passes are compute only, so
+no render pass or graphics pipeline is used by them. The triangle passes of
+meshes use graphics pipelines with dynamic rendering and no render pass objects
+(section 19).
 
 ### Kernel chain
 
@@ -1277,7 +1282,17 @@ produces.
 ## 16. Studio
 
 Studio (`apps/studio`, target `sabercat_studio`) edits layers and the Gaussians
-of the active layer, and saves projects. It exports PLY, GLB and SPZ.
+of the active splat layer, places mesh layers, and saves projects. It exports the
+splat layers as PLY, GLB and SPZ.
+
+The transform gizmo is in `apps/studio/gizmo.{h,cpp}` and `gizmo_targets.{h,cpp}`,
+in `sabercat_studio_core`, which has no ImGui and no GPU code of its own. The
+gizmo's math, drag state machine and hit tests are GPU-free and run in double
+precision. `gizmo_targets` maps each target (splat layer, selection, mesh layer,
+mesh instance, light) to its frame and to the same state the Inspector fields
+write. The drawing and input are in `gizmo_draw.cpp` in the Studio executable.
+A drag writes the state each frame without recording it, and records one undo
+step when it ends. Cancelling restores the value from before the drag.
 
 Studio is always an owner of its device (model B). It creates the instance and
 device through `BorrowedVulkanHost` (`apps/common`) and calls
@@ -1298,7 +1313,8 @@ B with `--borrowed`.
 | `SPZWriter` | `spz_writer.h` | Exact inverse of `SpzReader`. Quantized `.spz`, container version 3 by default |
 | `LayerTransform`, `transformedCopy`, `mergeLayers`, `mergedLayerBounds` | `layer_transform.h` | Rigid placement with uniform scale, and a host-side merge of the visible layers. The merge is used for the PLY and SPZ exports and as the fallback for the GPU merge |
 | `EditPass`, `SelectionMask` | `edit_pass.h`, `selection_mask.h` | The edit kernels (see [Edit kernels](#edit-kernels)) and the per-Gaussian selection bits |
-| `StudioEdit`, `EditCommand`, `EditHistory` | `apps/studio/studio_edit.h`, `studio_edits.h`, `edit_history.h` | The selection masks and the transform preview, the undo and redo commands (one class per kind of edit), and the history with a byte budget (1 GiB by default). Each command holds what it needs to invert itself |
+| `StudioEdit`, `EditCommand`, `EditHistory` | `apps/studio/studio_edit.h`, `studio_edits.h`, `edit_history.h` | The selection masks and the transform preview, the undo and redo commands (one class per kind of edit, including the mesh placement, instance and relink commands), and the history with a byte budget (1 GiB by default). Each command holds what it needs to invert itself |
+| `GizmoSession`, `buildGizmoFrame` | `apps/studio/gizmo.h`, `gizmo_targets.h` | The transform gizmo's drag adapter and the frame of each target (see the gizmo paragraph above) |
 | `sh_rotation` (internal) | `src/renderer/sh_rotation.{h,cpp}` | Rotates SH bands 1-3 for a layer rotation |
 | `apps/common` | `apps/common/` | Shared app code: window and ImGui, borrowed host, orbit camera, relight panel, asset scan, about panel |
 
@@ -1307,16 +1323,22 @@ B with `--borrowed`.
 A `.sabercat` file is a ZIP of STORED entries, so float data is not compressed:
 
 ```text
-project.json                 format "sabercat.project", formatVersion 1, layers, app state
-layers/<id>/                 one cloud-v1 directory per layer
-layers/<id>/relight/         relight streams (sabercat.relight-v1), only if the layer has any
+project.json                 format "sabercat.project", formatVersion 2, layers, app state
+layers/<id>/                 one cloud-v1 directory per splat layer
+layers/<id>/relight/         relight streams (sabercat.relight-v1), only if the splat layer has any
 ```
 
 - `<id>` is 1 to 64 characters from `[A-Za-z0-9_-]`, unique in the project.
-- `project.json` stores each layer's name, transform, visible and locked flags,
-  and an opaque `app` object (the viewer's camera and settings) that `ProjectIO`
-  stores verbatim.
-- A layer directory is a plain cloud-v1 fixture, so other tools can read it.
+- `project.json` stores each layer's name, visible and locked flags, and its
+  transform (splat layers) or placement (mesh layers), and an opaque `app` object
+  (the viewer's camera and settings) that `ProjectIO` stores verbatim.
+- A splat layer directory is a plain cloud-v1 fixture, so other tools can read it.
+- A mesh layer has no directory. Its record holds the source file's path, the
+  placement, and the per-instance edits. The triangles are read from the file
+  when the project loads, through `readMeshes`. A missing or unsafe source leaves
+  the layer unavailable, and the project still loads.
+- Saving always writes `formatVersion` 2. Version 1 files load and convert in
+  memory. An absent `formatVersion` reads as version 1.
 - Not written: `sources/`, `thumbnails/`, lights, bake state, undo history and
   selection.
 
@@ -1442,3 +1464,262 @@ Per-subsystem numbers are in the sections above. A summary is in
   headless caller.
 - After a change to a `Renderer` member that owns GPU memory, check the
   shutdown order (section 3).
+
+## 19. Hybrid rendering
+
+Triangle meshes are drawn in the same frame as the splats. `Renderer::forward()`
+takes the mesh path when a mesh scene exists and at least one instance is
+visible. Otherwise the splat path of section 7 runs with the same pipelines and
+SPIR-V, so a frame without meshes is bit-identical to 1.1.0.
+
+### Frame order
+
+The default mode is SortedLists with unlit output. Each stage below is its own
+submission, and the host waits for it before the next one starts (see
+"Submissions" below).
+
+1. **Opaque pass** (graphics, dynamic rendering). Reversed-Z depth D32, cleared
+   to 0, with GREATER tests. Alpha-tested (MASK) fragments are discarded before
+   the depth write. MSAA, when enabled, renders into multisampled color and depth,
+   which the hardware resolves (color AVERAGE, depth MAX).
+2. **`mesh_resolve`** (compute). Writes the view depth of the nearest covered
+   sample and the coverage of the pixel, `dO` and `cov`. Pixels with no
+   coverage get `dO = +inf` and `cov = 0`.
+3. **Transparent pass** (graphics, only when a visible BLEND triangle exists).
+   It tests against the opaque depth without writing depth and appends one
+   fragment record per covered pixel per triangle, through an atomic counter.
+   Records beyond `maxTransparentFragments` are dropped and counted.
+4. **Splat chain** (`ForwardPass`). Projection, scan, instance dispatch and tile
+   binning run as before. `fragment_dispatch` and `fragment_binning` add the
+   fragments to the instance list, the sort and the tile ranges run unchanged,
+   and the rasterizer is the mesh variant of the sort mode. It writes the splat
+   and fragment color `S`, the splat coverage `aS` and the transmittance `T`.
+5. **`mesh_composite`** (compute). `out = S + T * O_premul` and
+   `alpha = aS + T * cov`, where `O_premul` is the opaque color.
+
+After the frame, one host-visible readback returns the instance total (word 0) and,
+for a run with fragments, the 32 B transparent counter block (words 1 to 8). If
+instances overflow the instance-sized buffers, those grow to the count plus 25%, at
+least doubling, and the instance stages run again in a second submission. If fragments
+overflow the transparent capacity, the capacity grows to the count plus 25%, at least
+doubling, never above `maxTransparentFragments`, and the frame runs again. The mesh
+vertex, index, instance and material buffers grow to the host size plus 25% (and at least 256 B)
+when an upload does not fit, without doubling.
+
+Other modes change only some stages:
+
+- **Lit** adds a lit opaque pass that writes normal and roughness, base color and
+  metallic, and emission and coverage, then `mesh_resolve_lit`, `relight_prepare`,
+  `gbuffer_rasterize_mesh` (layer A), the shadow passes for each layer, and
+  `deferred_lighting_mesh`. The unlit color pass still runs, so the unlit output
+  and its T0 path are unchanged.
+- **Adaptive VRS** adds a prepass, `shading_rate_build`, and a shaded pass that
+  uses the rate image, as described below.
+- **WeightedOIT** replaces step 3 with an accumulation pass that writes two
+  color attachments and depth, and step 4 with `tile_rasterize_mesh_oit`, which
+  has no fragment list. Step 5 becomes `mesh_composite_oit`.
+
+### Splat stop and the front and behind rule
+
+A splat or fragment is **front** when its depth is less than the opaque depth
+`dO` minus `occlusionDepthBias`. Otherwise it is **behind**. A tie counts as
+behind. With `cov = 0` every entry is front, and the mesh-free frame is the 1.1.0
+result exactly.
+
+- Front entries blend until the transmittance falls below 1e-4.
+- Behind entries blend only where the opaque surface covers part of the pixel
+  (`cov < 1`), with weight `1 - cov`.
+- The depth each mode orders by is the center depth for Default, Stable and
+  TileRayDepth, and the per-pixel depth at arrival for PixelWindow, Hybrid and
+  Stochastic.
+- Stochastic seeds each sample with the opaque depth and color with probability
+  `cov`, and the fragments are candidates at their own pixel.
+
+The CPU reference compositor in `examples/common/cpu_mesh_compositor.h` implements
+the same walks. The GPU tests compare against it.
+
+### Fragments in the per-tile lists
+
+- A fragment record is 16 B unlit (depth, pixel, and color as half floats with
+  alpha). A lit record is 36 B and adds the normal and the lit payload.
+- The sort key is the depth bit pattern for Default, TileRayDepth, Hybrid and
+  PixelWindow. Stable uses the same bucket expression as the splat kernel, from a
+  shared header, so the two agree. Stochastic does not sort fragments by depth.
+- A fragment's value is `0x80000000 | index`. The splat slots come first, so a
+  splat blends before a fragment with an equal key.
+- Equal keys among fragments are ordered by a tie word: the draw ordinal and the
+  triangle index. When the frame has fragments, the sort runs four extra radix
+  passes over the tie word before the eight passes of the key, so the output is
+  the same on every run. The limits are 4095 BLEND draws per pass and 2^20
+  triangles per primitive, with named errors.
+- Shared memory: the window kernels (K8, K16, K32) use 20484 B, the stochastic
+  kernels 21504 B and `tile_rasterize_mesh` 11272 B. All are inside the 32 KB limit
+  that the host checks against `maxComputeSharedMemorySize`. A driver that pads the
+  vec3 arrays to 16 B gives 21508 B and 22528 B for the window and stochastic kernels,
+  still inside the limit.
+
+### Weighted blended OIT (opt-in, unlit only)
+
+WeightedOIT accumulates weighted premultiplied color and weight into a fp16
+target, and the product of transmittances into a revealage target, in one pass.
+It uses fixed memory per pixel, so it has no fragment capacity and no regrow.
+It needs no sorted fragments, and its output is deterministic for a fixed draw
+order. Overflow of the fp16 accumulation and non-finite material factors are
+counted in `MeshFrameStats::oitOverflowPixels` and `oitRejectedFragments`. OIT
+approximates the sorted result. The accuracy and speed measurements are in
+"Measured: weighted blended OIT" below, and the default stays SortedLists.
+
+A lit frame with a visible BLEND triangle is refused in WeightedOIT mode.
+
+### Lit path and shadows
+
+The lit path keeps two layers.
+
+- **Layer A** is the splat stop's front output with the front fragments' lit
+  payload. At edge pixels it also includes behind contributions weighted by
+  `1 - cov`.
+- **Layer B** holds the resolved triangle planes, with the receiver at the exact
+  `dO`.
+
+`deferred_lighting_mesh` shades both layers in linear light and composes
+`lit = shadeA * covA + T * cov * shadeB + background * (1 - covA - T * cov)`,
+then encodes it as in 1.1.0. Emission is added on layer B without shadows and
+without ambient. Layer B's ambient term is 1.
+
+Shadow modes:
+
+- **RayTraced** (ray query) traces through a scene acceleration structure. Instance
+  0 is the Gaussian BLAS (mask 0x01). Each mesh adds an opaque BLAS (mask 0x02)
+  and a non-opaque BLAS for MASK and BLEND (mask 0x04, with the alpha test in the
+  shader). `shadow_rt_mesh` first runs a query for opaque hits, which set the
+  visibility to 0. A second query accumulates the transmittance of splats and
+  non-opaque triangles without committing any hit, so the product does not
+  depend on order. The TLAS is rebuilt when the mesh generation or the instance visibility generation changes, or
+when the Gaussian BLAS changes (its build generation or address, or its presence). Textured shadow alpha needs runtime descriptor arrays with
+  non-uniform indexing. Without them, factor alpha is used and
+  `MeshFrameStats::texturedShadowAlpha` is set.
+- **PCSS** merges the splat light map with a light-view depth pass of the opaque
+  triangles (`mesh_depth`, then `shadow_map_mesh`). Transparent triangles do not
+  cast PCSS shadows.
+- **BakedSH** leaves the bake unchanged, and triangles receive full light.
+- **External** applies the user's buffer to both layers.
+
+The Viewer's visibility debug views read layer A only, so they are refused for lit
+mesh frames. A lit `Differentiable` forward with meshes is refused as well.
+
+### Anti-aliasing
+
+Triangle edges use MSAA, with the samples resolved in hardware. Coverage enters
+the composite only through the resolved alpha of the opaque color, so a pixel
+whose samples are all covered is exactly the 1x result. Edge pixels also walk the
+behind splats. The library default is 1x. At 1080p, 4x costs 48 B per pixel for unlit output (about 100 MB). A lit frame adds three
+multisampled lit planes (32 B per pixel each at 4x), so its multisampled targets total 144 B per
+pixel (about 300 MB).
+
+### Variable rate shading (opt-in)
+
+`MeshRenderSettings::shadingRate = Adaptive` runs the prepass and the
+`shading_rate_build` kernel. That kernel takes the largest `Tf * cov` in each
+rate texel, which is the weight of the opaque color, and writes one of three
+rates: 1x1 when the weight is above the threshold `tau`, 2x2 when it is above
+`tau / 4`, and 4x4 otherwise. The color pass then uses a shading-rate attachment
+with EQUAL depth tests against the prepass. The error bound is `tau` per channel
+for unlit output and `tau + 1e-3` for lit output, measured in the encoded result.
+
+Adaptive falls back to Off, which renders bit-identically, when the device lacks
+the feature, when the sample count has no 2x2 rate, for the Stochastic sort, and
+for Differentiable forwards. The measured gains are small, so the default is Off.
+The numbers are in PERFORMANCE.md.
+
+### Submissions and timings
+
+Each stage of a mesh frame is a separate submission, and the host waits for each
+one. The splat chain of section 7 keeps its single submit-and-wait, but a mesh
+frame has one wait per stage. This costs CPU time that the stage timers do not
+include. `Renderer::lastMeshStageTimings()` reports GPU time per stage, and NaN for a
+stage that did not run in the frame. The fragment binning time is inside the splat
+chain and is not split out, and the lit resolve is not timed.
+
+### Limits in 1.2.0
+
+- TileRayDepth with transparent meshes is approximate.
+- Mesh-only frames support only `DebugView::Final`, and they write no depth layout.
+- `backward()` is refused with meshes, so mesh frames are forward-only.
+- Studio's mesh instances are picked in the Inspector's list, not in the viewport.
+  Mesh layers have no Gaussian selection, and their materials are read-only.
+
+## Measured: weighted blended OIT
+
+Opt-in `MeshTransparencyMode::WeightedOIT` against the default
+`SortedLists`, measured in Release on the RTX 5070 Ti of the 1.2 development box
+(`examples/mesh_oit_test`, error report). Both frames use the same scene, 1280x720,
+1x, Default order. Values are per RGB channel on the 0 to 1 display scale. FLIP is the
+mean of `sabercat_compare` (default ppd) on the two frames.
+
+| Scene | Channel | Max abs | Mean abs | p99 abs | FLIP mean |
+|---|---|---|---|---|---|
+| `interpenetrating_glass` (seeded cloud, the glass test fixture) | R | 0.116259 | 0.013056 | 0.096987 | 0.0387 |
+| | G | 0.021640 | 0.001244 | 0.013371 | |
+| | B | 0.068892 | 0.004879 | 0.053167 | |
+| glass behind splat fog (bonsai-7k) | R | 0.000085 | 0.000001 | 0.000042 | 0.0001 |
+| | G | 0.000244 | 0.000005 | 0.000179 | |
+| | B | 0.000122 | 0.000003 | 0.000090 | |
+| glass in front of splat fog (bonsai-7k) | R | 0.000123 | 0.000034 | 0.000122 | 0.0005 |
+| | G | 0.000099 | 0.000002 | 0.000042 | |
+| | B | 0.000099 | 0.000002 | 0.000047 | |
+| 8 stacked panes, alpha 0.2 (bonsai-7k) | R | 0.500379 | 0.061656 | 0.435184 | 0.2126 |
+| | G | 0.506835 | 0.057592 | 0.402573 | |
+| | B | 0.317295 | 0.032567 | 0.240492 | |
+
+No scene overflowed the fp16 accumulation or rejected a fragment (`oitOverflowPixels`
+and `oitRejectedFragments` are 0 in every frame).
+
+**Accumulation bound (`mesh_oit_test`).** On this device the GPU converts the RGBA16F
+attachment by truncation toward zero: 45 of 45 stored values equal the truncated binary16
+values. One conversion therefore costs up to one binary16 ulp, up to 2^-10 relative, not
+the 2^-11 of round-to-nearest. The bound for `accum.rgb` and `accum.a` is (N+1) 2^-10
+relative, where N is the number of accepted fragments of the pixel (N blends and the final
+store), with an absolute floor of (N+1) 2^-24 for subnormals. The revealage bound stays
+N 2^-11 absolute, which every case meets. The CPU reference keeps round-to-nearest. The
+rounding of the RGBA16F attachment is implementation defined, and the bound allows
+round-toward-zero. The worst observed ratio to the bound is 0.57 for accum and 0.8 for
+revealage.
+
+**Non-finite factors.** The fragment guard tests the material factors (base color rgb and
+alpha, emissive rgb) before any arithmetic. The same test on the computed color did not fire
+on this driver: the driver folds a bit test of a computed float to "finite", while the test
+on the factors fires. A NaN or infinite factor is discarded and counted in
+`oitRejectedFragments`, on the GPU and in the CPU reference alike.
+
+Transparent merge at 1920x1080, one full-screen BLEND layer (2,073,600 fragments),
+forward total with the layer on minus the layer hidden (one Release run):
+
+| Path | On (ms) | Off (ms) | Merge (ms) |
+|---|---|---|---|
+| `SortedLists` | 1.8582 | 0.1336 | 1.7246 |
+| `WeightedOIT` | 0.1946 | 0.1327 | 0.0619 |
+
+The OIT merge is about 28x faster than the sorted merge in this one-layer case. It is a best
+case for OIT (no per-pixel list walk); the stacked-pane scene is the more demanding one.
+
+**Promotion rule.** The Viewer default for transparent meshes requires mean
+abs at most 1/255 and p99 at most 8/255 on every scene, and OIT at least 1.5x faster.
+Accuracy is not met: the interpenetrating-glass and stacked-pane scenes exceed the mean
+and p99 bounds. Speed is met. **Verdict: WeightedOIT stays opt-in for 1.2**, and
+`SortedLists` remains the library default.
+
+Reading the table: the glass-only scenes with splat fog (behind and in front) are within
+the bounds. Errors grow with the number of BLEND surfaces that overlap at one pixel,
+because OIT mixes them by weight rather than in exact order.
+
+## Measured, not built
+
+### Splat per-tile shading rate (`tile_rasterize_coarse`): not done
+
+Not built in 1.2. The prototype would shade only the 8x8 quad centers on low-detail tiles and
+upsample, and then time it and score it with FLIP against the full-rate render on bonsai-7k at
+1080p. It is a new splat kernel, so it needs a full per-tile walk (projection, sorted list walk
+and compositing) that mirrors `tile_rasterize.slang`, plus host dispatch and a comparison run. The work
+was not started in 1.2, so no number is recorded here.
+The hardware-rasterized splat evaluation is moved to 1.3 or later, and this prototype is the
+follow-up if the per-tile rate is wanted. Nothing ships in the library API.

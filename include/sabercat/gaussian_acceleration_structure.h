@@ -104,6 +104,19 @@ class GaussianAccelerationStructure
     {
         return m_blas;
     }
+    // The device address of the Gaussian BLAS, for an instance of a scene TLAS (the
+    // triangle path in src/renderer/scene_acceleration_structure.cpp). It changes only when the
+    // BLAS grows, never on a refit.
+    VkDeviceAddress blasAddress() const
+    {
+        return m_blasAddress;
+    }
+    // Bumped by every build() and refit(). A TLAS that holds this BLAS (as an instance) reads
+    // its bounds at build time, so it must be rebuilt when this moves.
+    uint64_t buildGeneration() const
+    {
+        return m_buildGeneration;
+    }
 
     // Verification: gaussianCount() VkAabbPositionsKHR (6 floats, 24 B each)
     // as the last build/refit wrote them. Valid after build().
@@ -145,6 +158,7 @@ class GaussianAccelerationStructure
     uint32_t m_aabbCapacity = 0;         // Gaussians m_aabbs holds
     uint32_t m_gaussianCount = 0;
     uint32_t m_refitsSinceBuild = 0;
+    uint64_t m_buildGeneration = 0;
     float m_minAlpha = 1.0f / 255.0f; // the last build's alpha cutoff
 
     DescriptorSet m_descriptors;

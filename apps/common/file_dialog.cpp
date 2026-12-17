@@ -42,8 +42,17 @@ constexpr const char * kAllPatterns = "*.*";
 
 std::vector<FileFilter> sceneFileFilters()
 {
-    return {{"Gaussian splat scenes", "*.ply;*.splat;*.spz;*.ksplat;*.sog;*.gltf;*.glb;meta.json;manifest.json"},
+    return {{"Scenes and meshes", "*.ply;*.splat;*.spz;*.ksplat;*.sog;*.gltf;*.glb;*.obj;meta.json;manifest.json"},
             {"All files", "*.*"}};
+}
+
+std::vector<FileFilter> viewerOpenFilters()
+{
+    // The scene filter, with the project pattern added, so the Viewer's dialog offers both.
+    std::vector<FileFilter> filters = sceneFileFilters();
+    filters[0].name = "Scenes, meshes and projects";
+    filters[0].patterns += ";*.sabercat";
+    return filters;
 }
 
 std::vector<FileFilter> projectFileFilters()

@@ -12,6 +12,7 @@
 #include "sabercat/highlight_settings.h"
 #include "sabercat/layer_transform.h"
 #include "sabercat/lighting.h"
+#include "sabercat/mesh.h"
 #include "sabercat/render_config.h"
 #include "sabercat/scene_bounds.h"
 #include "sabercat/sort_settings.h"
@@ -34,6 +35,7 @@ struct EnabledDeviceFeatures;
 struct BorrowedGaussians;
 class Device;
 class EditPass;
+class ForwardPass;
 
 // What forward() renders for. Viewer honors the viewer-only knobs
 // (setLODParams: geometry/appearance LOD, minScreenRadius); Differentiable
@@ -121,6 +123,110 @@ struct DebugViewScales
 // Present-wait semaphores are instead owned by individual swapchain images:
 // completing a frame's submission does not prove its presentation is finished.
 constexpr uint32_t kMaxFramesInFlight = 2;
+
+// What loadMeshes() and addMeshes() added: the instance range of the new meshes,
+// in the order the instances were appended.
+struct MeshLoadResult
+{
+    uint32_t firstInstance = 0;
+    uint32_t instanceCount = 0;
+};
+
+// Verification readback of the opaque layer of the last mesh frame (see
+// Renderer::readMeshLayer()). Pixel (x, y) is at index y * width + x; color has four
+// floats per pixel, RGBA.
+struct MeshLayerReadback
+{
+    uint32_t width = 0;
+    uint32_t height = 0;
+    // dO, the linear view depth of the nearest covered sample. +inf where nothing is
+    // covered (MeshOpaqueDC.x).
+    std::vector<float> depth;
+    // Covered samples over the sample count, 0 where nothing is covered (.y).
+    std::vector<float> coverage;
+    // The resolved opaque color T0, premultiplied by coverage, converted from fp16.
+    std::vector<float> color;
+};
+
+// One stored transparent fragment of the last mesh frame (see
+// Renderer::readTransparentFragments()). rgba is the display color and alpha as the
+// fp16 records hold them (alpha already multiplied by the MSAA coverage), as float.
+struct MeshFragmentReadback
+{
+    uint32_t x = 0;
+    uint32_t y = 0;
+    float depth = 0.0f; // linear camera depth d = -z
+    float rgba[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    uint32_t index = 0; // position of the record in the fragment buffer
+};
+
+// The stored fragments of the last mesh frame and the count the transparent pass
+// produced. fragments.size() is the number stored, and rawCount minus that number was
+// dropped at MeshRenderSettings::maxTransparentFragments. The fragments are in buffer
+// order, which is nondeterministic: fragments written by the same atomic counter race
+// have no fixed relative order.
+struct MeshTransparentReadback
+{
+    uint32_t rawCount = 0;
+    std::vector<MeshFragmentReadback> fragments;
+};
+
+// Verification readback of the lit triangle layer of the last lit mesh frame (plan 3.3, see
+// Renderer::readLitMeshLayer()). Pixel (x, y) is at index y * width + x.
+struct LitMeshLayerReadback
+{
+    uint32_t width = 0;
+    uint32_t height = 0;
+    // Layer A's fourth plane: (sum w emission rgb, 0), the transparent fragments' emission. Zero
+    // for a frame without fragments.
+    std::vector<glm::vec4> emissionA;
+    // Layer B, divided by coverage (plan 3.3): B0 = (N.xyz, roughness), B1 = (base.rgb, metallic),
+    // B2 = (emission.rgb, 0).
+    std::vector<glm::vec4> layerB0;
+    std::vector<glm::vec4> layerB1;
+    std::vector<glm::vec4> layerB2;
+    // Tf, the splat walk's front transmittance (plan 3.1.3). 1 where no splat is in front, and
+    // everywhere in a mesh-only frame.
+    std::vector<float> transmittance;
+};
+
+// Verification readback of the WeightedOIT layer of the last forward() that ran in that mode
+// (see Renderer::readOitLayer()). Pixel (x, y) is at index y * width + x. Every vector is
+// filled from the GPU, with fp16 values converted exactly to float.
+struct OitLayerReadback
+{
+    uint32_t width = 0;
+    uint32_t height = 0;
+    // The resolved accum, RGBA (plan 3.11.2): the weighted premultiplied color sum and the
+    // weight sum. Four floats per pixel. Coverage-weighted under MSAA (plan 3.11.5).
+    std::vector<float> accum;
+    // The resolved revealage, one float per pixel: the product of (1 - alpha) over the layers.
+    std::vector<float> revealage;
+    // The zNear image: the smallest linear depth of an OIT fragment, as float bits. +inf where
+    // no OIT fragment reached the pixel.
+    std::vector<float> zNear;
+    // out0 = (C_f, T_f) and out1 = (M, T_m), four floats per pixel, and out2 = (1 - cov) * T_b,
+    // one float per pixel, from tile_rasterize_mesh_oit. A frame without Gaussians has no splat
+    // layer, so these hold the values the composite assumes then: (0, 0, 0, 1) for out0 and out1,
+    // and 1 for out2.
+    std::vector<float> front;
+    std::vector<float> middle;
+    std::vector<float> behind;
+    // The counters of the frame (plan 3.11.8): NaN or inf fragments discarded by the
+    // accumulation pass, and pixels whose accum overflowed fp16 in the composite.
+    uint32_t oitRejectedFragments = 0;
+    uint32_t oitOverflowPixels = 0;
+    // The per-frame depth range the frame used (plan 3.11.2): the GPU's zLo and invRange, so a
+    // reference can use the identical weight range. Filled by readOitLayer().
+    float zLo = 0.0f;
+    float invRange = 0.0f;
+};
+
+// Whether a sort mode can render a frame with visible meshes (plan 3.1.2, Q9). PixelWindow and
+// Hybrid cannot order visible BLEND primitives (their window holds no fragment entries), so they
+// are refused for such a frame, and the Viewer disables them then, as it does for lighting. Every
+// mode renders opaque and MASK meshes, and every other mode renders BLEND meshes.
+bool sortModeCompatibleWithMeshes(SortMode mode, bool hasTransparentMeshes);
 
 // Differentiable 3D Gaussian Splatting renderer -- the reusable rendering core.
 //
@@ -285,6 +391,10 @@ class Renderer
     // timing is off, unsupported, or the forward did not stamp (capacity
     // re-run, or no forward() yet).
     const ForwardStageTimings & lastStageTimings() const;
+    // Per-stage times of the last forward()'s triangle passes (MeshStageTimings, plan 3.6). Enabled by
+    // setStageTimingEnabled() and nothing else. All NaN with valid == false for a frame without visible
+    // meshes, when timing is off or unsupported, and after a regrow re-run.
+    const MeshStageTimings & lastMeshStageTimings() const;
 
     // Max spherical-harmonic degree to evaluate, clamped to
     // [0, 3]. Degree 0 is the flat DC term (no view-dependent color); 3 is
@@ -434,6 +544,21 @@ class Renderer
     // Forward: rasterize the current Gaussians into the output image.
     // Viewer (default) is the real-time path; Differentiable is what a
     // training step must use before backward().
+    // With at least one visible mesh instance the frame takes the triangle path:
+    // the opaque meshes are rasterized and composited with the splats (if any) into
+    // the output buffer (readImage(), imageView()) and the output image (present()).
+    // Viewer and Differentiable frames both support meshes. With meshes, every sort mode
+    // renders opaque and MASK triangles; PixelWindow and Hybrid throw while a visible BLEND
+    // primitive exists (sortModeCompatibleWithMeshes), and Stochastic keeps its BLEND fragments
+    // as per-sample candidates. Lit frames light the triangle layer too (plan 3.3) with every
+    // ShadowMode. A lit frame throws for a Differentiable forward, for WeightedOIT with a visible
+    // BLEND primitive (plan 3.11.6), and for a VisibilityDebug other than Off.
+    // Differentiable frames with
+    // meshes are forward-only: backward() throws. readDepth() is written for frames with splats,
+    // not for mesh-only frames. With meshes, DebugView::Final and Alpha read the
+    // composite, Depth reads the splat stop's depth (which includes the triangle
+    // front), TileDensity and SHDegree describe the splat chain and ignore the
+    // triangles, and mesh-only frames support DebugView::Final only.
     void forward(RenderMode mode = RenderMode::Viewer);
 
     // The camera uniforms the last COMPLETED forward() of the current scene pushed:
@@ -565,9 +690,14 @@ class Renderer
     // Host copy of the visibility buffer (kMaxLights layers of
     // width*height floats) after the last lit forward() -- verification.
     std::vector<float> readVisibility();
+    // The same for layer B (the triangle layer's opaque receivers, plan 3.3). Throws when the last
+    // lit forward() had no layer B (a mesh frame with ShadowMode::None has none, see setLayerBVisibility).
+    std::vector<float> readVisibilityLayerB();
     // The premultiplied G-buffer sums of the last lit forward() (verification
     // and tooling): per pixel (sum w*n, sum w*depth), (sum w*base, sum
-    // w*roughness), (sum w*metallic, sum w*ambient, coverage, 0).
+    // w*roughness), (sum w*metallic, sum w*ambient, coverage, 0). With visible meshes these
+    // are the splat and transparent-fragment layer only (layer A): the triangle layer and the
+    // emission plane are not returned.
     struct GBufferData
     {
         std::vector<glm::vec4> normalDepth;
@@ -661,6 +791,96 @@ class Renderer
     // Gaussian count: one Gaussian can emit several tile instances). 0
     // before the first forward() call.
     uint32_t lastInstanceCount() const;
+
+    // --- Triangle meshes (1.2) ---
+    //
+    // Meshes are a second scene next to the splats. Each load appends to the
+    // mesh scene; nothing here clears it, and clearScene() does not touch it.
+    // Splat-only use allocates nothing for meshes. The mesh state is created by
+    // the first load or add. Every mesh call needs a device with mesh rendering
+    // (meshesSupported()): the submit queue's family must have graphics, and
+    // dynamicRendering and fragmentStoresAndAtomics must be enabled.
+    //
+    // Loads .obj, .gltf and .glb by extension (case-insensitive). Any other
+    // extension throws std::runtime_error naming the path. Reader warnings go to
+    // the log. The up-axis flip (setFlipUpAxis) applies at render time, so the
+    // mesh transforms are the ones the caller set.
+    MeshLoadResult loadMeshes(const std::string & path);
+    // Appends an already-read scene. Indices and offsets are rebased, and the
+    // scene's materials and textures keep their own base index.
+    MeshLoadResult addMeshes(const MeshScene & scene);
+    // Removes every mesh instance and mesh. Keeps the GPU capacity. The splat
+    // scene is unchanged.
+    void clearMeshes();
+    uint32_t meshInstanceCount() const;
+    // Sets an instance's object-to-world transform. The change reaches the GPU
+    // on the next mesh frame, and it moves meshGeneration() at once. Throws
+    // std::out_of_range for an unknown instance, and std::invalid_argument for a
+    // non-finite transform.
+    void setMeshInstanceTransform(uint32_t instance, const glm::mat4 & objectToWorld);
+    // Hides or shows an instance. Invisible instances are skipped by every mesh
+    // pass. Throws std::out_of_range for an unknown instance.
+    void setMeshInstanceVisible(uint32_t instance, bool visible);
+    // Validated against the device's maxMsaaSamples; throws std::invalid_argument
+    // naming the field. Stored as given. Adaptive (shadingRate 1) applies to lit and unlit
+    // frames and to SortedLists and WeightedOIT; the Stochastic sort and Differentiable forwards
+    // render it as Off (shadingRateActive 0), a 1.2 named limitation.
+    void setMeshRenderSettings(const MeshRenderSettings & settings);
+    const MeshRenderSettings & meshRenderSettings() const;
+    // Counters of the last mesh frame. Zero until a mesh frame has run.
+    const MeshFrameStats & meshFrameStats() const;
+    // Whether this device can run mesh rendering (device.meshRenderingSupported()).
+    bool meshesSupported() const;
+    // World-space bounds of the visible mesh instances, in the same type as
+    // sceneBounds(), which is unchanged. Invalid when no mesh instance is visible.
+    // The focus fields are the center and the bounding-sphere radius of the box.
+    SceneBounds meshBounds() const;
+    // Changes whenever the mesh instances, their transforms or their visibility
+    // change. Frame caches include it, and only when meshes are active.
+    uint64_t meshGeneration() const;
+    // Whether a visible BLEND (transparent) triangle primitive exists. The Viewer gates the sort
+    // modes that cannot order transparent meshes with it (sortModeCompatibleWithMeshes).
+    bool hasVisibleTransparentMeshes() const;
+    // The reader warnings of the last loadMeshes() or addMeshes() (missing textures, unsupported
+    // glTF features). The same warnings are logged. clearMeshes() empties the list.
+    const std::vector<std::string> & lastMeshLoadWarnings() const;
+
+    // Verification only: the opaque layer of the last forward() when it ran the
+    // mesh path (see MeshLayerReadback). Copies it back with a synchronous
+    // submission. Throws std::runtime_error when the last forward() did not run
+    // the mesh path (no visible mesh, or no forward() yet).
+    MeshLayerReadback readMeshLayer();
+
+    // Verification only: the lit triangle layer of the last forward() when it was a lit mesh frame
+    // (layer A's emission plane, layer B's planes and Tf; see LitMeshLayerReadback). Throws
+    // std::runtime_error otherwise. Copies the planes back with a synchronous submission.
+    LitMeshLayerReadback readLitMeshLayer();
+
+    // Verification only: the WeightedOIT layer of the last forward(), when that forward() ran
+    // in WeightedOIT mode (MeshFrameStats::effectiveTransparencyMode). Throws
+    // std::runtime_error when the last forward() did not run in that mode. Copies the layer
+    // back with a synchronous submission.
+    OitLayerReadback readOitLayer();
+
+    // Verification only: the transparent fragments stored by the last forward() that ran
+    // the transparent pass (a visible BLEND primitive). Throws std::runtime_error when the
+    // last forward() had no fragments. Reads the fragment records back with a synchronous
+    // submission, so it costs one copy of the stored records.
+    MeshTransparentReadback readTransparentFragments();
+
+    // Test hook only: sets the transparent fragment buffer's capacity (its initial size is
+    // 1 << 16, clamped to maxTransparentFragments). A smaller capacity makes a frame overflow
+    // it and run the regrow path, which a test needs without a multi-million-fragment scene.
+    // Creates the mesh pass when it does not exist yet, so loadMeshes() or addMeshes() must
+    // have run. Throws std::invalid_argument for 0.
+    void setTransparentFragmentCapacityForTest(uint32_t capacity);
+
+    // Verification only, not part of the rendering API: the ForwardPass that runs the splat
+    // stop, so a test can read its per-Gaussian and per-tile intermediates (projected,
+    // sortedValues, tileRanges, lastInstanceCount()) after a forward(). Throws
+    // std::runtime_error before the first forward() has built it. Invalidated by resize().
+    const ForwardPass & forwardPassForVerification() const;
+
     uint32_t width() const
     {
         return m_width;

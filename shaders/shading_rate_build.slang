@@ -1,0 +1,128 @@
+// Copyright 2026 Kashyap Rajpal
+// SPDX-License-Identifier: Apache-2.0
+
+// The shading-rate image of the adaptive mesh color pass (plan 6 step 5, 8.10 P8). One thread per
+// rate texel (texelWidth x texelHeight pixels). The weight of a texel is w = max over its pixels of
+// T * cov, where cov is the opaque coverage (opaqueDC.y) and T the splat transmittance Tf that
+// multiplies the opaque color in the composite (T = 1 when the frame has no splat stop, useTransmittance
+// 0). The rate is
+//   w > tau           1x1
+//   tau/4 < w <= tau  2x2
+//   w <= tau/4        4x4 when supports4x4, otherwise 2x2
+// and is written as the VK_KHR_fragment_shading_rate attachment texel value
+//   (log2(width) << 2) | log2(height): 0 for 1x1, 5 for 2x2, 10 for 4x4.
+// A texel where the prepass kept a MASK fragment (its red channel, mesh_prepass.slang) is 1x1 whatever its
+// weight: the MASK discard is decided per pixel in the prepass, and a coarse fragment would decide it at
+// another position.
+// counts[0..2] count the texels of each rate (1x1, 2x2, 4x4) with one atomic add per texel; the host
+// reads them back for MeshFrameStats. Texels at the image edge clip their pixel range to the image.
+//
+// Bindings (set 0; the host numbers are mesh_gpu::kMeshRate* in src/renderer/mesh_gpu_layout.h):
+//   0  storage image R32F   Tf (GENERAL, read only here)
+//   1  storage image RG32F  MeshOpaqueDC (GENERAL, read only here)
+//   2  storage image R8_UINT rate image (GENERAL, written)
+//   3  storage buffer       uint counts[3]
+//   4  sampled image RGBA   the prepass color (SHADER_READ_ONLY, read only here): red = MASK fraction
+
+struct ShadingRatePush
+{
+    uint width;           // 0: image size in pixels
+    uint height;          // 4
+    uint texelWidth;      // 8: device shading-rate attachment texel size
+    uint texelHeight;     // 12
+    float tau;            // 16: the threshold, (0, 1]
+    uint supports4x4;     // 20: 0 or 1
+    uint useTransmittance; // 24: 0 or 1; 0 means T = 1 (no splat stop)
+    uint useMask;         // 28: 0 or 1; 1 when the scene has a MASK material (the prepass red channel is read)
+};
+
+[[vk::binding(0, 0)]]
+RWTexture2D<float> transmittance;
+
+[[vk::binding(1, 0)]]
+RWTexture2D<float2> opaqueDC;
+
+// The format is the attachment's VK_FORMAT_R8_UINT (SPIR-V r8ui), not the R32_UINT of a plain uint image.
+[[vk::binding(2, 0)]]
+[[vk::image_format("r8ui")]]
+RWTexture2D<uint> rateImage;
+
+[[vk::binding(3, 0)]]
+RWStructuredBuffer<uint> counts;
+
+// The resolved prepass color: its red channel is the fraction of MASK samples kept at the pixel.
+[[vk::binding(4, 0)]]
+Texture2D<float4> prepassColor;
+
+[vk::push_constant]
+ConstantBuffer<ShadingRatePush> push;
+
+[shader("compute")]
+[numthreads(8, 8, 1)]
+void main(uint3 id : SV_DispatchThreadID)
+{
+    const uint texelsX = (push.width + push.texelWidth - 1u) / push.texelWidth;
+    const uint texelsY = (push.height + push.texelHeight - 1u) / push.texelHeight;
+    if (id.x >= texelsX || id.y >= texelsY)
+    {
+        return;
+    }
+
+    const uint x0 = id.x * push.texelWidth;
+    const uint y0 = id.y * push.texelHeight;
+    const uint x1 = min(x0 + push.texelWidth, push.width);
+    const uint y1 = min(y0 + push.texelHeight, push.height);
+
+    float w = 0.0;
+    for (uint y = y0; y < y1; ++y)
+    {
+        for (uint x = x0; x < x1; ++x)
+        {
+            const float cov = opaqueDC[int2(int(x), int(y))].y;
+            const float t = push.useTransmittance != 0u ? transmittance[int2(int(x), int(y))] : 1.0;
+            w = max(w, t * cov);
+        }
+    }
+
+    // The MASK test is a second pass over the texel, and it runs only in a scene with a MASK material: the weight
+    // loop above is the same code as a scene without one.
+    bool masked = false;
+    if (push.useMask != 0u)
+    {
+        for (uint y = y0; y < y1; ++y)
+        {
+            for (uint x = x0; x < x1; ++x)
+            {
+                masked = masked || prepassColor.Load(int3(int2(int(x), int(y)), 0)).r > 0.0;
+            }
+        }
+    }
+
+    // Exactly one class per texel: the comparisons are the plan's, in this order. A texel with a kept MASK
+    // fragment is 1x1 (see the header).
+    uint value;
+    uint cls;
+    if (masked || w > push.tau)
+    {
+        value = 0u;
+        cls = 0u;
+    }
+    else if (w > push.tau * 0.25)
+    {
+        value = 5u; // 2x2: log2(2) << 2 | log2(2)
+        cls = 1u;
+    }
+    else if (push.supports4x4 != 0u)
+    {
+        value = 10u; // 4x4: log2(4) << 2 | log2(4)
+        cls = 2u;
+    }
+    else
+    {
+        value = 5u;
+        cls = 1u;
+    }
+
+    rateImage[int2(int(id.x), int(id.y))] = value;
+    InterlockedAdd(counts[cls], 1u);
+}

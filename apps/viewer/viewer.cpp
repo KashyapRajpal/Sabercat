@@ -11,14 +11,18 @@
 #include <GLFW/glfw3.h>
 
 #include <imgui.h>
+#include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <exception>
 #include <filesystem>
 #include <iostream>
+#include <map>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -29,13 +33,16 @@
 #include "about_logo.h"
 #include "about_panel.h"
 #include "app_policy.h"
+#include "app_state.h"
 #include "app_util.h"
 #include "asset_scan.h"
 #include "borrowed_vulkan_host.h"
+#include "debug_gate.h"
 #include "file_dialog.h"
 #include "imgui_layer.h"
 #include "log_files.h"
 #include "orbit_camera.h"
+#include "project_scene.h"
 #include "relight_panel.h"
 #include "shader_dir.h"
 #include "system_info.h"
@@ -43,8 +50,10 @@
 
 #include "sabercat/device.h"
 #include "sabercat/forward_pass.h"
+#include "sabercat/gaussian_cloud.h"
 #include "sabercat/lighting.h"
 #include "sabercat/logger.h"
+#include "sabercat/project.h"
 #include "sabercat/renderer.h"
 #include "sabercat/scene_loader.h"
 #include "sabercat/sort_settings.h"
@@ -74,6 +83,111 @@ std::string sceneFileLabel(const std::string & path)
     return (lastSlash != std::string::npos) ? path.substr(lastSlash + 1) : path;
 }
 
+// The reason meshes cannot run on this device (Device::requireMeshRendering names the unmet
+// requirement), or empty when they can.
+std::string meshSupportProblem(Renderer & renderer)
+{
+    if (renderer.meshesSupported())
+    {
+        return {};
+    }
+    try
+    {
+        renderer.sabercatDevice().requireMeshRendering();
+    }
+    catch (const std::exception & e)
+    {
+        return e.what();
+    }
+    return "Meshes are not supported on this device.";
+}
+
+// True when `path` ends in .sabercat (the extension, case-insensitive).
+bool isProjectPath(const std::string & path)
+{
+    const std::string extension = ".sabercat";
+    if (path.size() < extension.size())
+    {
+        return false;
+    }
+    for (size_t i = 0; i < extension.size(); ++i)
+    {
+        const char c = path[path.size() - extension.size() + i];
+        if (std::tolower(static_cast<unsigned char>(c)) != extension[i])
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Whether a project's app-state block stores a camera. Studio writes one on every save; a
+// project without one is framed like any other scene.
+bool hasCameraFrame(const std::string & appStateJson)
+{
+    const nlohmann::json root = nlohmann::json::parse(appStateJson, nullptr, false);
+    if (!root.is_object())
+    {
+        return false;
+    }
+    const auto camera = root.find("camera");
+    return camera != root.end() && camera->is_object() && !camera->empty();
+}
+
+// One layer of an open project, as the Project section shows it.
+struct ProjectLayerView
+{
+    std::string name;
+    std::string problem; // why the layer is not drawn; empty when it is usable
+    std::vector<std::string> warnings;
+    uint64_t count = 0; // Gaussians of a splat layer, triangles of a mesh layer
+    bool mesh = false;
+    bool visible = true;
+};
+
+// What the Viewer shows about an open .sabercat file. It is built from the loaded project,
+// which is released once applied. The Viewer never writes the file.
+struct ProjectView
+{
+    std::string fileName;
+    std::string savedWith;
+    std::vector<ProjectLayerView> layers;
+    int64_t formatVersion = 2;
+};
+
+// The Project section's rows. `deviceProblem` says why meshes cannot run on this device
+// (empty when they can).
+ProjectView describeProject(const std::string & path, const Project & project, const std::string & deviceProblem)
+{
+    ProjectView view;
+    view.fileName = sceneFileLabel(path);
+    view.savedWith = project.savedWithVersion;
+    view.formatVersion = project.loadedFormatVersion;
+    for (const ProjectLayer & layer : project.layers)
+    {
+        ProjectLayerView row;
+        row.name = layer.name;
+        row.visible = layer.visible;
+        row.mesh = layer.isMesh();
+        if (layer.isMesh())
+        {
+            const ProjectMeshLayer & mesh = *layer.mesh;
+            if (mesh.scene)
+            {
+                row.count = mesh.scene->indices.size() / 3;
+            }
+            row.problem = mesh.problem.empty() ? deviceProblem : mesh.problem;
+            row.warnings = mesh.warnings;
+        }
+        else if (layer.cloud)
+        {
+            row.count = layer.cloud->count();
+        }
+        view.layers.push_back(std::move(row));
+    }
+    return view;
+}
+
 // Labels and one-line notes for the Sort mode panel, indexed by SortMode.
 constexpr size_t kSortModeCount = static_cast<size_t>(SortMode::Stochastic) + 1;
 constexpr const char * kSortModeLabels[kSortModeCount] = {
@@ -88,8 +202,8 @@ constexpr const char * kSortModeNotes[kSortModeCount] = {
     "Depth-sorted blending: the shipped path.",
     "Sticky depth buckets with hysteresis. Not recommended: no measured benefit (see docs/sorting-study.md).",
     "Sort keys rewritten from each tile's ray-depth form.",
-    "Per-pixel window blend (16 or 32 px). Viewer only, not with Relight.",
-    "Ray-depth keys with the per-pixel window at 8 px. Viewer only, not with Relight.",
+    "Per-pixel window blend (16 or 32 px). Viewer only, not with Relight or visible transparent meshes.",
+    "Ray-depth keys with the per-pixel window at 8 px. Viewer only, not with Relight or visible transparent meshes.",
     "Noisy while moving; converges when the camera is still. Viewer only, not with Relight.",
 };
 
@@ -286,19 +400,6 @@ int main(int argc, char * argv[])
         imgui.init(window, renderer);
         aboutLogo.create(renderer.sabercatDevice());
 
-        // Load initial scene if available
-        if (!currentScenePath.empty())
-        {
-            try
-            {
-                renderer.loadScene(currentScenePath.c_str());
-            }
-            catch (const std::exception & e)
-            {
-                Logger::error("Failed to load initial scene: " + std::string(e.what()));
-            }
-        }
-
         // Orbit camera: pivot at the origin, far enough back to frame a
         // scene near it -- the same starting point the old fixed camera
         // used, now adjustable (left-drag orbit, right-drag pan, scroll
@@ -308,10 +409,10 @@ int main(int argc, char * argv[])
 
         // Frame whatever loaded above. Scene scale varies by orders of
         // magnitude across formats, so a fixed default distance cannot work for
-        // all of them -- see OrbitCamera::frame().
+        // all of them -- see OrbitCamera::frame(). Splats and visible meshes frame together.
         const auto frameLoadedScene = [&renderer, &orbitCamera]()
         {
-            const SceneBounds bounds = renderer.sceneBounds();
+            const SceneBounds bounds = unionBounds(renderer.sceneBounds(), renderer.meshBounds());
             if (!bounds.valid)
             {
                 return;
@@ -320,7 +421,6 @@ int main(int argc, char * argv[])
                               renderer.height(),
                               static_cast<float>(renderer.height()));
         };
-        frameLoadedScene();
 
         size_t debugViewIndex = 0;
         bool aboutOpen = false;
@@ -338,6 +438,8 @@ int main(int argc, char * argv[])
         }
         std::string loadErrorMessage;
         std::string pathMessage; // why a typed path was not added
+        // The open .sabercat project (read only), when one is open: what the Project section shows.
+        std::optional<ProjectView> projectView;
 
         // Max SH degree, full quality by default.
         int maxSHDegree = 3;
@@ -345,10 +447,226 @@ int main(int argc, char * argv[])
         // Relight window state; `--relight` starts it enabled.
         RelightPanelState relight(startRelit);
 
-        // Loads any file loadScene understands (.ply .splat .spz .ksplat .sog
-        // or a SOG meta.json, .gltf/.glb, a cloud-v1 manifest.json) and
-        // re-frames the camera on it. Used by the scene list, the path box and
-        // drag-and-drop.
+        // Mesh state (1.2). meshVisible mirrors the renderer's instance visibility, which
+        // the renderer does not read back: one entry per mesh instance, kept in step by
+        // every load and clear below. meshNotice holds a non-error note about the last
+        // load, meshError a refused setting. meshProblem is empty when the device runs meshes.
+        std::vector<uint8_t> meshVisible;
+        std::string meshNotice;
+        std::string meshError;
+        const std::string meshProblem = meshSupportProblem(renderer);
+        // False until the user picks an MSAA count: the Viewer then follows the lighting state.
+        bool msaaUserChosen = false;
+        const auto anyVisibleMesh = [&meshVisible]()
+        {
+            return std::any_of(meshVisible.begin(), meshVisible.end(), [](uint8_t v) { return v != 0; });
+        };
+        // The object the debug controls apply to (debug_gate.h). Selecting changes nothing in the
+        // scene. meshInstanceLabels holds the list text of each mesh instance, one per instance in
+        // renderer order; splatLayerLabels the names of a project's splat layers.
+        ObjectSelection objectSelection;
+        std::vector<std::string> meshInstanceLabels;
+        std::vector<std::string> splatLayerLabels;
+        // No selection and the Final view: after every successful load.
+        const auto clearSelection = [&]()
+        {
+            objectSelection = ObjectSelection{};
+            debugViewIndex = 0;
+        };
+        // Drops a selection the scene no longer holds (a failed load may have cleared the meshes)
+        // and its debug view. Gives every instance a list text.
+        const auto syncObjects = [&]()
+        {
+            const uint32_t instances = renderer.meshInstanceCount();
+            meshInstanceLabels.resize(instances);
+            for (uint32_t i = 0; i < instances; ++i)
+            {
+                if (meshInstanceLabels[i].empty())
+                {
+                    meshInstanceLabels[i] = "Instance " + std::to_string(i + 1);
+                }
+            }
+            const ObjectSelection valid = validateSelection(objectSelection, renderer.gaussianCount() > 0, instances);
+            if (valid.kind != objectSelection.kind)
+            {
+                clearSelection();
+            }
+        };
+        const auto applyMeshSettings = [&renderer, &meshError](const MeshRenderSettings & settings)
+        {
+            try
+            {
+                renderer.setMeshRenderSettings(settings);
+                meshError.clear();
+            }
+            catch (const std::invalid_argument & e)
+            {
+                meshError = e.what();
+            }
+        };
+
+        // Opens a .sabercat project read only. Everything is read and checked before the first
+        // change to the renderer, so a read error changes nothing. The splats, the meshes, the SH
+        // degree, the debug view, the relight scalar settings and the camera are then applied from
+        // the file, and the Project is released (its clouds are on the GPU).
+        const auto openProjectFile = [&](const std::string & path)
+        {
+            Project project = ProjectIO::load(renderer.sabercatDevice(), path);
+            const AppStateResult appState = parseAppState(project.appStateJson, "Viewer");
+            const bool storesCamera = hasCameraFrame(project.appStateJson);
+            ProjectView view = describeProject(path, project, meshProblem);
+            const bool hasMeshLayers = std::any_of(project.layers.begin(), project.layers.end(),
+                                                   [](const ProjectLayer & layer) { return layer.isMesh(); });
+
+            // The splats first, so a merge that throws leaves the meshes of the open asset alone.
+            applySplatLayers(renderer, project.layers);
+            std::map<std::string, MeshLayerRange> meshRanges;
+            applyMeshLayers(renderer, project.layers, meshRanges);
+            // The renderer does not read visibility back, so the Meshes panel's copy is set here
+            // from each layer's own visibility: a hidden layer's instances stay hidden.
+            meshVisible.assign(renderer.meshInstanceCount(), static_cast<uint8_t>(1));
+            meshInstanceLabels.assign(renderer.meshInstanceCount(), std::string());
+            splatLayerLabels.clear();
+            for (const ProjectLayer & layer : project.layers)
+            {
+                const std::string layerName = layer.name.empty() ? layer.id : layer.name;
+                if (!layer.isMesh())
+                {
+                    splatLayerLabels.push_back(layer.visible ? layerName + " (merged)" : layerName + " (hidden)");
+                    continue;
+                }
+                const auto range = meshRanges.find(layer.id);
+                if (range == meshRanges.end())
+                {
+                    continue;
+                }
+                for (uint32_t k = 0; k < range->second.count; ++k)
+                {
+                    meshVisible[range->second.first + k] = meshInstanceVisible(layer, k) ? 1 : 0;
+                    meshInstanceLabels[range->second.first + k] = layerName + " / instance " + std::to_string(k + 1);
+                }
+            }
+            meshNotice.clear();
+            if (!meshProblem.empty() && hasMeshLayers)
+            {
+                meshNotice = meshProblem + " The meshes in this project are not drawn; its splats are.";
+            }
+
+            // The file's SH degree, clamped to what the merged splats carry.
+            maxSHDegree = std::min(appState.shDegree, static_cast<int>(renderer.sceneSHDegree()));
+            renderer.setMaxSHDegree(static_cast<uint32_t>(maxSHDegree));
+
+            // The file's debug view. Its controls belong to the splats, so a view the frame can show
+            // opens with Splats selected; any other opens with nothing selected and Final.
+            clearSelection();
+            debugViewIndex = static_cast<size_t>(appState.debugViewIndex);
+            if (debugViewIndex != 0 && renderer.gaussianCount() > 0
+                && debugViewAvailable(renderer, kDebugViewCycle[debugViewIndex], anyVisibleMesh()))
+            {
+                objectSelection.kind = ObjectKind::Splats;
+            }
+            else
+            {
+                debugViewIndex = 0;
+            }
+
+            // The relight scalar settings. The lights are placed again from the new scene's bounds.
+            const AppRelightSettings & rl = appState.relight;
+            relight.enabled = rl.enabled;
+            relight.output = rl.output;
+            relight.exposure = rl.exposure;
+            relight.environmentPreset = rl.environmentPreset;
+            relight.environmentIntensity = rl.environmentIntensity;
+            relight.shadowMode = rl.shadowMode;
+            relight.shadowMapResolution = rl.shadowMapResolution;
+            relight.raySamples = rl.raySamples;
+            relight.rtQuality = rl.rtQuality;
+            relight.progressiveShadows = rl.progressiveShadows;
+            relight.lights.clear();
+            relight.placed = false;
+            relight.bakedGeneration = UINT64_MAX;
+            relight.bakeStatus.clear();
+
+            // The camera the file stores, or the framing of the scene when it stores none.
+            if (storesCamera)
+            {
+                orbitCamera = appState.camera;
+            }
+            else
+            {
+                frameLoadedScene();
+            }
+            projectView = std::move(view);
+        };
+
+        // Loads a scene file the way the Viewer shows it. A .sabercat project opens read only
+        // (openProjectFile). Any other file replaces the open asset: its splats and/or the meshes
+        // it holds (probeSceneContents), so nothing of the previous one stays. A file that cannot
+        // be read changes nothing. A mixed file on a device without mesh support loads its splats
+        // and says so; a mesh-only file is refused. Errors go to the panel and the log.
+        const auto loadPath = [&](const std::string & path)
+        {
+            try
+            {
+                if (isProjectPath(path))
+                {
+                    openProjectFile(path);
+                }
+                else
+                {
+                    const SceneContents contents = probeSceneContents(path);
+                    meshNotice.clear();
+                    const std::string problem = contents.meshes ? meshProblem : std::string();
+                    if (!problem.empty())
+                    {
+                        if (!contents.splats)
+                        {
+                            throw std::runtime_error(problem + " The mesh file was not loaded.");
+                        }
+                        meshNotice = problem + " The meshes in this file were not loaded; its splats were.";
+                    }
+                    if (contents.splats)
+                    {
+                        renderer.loadScene(path.c_str()); // a failure leaves the splats as they were
+                    }
+                    else
+                    {
+                        renderer.clearScene();
+                    }
+                    renderer.clearMeshes();
+                    meshVisible.clear();
+                    meshInstanceLabels.clear();
+                    splatLayerLabels.clear();
+                    projectView.reset();
+                    if (contents.meshes && problem.empty())
+                    {
+                        const MeshLoadResult added = renderer.loadMeshes(path);
+                        Logger::info("Loaded " + std::to_string(added.instanceCount) + " mesh instance(s) from " + path);
+                    }
+                    if (contents.splats)
+                    {
+                        // Clamp the cap to what the new scene actually has -- switching a
+                        // degree-3 .ply for a DC-only .splat must not leave SH3 selected
+                        // and unreachable.
+                        maxSHDegree = std::min(maxSHDegree, static_cast<int>(renderer.sceneSHDegree()));
+                        renderer.setMaxSHDegree(static_cast<uint32_t>(maxSHDegree));
+                    }
+                    frameLoadedScene();
+                    clearSelection();
+                }
+                loadErrorMessage.clear();
+                currentScenePath = path;
+            }
+            catch (const std::exception & e)
+            {
+                loadErrorMessage = "Error: " + std::string(e.what());
+                Logger::error("Scene load failed (" + path + "): " + e.what());
+            }
+            // Clears and loads both change the instance count; a failed load may have cleared.
+            meshVisible.resize(renderer.meshInstanceCount(), 1);
+            syncObjects();
+        };
+
         char pathBuffer[1024] = "";
         // Puts a path at the top of the scene list and selects it. Does not load.
         const auto selectScenePath = [&](const std::string & path)
@@ -360,25 +678,12 @@ int main(int argc, char * argv[])
         // rendering while it is open. Declared before the loop so it is joined
         // before the window is destroyed.
         AsyncFileDialog openDialog;
-        const auto loadPath = [&](const std::string & path)
+
+        // Startup: the scene named on the command line, or the first asset. loadPath frames it.
+        if (!currentScenePath.empty())
         {
-            try
-            {
-                renderer.loadScene(path.c_str());
-                loadErrorMessage.clear();
-                currentScenePath = path;
-                frameLoadedScene();
-                // Clamp the cap to what the new scene actually has -- switching a
-                // degree-3 .ply for a DC-only .splat must not leave SH3 selected
-                // and unreachable.
-                maxSHDegree = std::min(maxSHDegree, static_cast<int>(renderer.sceneSHDegree()));
-                renderer.setMaxSHDegree(static_cast<uint32_t>(maxSHDegree));
-            }
-            catch (const std::exception & e)
-            {
-                loadErrorMessage = "Error: " + std::string(e.what());
-            }
-        };
+            loadPath(currentScenePath);
+        }
 
         // Dynamic LOD, off by default -- see LODParams' comment
         // in forward_common.slangh/forward_pass.h for why. Defaults here are
@@ -453,11 +758,14 @@ int main(int argc, char * argv[])
                 continue;
             }
 
+            // The selection the scene still holds, and the views it allows (the frame loop sets the
+            // renderer's view, below).
+            syncObjects();
             bool vIsDown = glfwGetKey(window, GLFW_KEY_V) == GLFW_PRESS;
             if (vIsDown && !vWasDown)
             {
-                debugViewIndex = (debugViewIndex + 1) % kDebugViewCycle.size();
-                renderer.setDebugView(kDebugViewCycle[debugViewIndex]);
+                debugViewIndex = nextEnabledDebugView(
+                    debugViewIndex, debugGateFor(objectSelection, debugFrameFacts(renderer, anyVisibleMesh())));
             }
             vWasDown = vIsDown;
 
@@ -546,6 +854,10 @@ int main(int argc, char * argv[])
             {
                 loadPath(scenePaths[selectedSceneIndex]);
             }
+            if (ImGui::IsItemHovered())
+            {
+                ImGui::SetTooltip("Load replaces the open splats and meshes. A .sabercat project opens read only.");
+            }
             ImGui::EndDisabled();
 
             // Row 2: the path box. Enter adds the typed path to the list, selects
@@ -558,14 +870,14 @@ int main(int argc, char * argv[])
                                                                ImGuiInputTextFlags_EnterReturnsTrue);
             if (ImGui::IsItemHovered())
             {
-                ImGui::SetTooltip("Path to a scene file or a cloud-v1 manifest.json. Press Enter to load it, "
-                                  "or use Browse... to pick a file.");
+                ImGui::SetTooltip("Path to a scene file, a cloud-v1 manifest.json or a .sabercat project. "
+                                  "Press Enter to load it, or use Browse... to pick a file.");
             }
             ImGui::SameLine();
             ImGui::BeginDisabled(dialogOpen);
             if (ImGui::Button("Browse..."))
             {
-                openDialog.startOpen(window, sceneFileFilters(), "Open scene", "viewer.openScene");
+                openDialog.startOpen(window, viewerOpenFilters(), "Open scene", "viewer.openScene");
             }
             ImGui::EndDisabled();
             if (enterPressed && !dialogOpen && pathBuffer[0] != '\0')
@@ -586,8 +898,8 @@ int main(int argc, char * argv[])
             {
                 ImGui::TextColored(ImVec4(1.0f, 0.0f, 0.0f, 1.0f), "%s", pathMessage.c_str());
             }
-            ImGui::TextDisabled(".ply .splat .spz .ksplat .sog .gltf .glb, a cloud-v1 manifest.json"
-                                " (or drop a file here)");
+            ImGui::TextDisabled(".ply .splat .spz .ksplat .sog .gltf .glb .obj, a cloud-v1 manifest.json,"
+                                " a .sabercat project (read only) (or drop a file here)");
 
             // Load error display
 
@@ -599,16 +911,129 @@ int main(int argc, char * argv[])
                     loadErrorMessage.clear();
                 }
             }
+            // The open .sabercat project, read only: what the file holds. Nothing here changes it.
+            if (projectView && ImGui::CollapsingHeader("Project"))
+            {
+                const ImVec4 problemColor(1.0f, 0.0f, 0.0f, 1.0f);
+                const ImVec4 warningColor(1.0f, 0.6f, 0.0f, 1.0f);
+                ImGui::Text("%s", projectView->fileName.c_str());
+                ImGui::TextDisabled("Saved with Sabercat %s, format version %lld. The file as last saved.",
+                                    projectView->savedWith.c_str(),
+                                    static_cast<long long>(projectView->formatVersion));
+                for (const ProjectLayerView & layer : projectView->layers)
+                {
+                    ImGui::Text("%s: %s, %llu %s, %s", layer.name.c_str(), layer.mesh ? "mesh" : "splats",
+                                static_cast<unsigned long long>(layer.count),
+                                layer.mesh ? "triangles" : "Gaussians", layer.visible ? "visible" : "hidden");
+                    if (!layer.problem.empty())
+                    {
+                        ImGui::TextColored(problemColor, "%s", layer.problem.c_str());
+                    }
+                    for (const std::string & warning : layer.warnings)
+                    {
+                        ImGui::TextColored(warningColor, "%s", warning.c_str());
+                    }
+                }
+            }
+            // The objects in the scene. Selecting one picks whose debug controls are enabled; it
+            // changes nothing in the scene. The eye checkboxes are the mesh instances' visibility.
+            if (ImGui::CollapsingHeader("Scene objects", ImGuiTreeNodeFlags_DefaultOpen))
+            {
+                const bool hasSplats = renderer.gaussianCount() > 0;
+                const uint32_t instanceCount = renderer.meshInstanceCount();
+                if (!hasSplats && instanceCount == 0)
+                {
+                    ImGui::TextDisabled("No objects");
+                }
+                else
+                {
+                    ObjectSelection picked = objectSelection;
+                    ImGui::BeginChild("##objects", ImVec2(0.0f, 140.0f), ImGuiChildFlags_Borders);
+                    if (hasSplats)
+                    {
+                        char text[96];
+                        std::snprintf(text, sizeof(text), "Splats (%llu Gaussians)",
+                                      static_cast<unsigned long long>(renderer.gaussianCount()));
+                        if (ImGui::Selectable(text, objectSelection.kind == ObjectKind::Splats))
+                        {
+                            picked = ObjectSelection{};
+                            if (objectSelection.kind != ObjectKind::Splats)
+                            {
+                                picked.kind = ObjectKind::Splats;
+                            }
+                        }
+                        if (!splatLayerLabels.empty())
+                        {
+                            ImGui::Indent();
+                            for (const std::string & name : splatLayerLabels)
+                            {
+                                ImGui::TextDisabled("%s", name.c_str());
+                            }
+                            ImGui::Unindent();
+                        }
+                    }
+                    for (uint32_t i = 0; i < instanceCount && i < meshVisible.size() && i < meshInstanceLabels.size();
+                         ++i)
+                    {
+                        ImGui::PushID(static_cast<int>(i));
+                        bool visible = meshVisible[i] != 0;
+                        if (ImGui::Checkbox("##visible", &visible))
+                        {
+                            renderer.setMeshInstanceVisible(i, visible);
+                            meshVisible[i] = visible ? 1 : 0;
+                        }
+                        ImGui::SameLine();
+                        const std::string rowText = meshVisible[i] != 0 ? meshInstanceLabels[i]
+                                                                        : meshInstanceLabels[i] + " (hidden)";
+                        const bool rowSelected = objectSelection.kind == ObjectKind::MeshInstance
+                                                 && objectSelection.meshInstance == i;
+                        if (ImGui::Selectable(rowText.c_str(), rowSelected))
+                        {
+                            picked = ObjectSelection{};
+                            if (!rowSelected)
+                            {
+                                picked.kind = ObjectKind::MeshInstance;
+                                picked.meshInstance = i;
+                            }
+                        }
+                        ImGui::PopID();
+                    }
+                    ImGui::EndChild();
+                    if (picked.kind != objectSelection.kind || picked.meshInstance != objectSelection.meshInstance)
+                    {
+                        objectSelection = picked;
+                        // A view the new selection does not allow goes back to Final.
+                        debugViewIndex = settleDebugView(
+                            debugViewIndex, debugGateFor(objectSelection, debugFrameFacts(renderer, anyVisibleMesh())));
+                    }
+                }
+            }
+            // What the selection enables: the debug views and the splat or mesh settings below.
+            const DebugGate gate = debugGateFor(objectSelection, debugFrameFacts(renderer, anyVisibleMesh()));
             ImGui::Separator();
             ImGui::Text("Debug view (or press V to cycle):");
             for (size_t i = 0; i < kDebugViewCycle.size(); ++i)
             {
+                ImGui::BeginDisabled(!gate.views[i]);
                 if (ImGui::RadioButton(debugViewName(kDebugViewCycle[i]),
                                        debugViewIndex == i))
                 {
                     debugViewIndex = i;
-                    renderer.setDebugView(kDebugViewCycle[debugViewIndex]);
                 }
+                ImGui::EndDisabled();
+            }
+            if (objectSelection.kind == ObjectKind::None)
+            {
+                ImGui::TextDisabled("Select Splats or a mesh in Scene objects to change its debug settings.");
+            }
+            else if (objectSelection.kind == ObjectKind::MeshInstance)
+            {
+                ImGui::TextDisabled("Debug views apply to the splats. Meshes show the final image.");
+            }
+            else if (!gate.views[debugViewIndex])
+            {
+                ImGui::TextDisabled("%s is not available with the visible meshes: the frame shows Final.",
+                                    debugViewName(kDebugViewCycle[debugViewIndex]));
             }
             ImGui::Separator();
             if (ImGui::Button("About"))
@@ -660,6 +1085,14 @@ int main(int argc, char * argv[])
                 ImGui::SetTooltip("For scenes authored Y-down (common COLMAP/\n"
                                   "INRIA 3DGS convention) that render upside down.");
             }
+            // Global (not a splat setting): stays enabled in a mesh-only scene, where the
+            // mesh stage timings below depend on it.
+            if (ImGui::Checkbox("Show stage timings", &stageTimings))
+            {
+                renderer.setStageTimingEnabled(stageTimings);
+            }
+            // The settings of the splat renderer: enabled while Splats is selected.
+            ImGui::BeginDisabled(!gate.splatControls);
             // A property of the loaded scene (Renderer holds it), so
             // read back every frame rather than mirrored in viewer state --
             // a new scene shows its own value without any reset logic here.
@@ -788,6 +1221,7 @@ int main(int argc, char * argv[])
             // untouched panel renders exactly as before.
             ImGui::Separator();
             const bool lighting = renderer.lightingEnabled();
+            const bool transparentMeshes = renderer.hasVisibleTransparentMeshes();
             SortSettings sortEdit = renderer.sortSettings();
             bool sortChanged = false;
             const size_t modeIndex = static_cast<size_t>(sortEdit.mode);
@@ -797,7 +1231,10 @@ int main(int argc, char * argv[])
                 for (size_t i = 0; i < kSortModeCount; ++i)
                 {
                     const auto mode = static_cast<SortMode>(i);
-                    const bool incompatible = lighting && sortModeIncompatibleWithLighting(mode);
+                    // Q9 (plan 3.1.2): PixelWindow and Hybrid cannot order visible transparent meshes.
+                    const bool needsRelightOff = lighting && sortModeIncompatibleWithLighting(mode);
+                    const bool needsNoTransparentMeshes = !sortModeCompatibleWithMeshes(mode, transparentMeshes);
+                    const bool incompatible = needsRelightOff || needsNoTransparentMeshes;
                     ImGui::BeginDisabled(incompatible);
                     if (ImGui::Selectable(kSortModeLabels[i], sortEdit.mode == mode)
                         && sortEdit.mode != mode)
@@ -808,7 +1245,8 @@ int main(int argc, char * argv[])
                     ImGui::EndDisabled();
                     if (incompatible && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
                     {
-                        ImGui::SetTooltip("needs Relight off");
+                        ImGui::SetTooltip(needsRelightOff ? "needs Relight off"
+                                                          : "not with visible transparent meshes");
                     }
                     if (sortEdit.mode == mode)
                     {
@@ -883,10 +1321,6 @@ int main(int argc, char * argv[])
             {
                 ImGui::TextColored(ImVec4(1.0f, 0.0f, 0.0f, 1.0f), "%s", sortError.c_str());
             }
-            if (ImGui::Checkbox("Show stage timings", &stageTimings))
-            {
-                renderer.setStageTimingEnabled(stageTimings);
-            }
             if (stageTimings && renderer.lastStageTimings().valid)
             {
                 const ForwardStageTimings & timings = renderer.lastStageTimings();
@@ -917,22 +1351,273 @@ int main(int argc, char * argv[])
                     ImGui::EndTable();
                 }
             }
+            ImGui::EndDisabled();
+            // Triangle meshes (1.2, plan 3.1.2, 3.6, 3.11): the settings and stats of the mesh passes.
+            if (ImGui::CollapsingHeader("Meshes"))
+            {
+                if (!meshProblem.empty())
+                {
+                    ImGui::TextColored(ImVec4(1.0f, 0.6f, 0.0f, 1.0f), "%s", meshProblem.c_str());
+                    ImGui::TextDisabled("Mesh files are refused on this device. A device needs a graphics-capable "
+                                        "submit queue (see docs/viewer.md).");
+                }
+                else
+                {
+                    const ImVec4 warningColor(1.0f, 0.6f, 0.0f, 1.0f);
+                    const uint32_t instanceCount = renderer.meshInstanceCount();
+                    uint32_t visibleCount = 0;
+                    for (const uint8_t v : meshVisible)
+                    {
+                        visibleCount += (v != 0) ? 1u : 0u;
+                    }
+                    ImGui::Text("%u instances (%u visible)", instanceCount, visibleCount);
+                    if (!meshNotice.empty())
+                    {
+                        ImGui::TextColored(warningColor, "%s", meshNotice.c_str());
+                    }
+                    // The instances are listed, with their visibility, under Scene objects.
+
+                    // Settings, stats and timings: global for every mesh, enabled with a mesh selected.
+                    ImGui::BeginDisabled(!gate.meshControls);
+                    ImGui::TextDisabled("Applies to all meshes");
+                    // Settings. The edits go through applyMeshSettings, which validates them.
+                    MeshRenderSettings meshEdit = renderer.meshRenderSettings();
+                    const uint32_t maxSamples = renderer.sabercatDevice().features().maxMsaaSamples;
+                    bool meshChanged = false;
+                    char msaaLabel[16];
+                    std::snprintf(msaaLabel, sizeof(msaaLabel), "%ux", meshEdit.msaaSamples);
+                    if (ImGui::BeginCombo("Antialiasing (MSAA)", msaaLabel))
+                    {
+                        for (const uint32_t samples : {1u, 2u, 4u, 8u})
+                        {
+                            if (samples > maxSamples)
+                            {
+                                break;
+                            }
+                            char label[16];
+                            std::snprintf(label, sizeof(label), "%ux", samples);
+                            if (ImGui::Selectable(label, meshEdit.msaaSamples == samples)
+                                && meshEdit.msaaSamples != samples)
+                            {
+                                meshEdit.msaaSamples = samples;
+                                msaaUserChosen = true;
+                                meshChanged = true;
+                            }
+                        }
+                        ImGui::EndCombo();
+                    }
+                    if (ImGui::IsItemHovered())
+                    {
+                        ImGui::SetTooltip("Hardware MSAA with a resolve. Until you pick a count the Viewer uses\n"
+                                          "4x unlit and 2x with Relight. The device allows up to %ux.",
+                                          maxSamples);
+                    }
+
+                    if (renderer.sabercatDevice().features().fragmentShadingRate)
+                    {
+                        int rate = (meshEdit.shadingRate == 1) ? 1 : 0;
+                        const char * const rateItems[] = {"Off", "Adaptive"};
+                        if (ImGui::Combo("Shading rate", &rate, rateItems, IM_ARRAYSIZE(rateItems)))
+                        {
+                            meshEdit.shadingRate = static_cast<uint32_t>(rate);
+                            meshChanged = true;
+                        }
+                        if (ImGui::IsItemHovered())
+                        {
+                            ImGui::SetTooltip("Adaptive is variable rate shading (opt-in): coarser shading in flat\n"
+                                              "regions. Off is the default: measured slower or neutral here\n"
+                                              "(PERFORMANCE.md, Hybrid rendering). Stochastic and Differentiable\n"
+                                              "frames run Off.");
+                        }
+                    }
+
+                    if (ImGui::SliderFloat("Occlusion depth bias", &meshEdit.occlusionDepthBias, 0.0f, 1.0f,
+                                           "%.3f"))
+                    {
+                        meshChanged = true;
+                    }
+                    if (ImGui::IsItemHovered())
+                    {
+                        ImGui::SetTooltip("A splat counts as in front of a triangle only when it is this much\n"
+                                          "closer (view-space units). 0 by default.");
+                    }
+
+                    const bool oitGated = renderer.lightingEnabled();
+                    const char * const transparencyItems[] = {"Sorted lists (exact)",
+                                                              "Weighted OIT (unlit only, approximate)"};
+                    int transparencyIndex = (meshEdit.transparencyMode == MeshTransparencyMode::WeightedOIT) ? 1 : 0;
+                    ImGui::Text("Transparency:");
+                    ImGui::BeginDisabled(oitGated);
+                    if (ImGui::Combo("##transparency", &transparencyIndex, transparencyItems,
+                                     IM_ARRAYSIZE(transparencyItems)))
+                    {
+                        meshEdit.transparencyMode = (transparencyIndex == 1) ? MeshTransparencyMode::WeightedOIT
+                                                                              : MeshTransparencyMode::SortedLists;
+                        meshChanged = true;
+                    }
+                    ImGui::EndDisabled();
+                    if (oitGated && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+                    {
+                        ImGui::SetTooltip("needs Relight off (WeightedOIT is unlit only in 1.2)");
+                    }
+                    if (meshChanged)
+                    {
+                        applyMeshSettings(meshEdit);
+                    }
+                    if (!meshError.empty())
+                    {
+                        ImGui::TextColored(ImVec4(1.0f, 0.0f, 0.0f, 1.0f), "%s", meshError.c_str());
+                    }
+
+                    // Stats of the last frame, and the mesh stage timings when stage timing is on.
+                    if (instanceCount > 0)
+                    {
+                        const MeshFrameStats & stats = renderer.meshFrameStats();
+                        const char * const effective = (stats.effectiveTransparencyMode == 1)
+                                                           ? "WeightedOIT"
+                                                           : "SortedLists";
+                        if (ImGui::BeginTable("##meshStats", 2,
+                                              ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg
+                                                  | ImGuiTableFlags_SizingFixedFit))
+                        {
+                            ImGui::TableSetupColumn("Last frame");
+                            ImGui::TableSetupColumn("Value", ImGuiTableColumnFlags_WidthFixed);
+                            ImGui::TableHeadersRow();
+                            const auto statRow = [](const char * name, const char * value)
+                            {
+                                ImGui::TableNextRow();
+                                ImGui::TableSetColumnIndex(0);
+                                ImGui::TextUnformatted(name);
+                                ImGui::TableSetColumnIndex(1);
+                                ImGui::TextUnformatted(value);
+                            };
+                            char value[96];
+                            std::snprintf(value, sizeof(value), "%u", stats.visibleInstances);
+                            statRow("Visible instances", value);
+                            std::snprintf(value, sizeof(value), "%u opaque, %u transparent", stats.opaqueDraws,
+                                          stats.transparentDraws);
+                            statRow("Draws", value);
+                            std::snprintf(value, sizeof(value), "%u stored, %u dropped, capacity %u",
+                                          stats.transparentFragments, stats.droppedFragments,
+                                          stats.fragmentCapacity);
+                            statRow("Fragments", value);
+                            statRow("Transparency mode", effective);
+                            std::snprintf(value, sizeof(value), "%s (2x2 texels %u, 4x4 texels %u)",
+                                          stats.shadingRateActive ? "on" : "off", stats.coarseTexels2x2,
+                                          stats.coarseTexels4x4);
+                            statRow("Variable rate shading", value);
+                            std::snprintf(value, sizeof(value), "%u", stats.msaaSamples);
+                            statRow("MSAA samples", value);
+                            ImGui::EndTable();
+                        }
+                        const MeshStageTimings & timings = renderer.lastMeshStageTimings();
+                        if (stageTimings && timings.valid)
+                        {
+                            const auto timingCell = [](float ms)
+                            {
+                                char text[32];
+                                if (std::isnan(ms))
+                                {
+                                    std::snprintf(text, sizeof(text), "n/a");
+                                }
+                                else
+                                {
+                                    std::snprintf(text, sizeof(text), "%.3f", ms);
+                                }
+                                return std::string(text);
+                            };
+                            if (ImGui::BeginTable("##meshTimings", 2,
+                                                  ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg
+                                                      | ImGuiTableFlags_SizingFixedFit))
+                            {
+                                ImGui::TableSetupColumn("Mesh stage");
+                                ImGui::TableSetupColumn("ms", ImGuiTableColumnFlags_WidthFixed);
+                                ImGui::TableHeadersRow();
+                                const auto timingRow = [&timingCell](const char * stage, float ms)
+                                {
+                                    ImGui::TableNextRow();
+                                    ImGui::TableSetColumnIndex(0);
+                                    ImGui::TextUnformatted(stage);
+                                    ImGui::TableSetColumnIndex(1);
+                                    ImGui::TextUnformatted(timingCell(ms).c_str());
+                                };
+                                timingRow("Opaque", timings.opaque);
+                                timingRow("Resolve", timings.resolve);
+                                timingRow("Transparent", timings.transparent);
+                                timingRow("Fragment binning", timings.fragmentBinning);
+                                timingRow("Rate image", timings.rateImage);
+                                timingRow("Color pass", timings.colorPass);
+                                timingRow("Composite", timings.composite);
+                                timingRow("OIT accumulate", timings.oitAccumulate);
+                                timingRow("OIT composite", timings.oitComposite);
+                                timingRow("Total", timings.total);
+                                ImGui::EndTable();
+                            }
+                        }
+                    }
+
+                    ImGui::EndDisabled();
+
+                    // Reader warnings of the last mesh load (missing textures and the like).
+                    const std::vector<std::string> & warnings = renderer.lastMeshLoadWarnings();
+                    if (!warnings.empty())
+                    {
+                        ImGui::TextColored(warningColor, "%zu warning(s) from the last mesh load:", warnings.size());
+                        ImGui::BeginChild("##meshWarnings", ImVec2(0.0f, 110.0f), ImGuiChildFlags_Borders);
+                        for (const std::string & warning : warnings)
+                        {
+                            ImGui::TextWrapped("%s", warning.c_str());
+                        }
+                        ImGui::EndChild();
+                    }
+                }
+            }
             ImGui::End();
 
             drawRelightPanel(renderer, relight);
-            // The Relight panel sets lighting inside drawRelightPanel, after the
-            // sort section above was drawn. forward() throws for a mode that
-            // cannot be lit, so drop back to Default before it runs.
-            if (renderer.lightingEnabled()
-                && sortModeIncompatibleWithLighting(renderer.sortSettings().mode))
+
+            // Gates that depend on the Relight panel (set inside drawRelightPanel, after the
+            // sort section above was drawn) and on the transparent meshes. forward() throws for
+            // a mode that cannot run, so each falls back before it runs: the sort mode to Default
+            // (as the lighting gate always did), WeightedOIT to SortedLists while lighting is on.
             {
                 SortSettings reset = renderer.sortSettings();
-                reset.mode = SortMode::Default;
-                applySortSettings(reset);
+                const bool lit = renderer.lightingEnabled();
+                if ((lit && sortModeIncompatibleWithLighting(reset.mode))
+                    || !sortModeCompatibleWithMeshes(reset.mode, renderer.hasVisibleTransparentMeshes()))
+                {
+                    reset.mode = SortMode::Default;
+                    applySortSettings(reset);
+                }
+                MeshRenderSettings meshGate = renderer.meshRenderSettings();
+                if (lit && meshGate.transparencyMode == MeshTransparencyMode::WeightedOIT)
+                {
+                    meshGate.transparencyMode = MeshTransparencyMode::SortedLists;
+                    applyMeshSettings(meshGate);
+                }
+                // Antialiasing follows the lighting state until the user picks a count.
+                if (!msaaUserChosen)
+                {
+                    MeshRenderSettings current = renderer.meshRenderSettings();
+                    const uint32_t wanted = defaultMsaaSamples(lit, renderer.sabercatDevice().features().maxMsaaSamples);
+                    if (current.msaaSamples != wanted)
+                    {
+                        current.msaaSamples = wanted;
+                        applyMeshSettings(current);
+                    }
+                }
             }
             drawAboutWindow(aboutOpen, systemInfo, aboutLogo.texture());
 
             ImGui::Render();
+
+            // A view the selection or the frame does not allow shows Final (see debugGateFor and
+            // debugViewAvailable); the panel says so. The gate is read after the gates above, so the
+            // panel and the frame agree.
+            renderer.setDebugView(debugGateFor(objectSelection, debugFrameFacts(renderer, anyVisibleMesh()))
+                                          .views[debugViewIndex]
+                                      ? kDebugViewCycle[debugViewIndex]
+                                      : DebugView::Final);
 
             const double forwardStart = glfwGetTime();
             renderer.forward();

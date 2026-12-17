@@ -34,9 +34,15 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <string>
 #include <vector>
+
+// The same default as studio_state.h (apps/studio/CMakeLists.txt sets the value).
+#ifndef SABERCAT_STUDIO_INSTANCE_EDITING
+#define SABERCAT_STUDIO_INSTANCE_EDITING 1
+#endif
 
 namespace sabercat
 {
@@ -148,12 +154,25 @@ class DuplicateCommand final : public LayerEditCommand
 // Not undoable, by design: the lock flag (setLayerLocked). A lock is a guard the user
 // sets, not an edit, so undoing an edit never unlocks or relocks a layer.
 
+// What a layer-list or layer-property change touched, for the dirty flags. A splat layer
+// always sets sceneDirty (the splat merge), whatever the kind. A mesh layer sets
+// meshesDirty for Structure and meshPlacementDirty for Placement; Metadata (a rename)
+// sets nothing but the project's dirty flag.
+enum class LayerChange
+{
+    Structure, // the layer list changed: add, remove, move, relink, reload
+    Placement, // the layer's transform, placement, instance or visibility changed
+    Metadata,  // the name changed
+};
+
 // The part the layer-list and layer-property commands share: the state, the layer's id,
-// and the label and budget bytes fixed at construction (while the command is pushed).
+// the label and budget bytes fixed at construction (while the command is pushed), and
+// whether the layer is a mesh layer, also fixed at construction so a command whose layer is
+// out of the project still routes its dirty flags.
 class LayerOpCommand : public EditCommand
 {
   public:
-    LayerOpCommand(StudioState & stateRef, std::string id, std::string text, std::size_t byteCount);
+    LayerOpCommand(StudioState & stateRef, std::string id, std::string text, std::size_t byteCount, bool mesh);
 
     std::string label() const override;
     std::size_t bytes() const override;
@@ -161,9 +180,11 @@ class LayerOpCommand : public EditCommand
   protected:
     // The command's layer. Throws std::runtime_error if the project no longer has it.
     ProjectLayer & layer();
-    // Marks the project and the scene dirty, after an undo or redo.
-    void markChanged();
-    // Sets the selection to `index`, clamped to the layer list (-1 when it is empty).
+    // Marks the project dirty and routes the scene flags by the layer kind (see LayerChange),
+    // after an undo or redo.
+    void markChanged(LayerChange kind);
+    // Sets the selection to `index`, clamped to the layer list (-1 when it is empty). Resets
+    // the selected instance, which belongs to the previous selection.
     void setSelection(int index);
 
     StudioState * state;
@@ -172,6 +193,7 @@ class LayerOpCommand : public EditCommand
   private:
     std::string m_label;
     std::size_t m_bytes;
+    bool m_mesh;
 };
 
 // The addition of a layer, pushed after the layer was appended at `index`. The layer
@@ -283,5 +305,114 @@ class LayerTransformCommand final : public LayerOpCommand
     LayerTransform m_before;
     LayerTransform m_after;
 };
+
+// --- Mesh layers and grouped steps ------------------------------------------
+
+// The source of a mesh layer, as a relink or a reload replaces it. The scene is shared with
+// the layer (and with any command that holds it), so it is never copied.
+struct MeshSourceState
+{
+    std::shared_ptr<const MeshScene> scene; // null when the source is unavailable
+    std::string sourcePath;
+    std::string problem;
+    std::vector<std::string> warnings;
+    uint64_t sourceBytes = 0;
+    uint32_t instanceCount = 0;
+};
+
+// The source state of a mesh layer's record.
+MeshSourceState sourceOf(const ProjectMeshLayer & mesh);
+
+// The host bytes of a mesh scene: vertices, indices and texture pixels. 0 for null.
+std::size_t meshSceneBytes(const MeshScene * scene);
+
+// True when the two placements hold the same bits (the drag's "changed" test).
+bool sameMeshPlacement(const MeshLayerPlacement & a, const MeshLayerPlacement & b);
+
+#if SABERCAT_STUDIO_INSTANCE_EDITING
+// True when the two optional overrides hold the same bits (both empty counts as the same).
+bool sameMeshOverride(const std::optional<MeshInstanceOverride> & a, const std::optional<MeshInstanceOverride> & b);
+// The override of `instance` in a list kept sorted by instance and unique, or nullopt.
+std::optional<MeshInstanceOverride> meshOverrideOf(const std::vector<MeshInstanceOverride> & overrides,
+                                                   uint32_t instance);
+// Sets the override of `instance` in such a list (replaces it, or removes it with nullopt),
+// keeping the list sorted and unique. The override's own instance field is set to `instance`.
+void setMeshOverrideOf(std::vector<MeshInstanceOverride> & overrides, uint32_t instance,
+                       const std::optional<MeshInstanceOverride> & value);
+#endif
+
+// Several executed commands recorded as one step. undo() undoes the children in reverse
+// order, redo() redoes them in order. Label and bytes (the sum of the children's) are fixed
+// at construction. Used for a mixed glTF add (two AddLayerCommand children).
+class CompoundCommand final : public EditCommand
+{
+  public:
+    CompoundCommand(std::string text, std::vector<std::unique_ptr<EditCommand>> children);
+
+    void undo() override;
+    void redo() override;
+    std::string label() const override;
+    std::size_t bytes() const override;
+
+  private:
+    std::string m_label;
+    std::vector<std::unique_ptr<EditCommand>> m_children;
+    std::size_t m_bytes;
+};
+
+// A mesh layer's placement, from `before` to `after` (MeshLayerPlacement, bit for bit).
+// Label "Mesh placement <name>". Applied directly, so a locked layer can be restored.
+class MeshPlacementCommand final : public LayerOpCommand
+{
+  public:
+    MeshPlacementCommand(StudioState & stateRef, std::string layerId, const MeshLayerPlacement & before,
+                         const MeshLayerPlacement & after);
+
+    void undo() override;
+    void redo() override;
+
+  private:
+    MeshLayerPlacement m_before;
+    MeshLayerPlacement m_after;
+};
+
+// A relink or reload of a mesh layer's source: undo restores `before` (the old scene is
+// shared, not read again), redo applies `after`. Label given by the caller ("Relink <name>",
+// "Reload <name>"). bytes() counts both scenes.
+class RelinkMeshLayerCommand final : public LayerOpCommand
+{
+  public:
+    RelinkMeshLayerCommand(StudioState & stateRef, std::string layerId, std::string text, MeshSourceState before,
+                           MeshSourceState after);
+
+    void undo() override;
+    void redo() override;
+
+  private:
+    MeshSourceState m_before;
+    MeshSourceState m_after;
+};
+
+#if SABERCAT_STUDIO_INSTANCE_EDITING
+// One instance's override, from `before` to `after` (nullopt: no override). Undo and redo
+// keep the override list sorted and unique. Label "Mesh instance <name> <index>".
+class MeshInstanceCommand final : public LayerOpCommand
+{
+  public:
+    MeshInstanceCommand(StudioState & stateRef, std::string layerId, uint32_t instance,
+                        std::optional<MeshInstanceOverride> before, std::optional<MeshInstanceOverride> after);
+
+    void undo() override;
+    void redo() override;
+
+  private:
+    // Sets the layer's override of m_instance to `value`.
+    void put(const std::optional<MeshInstanceOverride> & value);
+
+    uint32_t m_instance;
+    std::optional<MeshInstanceOverride> m_before;
+    std::optional<MeshInstanceOverride> m_after;
+};
+#endif
 
 } // namespace sabercat::studio

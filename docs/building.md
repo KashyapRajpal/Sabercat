@@ -71,7 +71,8 @@ them:
 | VMA 3.2.1 | The Vulkan SDK if it ships VMA, otherwise fetched (pinned) | Library |
 | spz | Submodule `external/spz` | Library (`.spz` reader) |
 | zlib 1.3.1 | Fetched (pinned by SHA-256) | Library (`.spz`, `.sog`) |
-| libwebp 1.6.0 | Fetched (pinned by SHA-256) | Library (`.sog`), sabercat_compare (`.webp` input) |
+| libwebp 1.6.0 | Fetched (pinned by SHA-256) | Library (`.sog`, and glTF `EXT_texture_webp` textures), sabercat_compare (`.webp` input) |
+| stb_image (commit 6b5799b) | Fetched (pinned by commit and SHA-256) | Library (PNG and JPEG textures of meshes, `src/renderer/stb_image_impl.cpp`) |
 | nlohmann/json 3.12.0 | Fetched (pinned by SHA-256) | Library (glTF, `.sog`, project files) |
 | NVlabs FLIP (pinned commit d3ab02a) | Fetched (pinned by SHA-256) | sabercat_compare |
 | tinyexr 3.4.0 (with its bundled miniz) | Fetched (pinned by SHA-256) | sabercat_compare (`.exr` input) |
@@ -84,6 +85,7 @@ them:
 | `SABERCAT_BUILD_EXAMPLES` | `ON` when Sabercat is the top-level project | Builds the programs in `examples/`, including the `*_test` programs. |
 | `SABERCAT_BUILD_TESTS` | `ON` when Sabercat is the top-level project | Builds the tests and registers them with CTest. |
 | `SABERCAT_FETCH_HEADER_DEPS` | `OFF` | Fetches the pinned GLM and VMA even when an installed package (GLM) or the Vulkan SDK provides them. Use it for reproducible builds. |
+| `SABERCAT_STUDIO_INSTANCE_EDITING` | `ON` | Studio only. `ON` builds the editing of single mesh instances: the instance list's transform and visibility fields, Reset to file, and their undo steps. `OFF` removes that UI and those commands from Studio. Projects with instance edits still load, render and save with the edits kept. The Viewer and the library do not read this option. |
 
 To build only the library, for example:
 

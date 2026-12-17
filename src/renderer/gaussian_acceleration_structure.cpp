@@ -364,6 +364,7 @@ void GaussianAccelerationStructure::build(const CanonicalGaussianBufferViews & v
     record(views, false);
     m_gaussianCount = views.gaussianCount;
     m_refitsSinceBuild = 0;
+    ++m_buildGeneration;
 }
 
 void GaussianAccelerationStructure::refit(const CanonicalGaussianBufferViews & views)
@@ -376,6 +377,7 @@ void GaussianAccelerationStructure::refit(const CanonicalGaussianBufferViews & v
                         + "; call build() when the count changes");
     record(views, true);
     ++m_refitsSinceBuild;
+    ++m_buildGeneration;
 }
 
 void GaussianAccelerationStructure::record(const CanonicalGaussianBufferViews & views, bool update)

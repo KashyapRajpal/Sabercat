@@ -253,7 +253,7 @@ and the report records its frame index and the clock (see Video).
 **Self-test.** `sabercat_compare --selftest <dir>` runs the window's checks without
 showing a window, and writes its output to `<dir>`. It prints one `[selftest]` line
 per check and ends with `[selftest] PASS` (exit 0) or `[selftest] FAIL: ...`
-(exit 1). The scene checks render a synthetic cloud as PLY and as SPZ, and compare each with an independent renderer. CTest runs it as `compare_selftest` (label `gpu`). `--validation` and
+(exit 1). The scene checks render a synthetic cloud as PLY and as SPZ, and compare each with an independent renderer. The mesh check writes a small GLB of a red triangle and a green quad (no repository asset), renders it as a scene twice on two sources, checks the frames are non-empty and bit-identical, and checks that the Differentiable depth export of the same triangles over the synthetic cloud is finite and repeatable. CTest runs it as `compare_selftest` (label `gpu`). `--validation` and
 `--no-validation` set the Vulkan validation layer, as described in
 [building.md](building.md#validation-layer).
 
@@ -271,13 +271,27 @@ opens. The command line works without a Vulkan runtime.
 
 A splat scene is added like an image: with Add media, or by dropping the file on
 the window. A file is a scene when its extension is `.ply`, `.spz`, `.splat`,
-`.ksplat`, `.sog`, `.gltf` or `.glb` (case-insensitive), or when it is named
+`.ksplat`, `.sog`, `.gltf`, `.glb` or `.obj` (case-insensitive), or when it is named
 `meta.json` (SOG). Every other file is an image. Scenes render on the window's
-Vulkan device, so they need the window; the command line reads images only.
+Vulkan device, so they need the window; the command line reads images only. Given
+on the command line, a scene file opens the window.
 
 **Supported formats.** Scenes are read by the same readers as the viewer, so a
 scene the viewer opens loads here too. A file that does not parse is an error
 entry (see Failures).
+
+**Mesh scenes (1.2).** A `.obj`, a `.gltf` or `.glb` with triangles, or a mixed glTF
+with both is drawn with its triangles, and that is all Compare does with them. The
+file is read-only: Compare never edits a mesh. A mixed file gives one scene with its
+splats and its triangles together. Compare never runs a backward pass, so a mesh
+scene uses the same Differentiable forward and depth export as a splat scene. A mesh-only
+scene (an OBJ, or a glTF without splats) has no depth layout: its depth readbacks
+and depth-based metrics report none, and only its Final debug view is shown, the
+other debug views render empty. Unlit and lit shading follow the renderer, as in the
+viewer. A device without mesh rendering (no graphics submit queue, or no dynamic
+rendering) gives the scene an error entry with the reason. The window's shared
+camera frames a mesh scene around its meshes, or around the union of meshes and
+splats for a mixed scene.
 
 **Render size.** Every scene renders at the same size, shown as `Render size WxH`
 in a scene's settings. Width and Height apply on Enter to all scenes, between 16
@@ -700,6 +714,9 @@ PSNR and the difference map are much cheaper.
 - **HDR stdout values.** With `--hdr`, the PSNR and MSE lines use the same display
   transform as the LDR run. The `linear MSE` line uses the raw linear values.
 - **Animated WebP is refused.** Only still WebP images are read.
+- **Meshes are read-only in Compare (1.2).** A mesh scene is drawn, never edited or
+  selected. A mesh-only scene has no depth layout and shows only its Final view (see
+  Scene sources). Compare runs no backward pass, so meshes need no gradients.
 - **Maximum image size** is `kMaxSamples` samples, with the FLIP limit, as set out
   under Inputs.
 - **Raw `.rgba32f` captures are premultiplied.** Like scene sources, a capture's rgb

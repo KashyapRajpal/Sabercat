@@ -92,3 +92,6 @@ imgui.ini
 
 # Local tool worktrees
 .claude/worktrees/
+
+# Local design plans (not tracked)
+docs/plans/

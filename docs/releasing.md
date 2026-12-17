@@ -67,7 +67,7 @@ The C API has its own version, `SABERCAT_C_API_VERSION`, in
    ```
 
    The dry run configures `out/release-mapped`, builds Debug and Release, and runs
-   all 36 GPU tests in both configurations. Any non-zero exit, or any
+   all 46 GPU tests in both configurations. Any non-zero exit, or any
    `[validation]` line, stops it. It then installs both configurations into
    one prefix, zips the result into `dist\`, unpacks the zip into a fresh
    directory and runs the packaged self-test from there. Logs are written to
@@ -317,10 +317,13 @@ seconds.
 
 ## The tests
 
-The release script runs the 36 GPU tests: 34 programs from `examples/` (each built as
+The release script runs the 46 GPU tests: 44 programs from `examples/` (each built as
 `sabercat_<name>.exe`) plus `studio_selftest` and `compare_selftest`. They are registered with CTest in `tests/integration`.
+`scene_suite_test` is one of the 44 programs. It exits 77, which CTest reports as skipped, when no scene suite is supplied (see [testing.md](testing.md)).
 Each one runs in Debug and Release and must exit 0 with no `[validation]`
 line in its output.
+
+The `cpu` label has 9 tests, and CI runs them. One of them is `spirv_manifest_test`, which checks the SHA-256 of each shipped kernel against `tests/spirv/manifest-sdk-<version>.txt` for the installed Vulkan SDK. A kernel that is new in a release is listed in `tests/spirv/new-in-<release>.txt`, with its hash when one is recorded, so the legacy manifest is never edited to hide a change. The 1.2 list is `tests/spirv/new-in-1.2.txt`.
 
 They need a GPU with Vulkan 1.3. They are not run in CI. The CI workflow
 (`.github/workflows/build.yml`) builds, runs the `cpu` tests and checks the install step.

@@ -13,6 +13,11 @@
 #include <vector>
 
 #include "blue_noise.h"
+#include "gpu_timestamps.h"
+#include "mesh_gpu_layout.h"
+#include "mesh_layer_inputs.h"
+#include "mesh_oit_layout.h"
+#include "mesh_sort_modes_layout.h"
 #include "sabercat/buffer.h"
 #include "sabercat/command_buffer.h"
 #include "sabercat/device.h"
@@ -131,7 +136,22 @@ struct HighlightPush
 static_assert(sizeof(HighlightPush) == 20,
              "HighlightPush must match highlight_tint.slang's push constants");
 
+// tile_rasterize_mesh's static shared memory: its groupshared arrays are 256 threads
+// of (float2 + 2 x float3 + 2 x float + one uint batchPixel) = 44 B each, plus two
+// single-uint words (doneCount and tileHasCoverage), so 256 * 44 + 8 = 11272 B
+// (shaders/tile_rasterize_mesh.slang). Checked against the device's maxComputeSharedMemory
+// before the mesh rasterizer is used.
+constexpr uint32_t kTileRasterizeMeshThreads = 256;
+constexpr VkDeviceSize kTileRasterizeMeshSharedBytes = kTileRasterizeMeshThreads * 44 + 8;
+// tile_rasterize_mesh_oit's shared memory: the same arrays without batchPixel (40 B per thread),
+// plus the same two words, so 256 * 40 + 8 = 10248 B (shaders/tile_rasterize_mesh_oit.slang).
+constexpr VkDeviceSize kTileRasterizeMeshOitSharedBytes = kTileRasterizeMeshThreads * 40 + 8;
+
 constexpr uint32_t kScanCountFromParams = 0xFFFFFFFFu;
+
+// The end-of-run readback: the instance total (word 0), then the 32 B transparent counter
+// block (words 1-8, when the run has fragments). See mesh_common.slangh for the words.
+constexpr VkDeviceSize kReadbackBytes = sizeof(uint32_t) + mesh_gpu::kMeshFragmentCounterBytes;
 
 // On a capacity overflow the instance-sized buffers grow to the count plus
 // 1/kInstanceHeadroomDivisor (and at least double -- see ensureCapacity), so
@@ -234,6 +254,56 @@ VkDescriptorSetLayoutBinding storageImageBinding(uint32_t binding)
     return b;
 }
 
+VkDescriptorSetLayoutBinding uniformBufferBinding(uint32_t binding)
+{
+    VkDescriptorSetLayoutBinding b{};
+    b.binding = binding;
+    b.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+    b.descriptorCount = 1;
+    b.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+    return b;
+}
+
+// tile_rasterize_mesh's binding table: bindings 0-8 are tile_rasterize's, then the
+// layer params (9), MeshOpaqueDC (10), the fragment records (11, read only) and Tf (12).
+std::vector<VkDescriptorSetLayoutBinding> meshRasterBindings()
+{
+    return {
+        storageBufferBinding(0),
+        storageBufferBinding(1),
+        storageBufferBinding(2),
+        storageImageBinding(3),
+        storageImageBinding(4),
+        storageBufferBinding(5),
+        storageBufferBinding(6),
+        storageBufferBinding(7),
+        storageBufferBinding(8),
+        uniformBufferBinding(mesh_gpu::kMeshRasterLayerBinding),
+        storageImageBinding(mesh_gpu::kMeshRasterOpaqueBinding),
+        storageBufferBinding(mesh_gpu::kMeshFragmentBinding),
+        storageImageBinding(mesh_gpu::kMeshRasterTransmittanceBinding),
+    };
+}
+
+// tile_rasterize_mesh_oit's binding table (mesh_oit_common.slangh): bindings 0-2 are
+// tile_rasterize's, then the three segment images (3-5), the verification batch counters (6),
+// zNear (7), the layer params (8) and MeshOpaqueDC (9).
+std::vector<VkDescriptorSetLayoutBinding> meshRasterOitBindings()
+{
+    return {
+        storageBufferBinding(0),
+        storageBufferBinding(1),
+        storageBufferBinding(2),
+        storageImageBinding(mesh_gpu::kMeshOitRasterFrontBinding),
+        storageImageBinding(mesh_gpu::kMeshOitRasterMiddleBinding),
+        storageImageBinding(mesh_gpu::kMeshOitRasterBehindBinding),
+        storageBufferBinding(mesh_gpu::kMeshOitRasterBatchesBinding),
+        storageImageBinding(mesh_gpu::kMeshOitRasterZNearBinding),
+        uniformBufferBinding(mesh_gpu::kMeshOitRasterLayerBinding),
+        storageImageBinding(mesh_gpu::kMeshOitRasterOpaqueBinding),
+    };
+}
+
 VkShaderModule loadKernel(ShaderCompiler & compiler, const std::string & dir, const char * name)
 {
     auto spirv = compiler.loadSPIRV(dir + "/" + name + ".comp.spv");
@@ -285,6 +355,117 @@ const char * windowKernelName(uint32_t window)
     default:
         throw std::logic_error("ForwardPass: no window rasterizer for K = " + std::to_string(window));
     }
+}
+
+// The window rasterizer with a triangle layer, for window size K (m_windowMeshStage's index).
+const char * windowMeshKernelName(uint32_t window)
+{
+    switch (window)
+    {
+    case 8:
+        return "tile_rasterize_window_mesh_k8";
+    case 16:
+        return "tile_rasterize_window_mesh_k16";
+    case 32:
+        return "tile_rasterize_window_mesh_k32";
+    default:
+        throw std::logic_error("ForwardPass: no window rasterizer for K = "
+                               + std::to_string(window));
+    }
+}
+
+VkDescriptorSetLayoutBinding sampledImageBinding(uint32_t binding)
+{
+    VkDescriptorSetLayoutBinding b{};
+    b.binding = binding;
+    b.descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+    b.descriptorCount = 1;
+    b.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+    return b;
+}
+
+// tile_rasterize_window_mesh's binding table (mesh_sort_modes_common.slangh): bindings 0-5 are
+// tile_rasterize_window's, then the layer params (6), MeshOpaqueDC (7) and Tf (8).
+std::vector<VkDescriptorSetLayoutBinding> meshWindowBindings()
+{
+    return {
+        storageBufferBinding(0),
+        storageBufferBinding(1),
+        storageBufferBinding(2),
+        storageBufferBinding(3),
+        storageImageBinding(4),
+        storageImageBinding(5),
+        uniformBufferBinding(mesh_sort_gpu::kWindowMeshLayerBinding),
+        storageImageBinding(mesh_sort_gpu::kWindowMeshOpaqueBinding),
+        storageImageBinding(mesh_sort_gpu::kWindowMeshTransmittanceBinding),
+    };
+}
+
+// tile_rasterize_stochastic_mesh's binding table (mesh_sort_modes_common.slangh): bindings 0-7
+// are tile_rasterize_stochastic's, then MeshOpaqueDC (8), T0 (9, sampled), Tf (10) and the
+// fragment records (11, read only).
+std::vector<VkDescriptorSetLayoutBinding> meshStochasticBindings()
+{
+    return {
+        storageBufferBinding(0),
+        storageBufferBinding(1),
+        storageBufferBinding(2),
+        storageBufferBinding(3),
+        storageBufferBinding(4),
+        storageBufferBinding(5),
+        storageImageBinding(6),
+        storageImageBinding(7),
+        storageImageBinding(mesh_sort_gpu::kStochMeshOpaqueBinding),
+        sampledImageBinding(mesh_sort_gpu::kStochMeshOpaqueColorBinding),
+        storageImageBinding(mesh_sort_gpu::kStochMeshTransmittanceBinding),
+        storageBufferBinding(mesh_sort_gpu::kStochMeshFragmentBinding),
+    };
+}
+
+// The stochastic rasterizer with a triangle layer, for S = 4 or 8 samples.
+const char * stochasticMeshKernelName(bool eightSamples)
+{
+    return eightSamples ? "tile_rasterize_stochastic_mesh_s8" : "tile_rasterize_stochastic_mesh_s4";
+}
+
+// Writes a sampled image descriptor in SHADER_READ_ONLY_OPTIMAL, the layout T0 is left in after
+// the opaque pass. DescriptorSet::bindImage writes GENERAL, which a sampled image in another
+// layout must not use.
+void bindSampledImageReadOnly(VkDevice device, VkDescriptorSet target, uint32_t binding,
+                              VkImageView view)
+{
+    VkDescriptorImageInfo info{};
+    info.imageView = view;
+    info.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    VkWriteDescriptorSet write{};
+    write.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+    write.dstSet = target;
+    write.dstBinding = binding;
+    write.descriptorCount = 1;
+    write.descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+    write.pImageInfo = &info;
+    vkUpdateDescriptorSets(device, 1, &write, 0, nullptr);
+}
+
+// Throws when a mesh splat-stop kernel's static shared memory exceeds the device limit (plan
+// C21: 32 KB on AMD). The name is the kernel's, so the message says which one does not fit.
+void requireSharedMemory(const char * kernel, uint32_t bytes, VkDeviceSize deviceLimit)
+{
+    if (bytes > deviceLimit)
+    {
+        throw std::runtime_error(std::string(kernel) + " needs " + std::to_string(bytes)
+                                 + " bytes of shared memory, and this device allows "
+                                 + std::to_string(deviceLimit));
+    }
+}
+
+// A Stochastic run with a triangle layer whose frame has no Gaussians (only transparent
+// fragments): the raster stage still rasterizes those fragments, so its stages and buffers are
+// needed even though the Gaussian stages are skipped.
+bool stochasticFragmentsOnly(SortMode mode, uint32_t gaussianCount, const MeshLayerInputs * mesh)
+{
+    return mode == SortMode::Stochastic && gaussianCount == 0 && mesh != nullptr
+           && mesh->hasFragments();
 }
 
 } // namespace
@@ -384,14 +565,21 @@ ForwardPass::ForwardPass(Device & device, uint32_t width, uint32_t height,
     : m_device(device), m_width(0), m_height(0), m_projectDescriptors(device.handle()),
       m_dispatchDescriptors(device.handle()), m_prefixSumDescriptors(device.handle()),
       m_tileBinDescriptors(device.handle()), m_histogramDescriptors(device.handle()),
-      m_scatterDescriptors(device.handle()), m_tileRangesDescriptors(device.handle()),
+      m_scatterDescriptors(device.handle()), m_tieHistogramDescriptors(device.handle()),
+      m_tieScatterDescriptors(device.handle()), m_tileRangesDescriptors(device.handle()),
       m_rasterizeDescriptors(device.handle()), m_rayFormStage(device.handle()),
       m_stableUpdateStage(device.handle()), m_stableKeysStage(device.handle()),
       m_tileRayKeysStage(device.handle()),
       m_windowStage{OptionalStage(device.handle()), OptionalStage(device.handle()),
                     OptionalStage(device.handle())},
+      m_windowMeshStage{OptionalStage(device.handle()), OptionalStage(device.handle()),
+                        OptionalStage(device.handle())},
       m_stochRasterStage{OptionalStage(device.handle()), OptionalStage(device.handle())},
-      m_stochResolveStage(device.handle()), m_highlightDescriptors(device.handle())
+      m_stochMeshRasterStage{OptionalStage(device.handle()), OptionalStage(device.handle())},
+      m_stochResolveStage(device.handle()), m_meshRasterStage(device.handle()),
+      m_meshRasterOitStage(device.handle()),
+      m_fragmentDispatchStage(device.handle()), m_fragmentBinningStage(device.handle()),
+      m_highlightDescriptors(device.handle())
 {
     // A throw anywhere below (a missing shader file is the common one) skips
     // the destructor, so the raw handles created so far are released here.
@@ -440,6 +628,8 @@ void ForwardPass::release()
     m_tileBinPipeline.destroy(dev);
     m_histogramPipeline.destroy(dev);
     m_scatterPipeline.destroy(dev);
+    m_tieHistogramPipeline.destroy(dev);
+    m_tieScatterPipeline.destroy(dev);
     m_tileRangesPipeline.destroy(dev);
     m_rasterizePipeline.destroy(dev);
     m_highlightPipeline.destroy(dev);
@@ -459,15 +649,27 @@ void ForwardPass::release()
     {
         destroyOptionalStage(stage);
     }
+    for (OptionalStage & stage : m_windowMeshStage)
+    {
+        destroyOptionalStage(stage);
+    }
     for (OptionalStage & stage : m_stochRasterStage)
     {
         destroyOptionalStage(stage);
     }
-    destroyOptionalStage(m_stochResolveStage);
-
-    if (m_timingPool != VK_NULL_HANDLE)
+    for (OptionalStage & stage : m_stochMeshRasterStage)
     {
-        vkDestroyQueryPool(dev, m_timingPool, nullptr);
+        destroyOptionalStage(stage);
+    }
+    destroyOptionalStage(m_stochResolveStage);
+    destroyOptionalStage(m_meshRasterStage);
+    destroyOptionalStage(m_meshRasterOitStage);
+    destroyOptionalStage(m_fragmentDispatchStage);
+    destroyOptionalStage(m_fragmentBinningStage);
+
+    if (m_timestamps)
+    {
+        m_timestamps->destroy();
     }
     if (m_fence != VK_NULL_HANDLE)
     {
@@ -608,6 +810,47 @@ void ForwardPass::createPipelines(const std::string & shaderDir)
         compiler.destroyShaderModule(module);
     }
 
+    // -- radix_sort_tie_histogram: keysTie(src), counters(RW), instanceDispatch;
+    // params pushed. Two set variants selected by pass parity. The tie passes run
+    // first, for transparent fragments only (ForwardPass::run). --
+    {
+        std::vector<VkDescriptorSetLayoutBinding> bindings = {
+            storageBufferBinding(0),
+            storageBufferBinding(1),
+            storageBufferBinding(2),
+        };
+        m_tieHistogramLayout = m_tieHistogramDescriptors.createLayout(bindings);
+        m_tieHistogramDescriptors.createPool(2, {{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 6}});
+        m_tieHistogramSetAtoB = m_tieHistogramDescriptors.allocate(m_tieHistogramLayout);
+        m_tieHistogramSetBtoA = m_tieHistogramDescriptors.allocate(m_tieHistogramLayout);
+
+        VkShaderModule module = loadKernel(compiler, shaderDir, "radix_sort_tie_histogram");
+        VkPipelineLayout layout = m_tieHistogramPipeline.createPipelineLayout(
+            dev, m_tieHistogramLayout, sizeof(SortParams), VK_SHADER_STAGE_COMPUTE_BIT);
+        m_tieHistogramPipeline.createComputePipeline(dev, module, layout);
+        compiler.destroyShaderModule(module);
+    }
+
+    // -- radix_sort_tie_scatter: keysTile, keysDepth, keysTie, values (src), offsets (src),
+    // the four dst streams (RW), instanceDispatch; params pushed. Two set variants by parity. --
+    {
+        std::vector<VkDescriptorSetLayoutBinding> bindings;
+        for (uint32_t binding = 0; binding < 10; ++binding)
+        {
+            bindings.push_back(storageBufferBinding(binding));
+        }
+        m_tieScatterLayout = m_tieScatterDescriptors.createLayout(bindings);
+        m_tieScatterDescriptors.createPool(2, {{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 20}});
+        m_tieScatterSetAtoB = m_tieScatterDescriptors.allocate(m_tieScatterLayout);
+        m_tieScatterSetBtoA = m_tieScatterDescriptors.allocate(m_tieScatterLayout);
+
+        VkShaderModule module = loadKernel(compiler, shaderDir, "radix_sort_tie_scatter");
+        VkPipelineLayout layout = m_tieScatterPipeline.createPipelineLayout(
+            dev, m_tieScatterLayout, sizeof(SortParams), VK_SHADER_STAGE_COMPUTE_BIT);
+        m_tieScatterPipeline.createComputePipeline(dev, module, layout);
+        compiler.destroyShaderModule(module);
+    }
+
     // -- tile_ranges: sortedKeysTile (always set A -- see the ping-pong
     // parity note in forward_pass.h), tileRanges(RW), instanceDispatch; no
     // push constants (the count is the GPU's). --
@@ -682,6 +925,10 @@ void ForwardPass::createFixedBuffers()
     bindDispatch(m_histogramDescriptors, m_histogramSetBtoA, 3);
     bindDispatch(m_scatterDescriptors, m_scatterSetAtoB, 7);
     bindDispatch(m_scatterDescriptors, m_scatterSetBtoA, 7);
+    bindDispatch(m_tieHistogramDescriptors, m_tieHistogramSetAtoB, 2);
+    bindDispatch(m_tieHistogramDescriptors, m_tieHistogramSetBtoA, 2);
+    bindDispatch(m_tieScatterDescriptors, m_tieScatterSetAtoB, 9);
+    bindDispatch(m_tieScatterDescriptors, m_tieScatterSetBtoA, 9);
     bindDispatch(m_tileRangesDescriptors, m_tileRangesSet, 2);
 
     // Persistent host-visible readback target for the instance total,
@@ -690,7 +937,7 @@ void ForwardPass::createFixedBuffers()
     // without a throwaway staging buffer per frame.
     VkBufferCreateInfo bufferInfo{};
     bufferInfo.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
-    bufferInfo.size = sizeof(uint32_t);
+    bufferInfo.size = kReadbackBytes;
     bufferInfo.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
     bufferInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
 
@@ -860,9 +1107,11 @@ void ForwardPass::ensureInstanceCapacity(uint32_t instanceCount)
     grew |= ensureCapacity(m_device, m_sortA.keysTile, instanceCount * sizeof(uint32_t));
     grew |= ensureCapacity(m_device, m_sortA.keysDepth, instanceCount * sizeof(uint32_t));
     grew |= ensureCapacity(m_device, m_sortA.values, instanceCount * sizeof(uint32_t));
+    grew |= ensureCapacity(m_device, m_sortA.keysTie, instanceCount * sizeof(uint32_t));
     grew |= ensureCapacity(m_device, m_sortB.keysTile, instanceCount * sizeof(uint32_t));
     grew |= ensureCapacity(m_device, m_sortB.keysDepth, instanceCount * sizeof(uint32_t));
     grew |= ensureCapacity(m_device, m_sortB.values, instanceCount * sizeof(uint32_t));
+    grew |= ensureCapacity(m_device, m_sortB.keysTie, instanceCount * sizeof(uint32_t));
 
     uint32_t capacityElements =
         static_cast<uint32_t>(m_sortA.keysTile->size() / sizeof(uint32_t));
@@ -936,7 +1185,34 @@ void ForwardPass::rebindDynamicDescriptors()
     bindStorage(m_scatterDescriptors, m_scatterSetBtoA, 5, *m_sortA.keysDepth);
     bindStorage(m_scatterDescriptors, m_scatterSetBtoA, 6, *m_sortA.values);
 
-    // Final sorted result always lands back in A after 8 (even) passes.
+    // tie histogram: keysTie (src) and the shared counters per parity.
+    bindStorage(m_tieHistogramDescriptors, m_tieHistogramSetAtoB, 0, *m_sortA.keysTie);
+    bindStorage(m_tieHistogramDescriptors, m_tieHistogramSetAtoB, 1, *m_radixCounters);
+    bindStorage(m_tieHistogramDescriptors, m_tieHistogramSetBtoA, 0, *m_sortB.keysTie);
+    bindStorage(m_tieHistogramDescriptors, m_tieHistogramSetBtoA, 1, *m_radixCounters);
+
+    // tie scatter: (src x4, offsets, dst x4) per parity.
+    bindStorage(m_tieScatterDescriptors, m_tieScatterSetAtoB, 0, *m_sortA.keysTile);
+    bindStorage(m_tieScatterDescriptors, m_tieScatterSetAtoB, 1, *m_sortA.keysDepth);
+    bindStorage(m_tieScatterDescriptors, m_tieScatterSetAtoB, 2, *m_sortA.keysTie);
+    bindStorage(m_tieScatterDescriptors, m_tieScatterSetAtoB, 3, *m_sortA.values);
+    bindStorage(m_tieScatterDescriptors, m_tieScatterSetAtoB, 4, *m_radixOffsets);
+    bindStorage(m_tieScatterDescriptors, m_tieScatterSetAtoB, 5, *m_sortB.keysTile);
+    bindStorage(m_tieScatterDescriptors, m_tieScatterSetAtoB, 6, *m_sortB.keysDepth);
+    bindStorage(m_tieScatterDescriptors, m_tieScatterSetAtoB, 7, *m_sortB.keysTie);
+    bindStorage(m_tieScatterDescriptors, m_tieScatterSetAtoB, 8, *m_sortB.values);
+
+    bindStorage(m_tieScatterDescriptors, m_tieScatterSetBtoA, 0, *m_sortB.keysTile);
+    bindStorage(m_tieScatterDescriptors, m_tieScatterSetBtoA, 1, *m_sortB.keysDepth);
+    bindStorage(m_tieScatterDescriptors, m_tieScatterSetBtoA, 2, *m_sortB.keysTie);
+    bindStorage(m_tieScatterDescriptors, m_tieScatterSetBtoA, 3, *m_sortB.values);
+    bindStorage(m_tieScatterDescriptors, m_tieScatterSetBtoA, 4, *m_radixOffsets);
+    bindStorage(m_tieScatterDescriptors, m_tieScatterSetBtoA, 5, *m_sortA.keysTile);
+    bindStorage(m_tieScatterDescriptors, m_tieScatterSetBtoA, 6, *m_sortA.keysDepth);
+    bindStorage(m_tieScatterDescriptors, m_tieScatterSetBtoA, 7, *m_sortA.keysTie);
+    bindStorage(m_tieScatterDescriptors, m_tieScatterSetBtoA, 8, *m_sortA.values);
+
+    // Final sorted result always lands back in A after the (even) pass count.
     bindStorage(m_tileRangesDescriptors, m_tileRangesSet, 0, *m_sortA.keysTile);
     bindStorage(m_rasterizeDescriptors, m_rasterizeSet, 1, *m_sortA.values);
 }
@@ -1037,31 +1313,18 @@ uint64_t ForwardPass::extraBufferBytes() const
 void ForwardPass::setStageTimingEnabled(bool enabled)
 {
     m_timingEnabled = enabled;
-    if (!enabled || m_timingPool != VK_NULL_HANDLE)
+    if (!enabled || (m_timestamps && m_timestamps->valid()))
     {
         return;
     }
 
-    // Each timestamp carries validBits meaningful bits, read from the submit
-    // queue's family. Zero means the queue cannot write timestamps at all, so
-    // no pool is created and every timing stays invalid.
-    VkPhysicalDevice physical = m_device.physicalDevice();
-    uint32_t familyCount = 0;
-    vkGetPhysicalDeviceQueueFamilyProperties(physical, &familyCount, nullptr);
-    std::vector<VkQueueFamilyProperties> families(familyCount);
-    vkGetPhysicalDeviceQueueFamilyProperties(physical, &familyCount, families.data());
-    m_timestampValidBits = families.at(m_device.submitQueueFamily()).timestampValidBits;
-    if (m_timestampValidBits == 0)
+    // No pool when the submit queue cannot write timestamps; every timing then
+    // stays invalid.
+    if (!m_timestamps)
     {
-        return;
+        m_timestamps = std::make_unique<GpuTimestamps>();
     }
-
-    VkQueryPoolCreateInfo poolInfo{};
-    poolInfo.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO;
-    poolInfo.queryType = VK_QUERY_TYPE_TIMESTAMP;
-    poolInfo.queryCount = kTimestampCount;
-    VK_CHECK(vkCreateQueryPool(m_device.handle(), &poolInfo, nullptr, &m_timingPool),
-             "Failed to create stage-timing query pool");
+    m_timestamps->create(m_device, kTimestampCount);
 }
 
 void ForwardPass::stamp(VkCommandBuffer cmd, uint32_t index)
@@ -1072,39 +1335,22 @@ void ForwardPass::stamp(VkCommandBuffer cmd, uint32_t index)
     }
     // BOTTOM_OF_PIPE: the stamp is written once everything recorded before it
     // has finished, so each delta brackets the real GPU work of its stage.
-    vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, m_timingPool, index);
+    m_timestamps->write(cmd, index);
 }
 
 void ForwardPass::readStageTimings()
 {
-    // The submission this reads has already been waited on, so WAIT is only a
-    // formality that keeps the call's contract simple.
-    std::array<uint64_t, kTimestampCount> ticks{};
-    VK_CHECK(vkGetQueryPoolResults(m_device.handle(), m_timingPool, 0, kTimestampCount,
-                                   sizeof(ticks), ticks.data(), sizeof(uint64_t),
-                                   VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT),
-             "Failed to read stage timestamps");
-
-    // Only the low validBits of each counter are meaningful, so each delta is
-    // taken modulo 2^validBits.
-    const uint32_t validBits = m_timestampValidBits;
-    const uint64_t mask = validBits >= 64 ? ~uint64_t{0} : (uint64_t{1} << validBits) - 1;
-    const double nanosPerTick = m_device.properties().limits.timestampPeriod;
-    const auto millisBetween = [&](uint32_t from, uint32_t to) -> float
-    {
-        const uint64_t delta = (ticks[to] - ticks[from]) & mask;
-        return static_cast<float>(static_cast<double>(delta) * nanosPerTick / 1.0e6);
-    };
-
-    m_lastTimings.project = millisBetween(kStampStart, kStampProject);
-    m_lastTimings.scan = millisBetween(kStampProject, kStampScan);
-    m_lastTimings.binning = millisBetween(kStampScan, kStampBinning);
-    m_lastTimings.sortKeys = millisBetween(kStampBinning, kStampSortKeys);
-    m_lastTimings.sort = millisBetween(kStampSortKeys, kStampSort);
-    m_lastTimings.ranges = millisBetween(kStampSort, kStampRanges);
-    m_lastTimings.rasterize = millisBetween(kStampRanges, kStampRasterize);
-    m_lastTimings.resolve = millisBetween(kStampRasterize, kStampResolve);
-    m_lastTimings.total = millisBetween(kStampStart, kStampResolve);
+    m_timestamps->read();
+    const GpuTimestamps & timestamps = *m_timestamps;
+    m_lastTimings.project = timestamps.millisBetween(kStampStart, kStampProject);
+    m_lastTimings.scan = timestamps.millisBetween(kStampProject, kStampScan);
+    m_lastTimings.binning = timestamps.millisBetween(kStampScan, kStampBinning);
+    m_lastTimings.sortKeys = timestamps.millisBetween(kStampBinning, kStampSortKeys);
+    m_lastTimings.sort = timestamps.millisBetween(kStampSortKeys, kStampSort);
+    m_lastTimings.ranges = timestamps.millisBetween(kStampSort, kStampRanges);
+    m_lastTimings.rasterize = timestamps.millisBetween(kStampRanges, kStampRasterize);
+    m_lastTimings.resolve = timestamps.millisBetween(kStampRasterize, kStampResolve);
+    m_lastTimings.total = timestamps.millisBetween(kStampStart, kStampResolve);
     m_lastTimings.valid = true;
 }
 
@@ -1136,6 +1382,8 @@ ForwardPass::OptionalStage & ForwardPass::ensureOptionalStage(
     // no bindings gets no pool entry, since a zero-size pool entry is invalid.
     uint32_t storageBuffers = 0;
     uint32_t storageImages = 0;
+    uint32_t sampledImages = 0;
+    uint32_t uniformBuffers = 0;
     for (const VkDescriptorSetLayoutBinding & binding : bindings)
     {
         if (binding.descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)
@@ -1146,6 +1394,14 @@ ForwardPass::OptionalStage & ForwardPass::ensureOptionalStage(
         {
             storageImages += binding.descriptorCount;
         }
+        else if (binding.descriptorType == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE)
+        {
+            sampledImages += binding.descriptorCount;
+        }
+        else if (binding.descriptorType == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER)
+        {
+            uniformBuffers += binding.descriptorCount;
+        }
     }
     std::vector<VkDescriptorPoolSize> poolSizes;
     if (storageBuffers > 0)
@@ -1155,6 +1411,14 @@ ForwardPass::OptionalStage & ForwardPass::ensureOptionalStage(
     if (storageImages > 0)
     {
         poolSizes.push_back({VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, storageImages});
+    }
+    if (sampledImages > 0)
+    {
+        poolSizes.push_back({VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, sampledImages});
+    }
+    if (uniformBuffers > 0)
+    {
+        poolSizes.push_back({VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, uniformBuffers});
     }
     stage.descriptors.createPool(1, poolSizes);
     stage.set = stage.descriptors.allocate(stage.layout);
@@ -1215,7 +1479,10 @@ void ForwardPass::ensureRayForm(uint32_t gaussianCount)
                         {storageBufferBinding(0), storageBufferBinding(1), storageBufferBinding(2),
                          storageBufferBinding(3)},
                         sizeof(CameraUniforms));
-    ensureCapacity(m_device, m_rayForm, static_cast<VkDeviceSize>(gaussianCount) * kRayFormBytes);
+    // At least one element: a fragments-only Stochastic run (no Gaussians) still binds the form
+    // buffer to its raster stage, and a zero-size buffer is not valid.
+    const VkDeviceSize formElements = std::max<uint32_t>(gaussianCount, 1u);
+    ensureCapacity(m_device, m_rayForm, formElements * kRayFormBytes);
 }
 
 void ForwardPass::bindRayFormDescriptors(const CanonicalGaussianBufferViews & views)
@@ -1245,7 +1512,10 @@ void ForwardPass::recordRayFormDispatch(CommandBuffer & cmd, const CameraUniform
 void ForwardPass::ensureSortModeResources(uint32_t gaussianCount)
 {
     const SortMode mode = m_runSortMode;
-    if (mode == SortMode::Default)
+    // The key stages sort Gaussians only. A run with fragments and no Gaussians has none, but a
+    // fragments-only Stochastic frame still rasterizes them (its raster stage runs regardless).
+    if (mode == SortMode::Default
+        || (gaussianCount == 0 && !stochasticFragmentsOnly(mode, gaussianCount, m_runMesh)))
     {
         return;
     }
@@ -1316,16 +1586,26 @@ void ForwardPass::ensureSortModeResources(uint32_t gaussianCount)
 
         // Bindings match shaders/tile_rasterize_stochastic.slang: five buffers,
         // then the color and depth images. The S = 4 and S = 8 variants differ only
-        // in their -DSABERCAT_ST_SAMPLES define.
+        // in their -DSABERCAT_ST_SAMPLES define. A triangle layer uses the mesh variant
+        // (bindings 8-11, mesh_sort_modes_common.slangh), built on its first such run.
         const bool eightSamples = m_sort.stochasticSamples == 8;
-        const char * rasterKernel =
-            eightSamples ? "tile_rasterize_stochastic_s8" : "tile_rasterize_stochastic_s4";
-        ensureOptionalStage(m_stochRasterStage[eightSamples ? 1 : 0], rasterKernel,
-                            {storageBufferBinding(0), storageBufferBinding(1),
-                             storageBufferBinding(2), storageBufferBinding(3),
-                             storageBufferBinding(4), storageBufferBinding(5),
-                             storageImageBinding(6), storageImageBinding(7)},
-                            sizeof(CameraUniforms));
+        if (m_runMesh != nullptr)
+        {
+            ensureOptionalStage(m_stochMeshRasterStage[eightSamples ? 1 : 0],
+                                stochasticMeshKernelName(eightSamples), meshStochasticBindings(),
+                                sizeof(CameraUniforms));
+        }
+        else
+        {
+            const char * rasterKernel =
+                eightSamples ? "tile_rasterize_stochastic_s8" : "tile_rasterize_stochastic_s4";
+            ensureOptionalStage(m_stochRasterStage[eightSamples ? 1 : 0], rasterKernel,
+                                {storageBufferBinding(0), storageBufferBinding(1),
+                                 storageBufferBinding(2), storageBufferBinding(3),
+                                 storageBufferBinding(4), storageBufferBinding(5),
+                                 storageImageBinding(6), storageImageBinding(7)},
+                                sizeof(CameraUniforms));
+        }
         // Bindings match shaders/stochastic_resolve.slang: the color image, then the history.
         ensureOptionalStage(m_stochResolveStage, "stochastic_resolve",
                             {storageImageBinding(0), storageBufferBinding(1)},
@@ -1344,21 +1624,32 @@ void ForwardPass::ensureSortModeResources(uint32_t gaussianCount)
 
     if (mode == SortMode::PixelWindow || mode == SortMode::Hybrid)
     {
-        // Bindings match shaders/tile_rasterize_window.slang: four buffers, then
-        // the color and depth images.
-        ensureOptionalStage(m_windowStage[windowStageIndex(m_runWindow)],
-                            windowKernelName(m_runWindow),
-                            {storageBufferBinding(0), storageBufferBinding(1),
-                             storageBufferBinding(2), storageBufferBinding(3),
-                             storageImageBinding(4), storageImageBinding(5)},
-                            sizeof(CameraUniforms));
+        if (m_runMesh != nullptr)
+        {
+            // Bindings 0-8 of tile_rasterize_window_mesh.slang (mesh_sort_modes_common.slangh).
+            ensureOptionalStage(m_windowMeshStage[windowStageIndex(m_runWindow)],
+                                windowMeshKernelName(m_runWindow), meshWindowBindings(),
+                                sizeof(CameraUniforms));
+        }
+        else
+        {
+            // Bindings match shaders/tile_rasterize_window.slang: four buffers, then
+            // the color and depth images.
+            ensureOptionalStage(m_windowStage[windowStageIndex(m_runWindow)],
+                                windowKernelName(m_runWindow),
+                                {storageBufferBinding(0), storageBufferBinding(1),
+                                 storageBufferBinding(2), storageBufferBinding(3),
+                                 storageImageBinding(4), storageImageBinding(5)},
+                                sizeof(CameraUniforms));
+        }
     }
 }
 
 void ForwardPass::bindSortModeDescriptors()
 {
     const SortMode mode = m_runSortMode;
-    if (mode == SortMode::Default)
+    if (mode == SortMode::Default
+        || (m_gaussianCount == 0 && !stochasticFragmentsOnly(mode, m_gaussianCount, m_runMesh)))
     {
         return;
     }
@@ -1381,8 +1672,11 @@ void ForwardPass::bindSortModeDescriptors()
         bindStorage(m_stableKeysStage.descriptors, m_stableKeysStage.set, 3, *m_sortA.keysDepth);
     }
 
-    if (mode == SortMode::TileRayDepth || mode == SortMode::Hybrid || mode == SortMode::PixelWindow
-        || mode == SortMode::Stochastic)
+    // The ray form is a Gaussian buffer: a fragments-only run has no views to bind (its raster
+    // stage binds m_rayForm directly below).
+    if ((mode == SortMode::TileRayDepth || mode == SortMode::Hybrid || mode == SortMode::PixelWindow
+         || mode == SortMode::Stochastic)
+        && m_gaussianCount > 0)
     {
         bindRayFormDescriptors(m_runViews);
     }
@@ -1391,7 +1685,10 @@ void ForwardPass::bindSortModeDescriptors()
     {
         // Only the selected sample-count variant is bound: the other one may not
         // be built, and a null set cannot be written.
-        OptionalStage & raster = m_stochRasterStage[m_sort.stochasticSamples == 8 ? 1 : 0];
+        const bool eightSamples = m_sort.stochasticSamples == 8;
+        OptionalStage & raster = m_runMesh != nullptr
+                                     ? m_stochMeshRasterStage[eightSamples ? 1 : 0]
+                                     : m_stochRasterStage[eightSamples ? 1 : 0];
         bindStorage(raster.descriptors, raster.set, 0, *m_projected);
         bindStorage(raster.descriptors, raster.set, 1, *m_sortA.values);
         bindStorage(raster.descriptors, raster.set, 2, *m_tileRanges);
@@ -1402,6 +1699,23 @@ void ForwardPass::bindSortModeDescriptors()
                                      VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
         raster.descriptors.bindImage(raster.set, 7, m_depthImage->getImageView(), VK_NULL_HANDLE,
                                      VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
+        if (m_runMesh != nullptr)
+        {
+            // The opaque layer is folded into the samples (plan 3.1.2): MeshOpaqueDC and the
+            // resolved color T0 are read, Tf is written as 0, and the fragment records (11) are
+            // bound even when the run has none.
+            raster.descriptors.bindImage(raster.set, mesh_sort_gpu::kStochMeshOpaqueBinding,
+                                         m_runMesh->opaque(), VK_NULL_HANDLE,
+                                         VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
+            bindSampledImageReadOnly(m_device.handle(), raster.set,
+                                     mesh_sort_gpu::kStochMeshOpaqueColorBinding,
+                                     m_runMesh->color());
+            raster.descriptors.bindImage(raster.set, mesh_sort_gpu::kStochMeshTransmittanceBinding,
+                                         m_runMesh->transmittance(), VK_NULL_HANDLE,
+                                         VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
+            bindFragmentRecords(raster.descriptors, raster.set,
+                                mesh_sort_gpu::kStochMeshFragmentBinding);
+        }
 
         bindStorage(m_stochResolveStage.descriptors, m_stochResolveStage.set, 1, *m_stochHistory);
         m_stochResolveStage.descriptors.bindImage(m_stochResolveStage.set, 0,
@@ -1423,7 +1737,9 @@ void ForwardPass::bindSortModeDescriptors()
 
     if (mode == SortMode::PixelWindow || mode == SortMode::Hybrid)
     {
-        OptionalStage & stage = m_windowStage[windowStageIndex(m_runWindow)];
+        OptionalStage & stage = m_runMesh != nullptr
+                                    ? m_windowMeshStage[windowStageIndex(m_runWindow)]
+                                    : m_windowStage[windowStageIndex(m_runWindow)];
         bindStorage(stage.descriptors, stage.set, 0, *m_projected);
         bindStorage(stage.descriptors, stage.set, 1, *m_sortA.values);
         bindStorage(stage.descriptors, stage.set, 2, *m_tileRanges);
@@ -1432,7 +1748,214 @@ void ForwardPass::bindSortModeDescriptors()
                                     VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
         stage.descriptors.bindImage(stage.set, 5, m_depthImage->getImageView(), VK_NULL_HANDLE,
                                     VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
+        if (m_runMesh != nullptr)
+        {
+            // The layer's parameters and the opaque layer. Tf is written for the composite.
+            ensureMeshLayerParams();
+            stage.descriptors.bindBuffer(stage.set, mesh_sort_gpu::kWindowMeshLayerBinding,
+                                         m_meshLayerParams->handle(), 0, m_meshLayerParams->size(),
+                                         VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER);
+            stage.descriptors.bindImage(stage.set, mesh_sort_gpu::kWindowMeshOpaqueBinding,
+                                        m_runMesh->opaque(), VK_NULL_HANDLE,
+                                        VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
+            stage.descriptors.bindImage(stage.set, mesh_sort_gpu::kWindowMeshTransmittanceBinding,
+                                        m_runMesh->transmittance(), VK_NULL_HANDLE,
+                                        VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
+        }
     }
+}
+
+void ForwardPass::bindFragmentRecords(DescriptorSet & set, VkDescriptorSet target, uint32_t binding)
+{
+    // The records of this run's transparent pass. A frame without fragments binds a 16 B dummy,
+    // which the kernel does not read (its layer flag is clear).
+    if (m_runMesh->hasFragments())
+    {
+        const BufferView & fragments = m_runMesh->fragments();
+        set.bindBuffer(target, binding, fragments.buffer, fragments.offset, fragments.size,
+                       VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
+        return;
+    }
+    if (!m_meshFragmentDummy)
+    {
+        m_meshFragmentDummy = std::make_unique<Buffer>(m_device, sizeof(mesh_gpu::MeshFragmentGpu));
+    }
+    set.bindBuffer(target, binding, m_meshFragmentDummy->handle(), 0, m_meshFragmentDummy->size(),
+                   VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
+}
+
+void ForwardPass::ensureMeshLayerParams()
+{
+    if (!m_meshLayerParams)
+    {
+        m_meshLayerParams = std::make_unique<Buffer>(
+            m_device, sizeof(mesh_gpu::MeshLayerParams),
+            VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+    }
+}
+
+void ForwardPass::recordMeshLayerParams(CommandBuffer & cmd)
+{
+    // The params are written here, not at bind time, because keysMonotone follows the run's sort
+    // mode. The fragment flag is set exactly when the transparent pass ran (plan 3.2): a tile
+    // list may hold fragment entries only then.
+    const mesh_gpu::MeshLayerParams layer{
+        m_runMesh->hasFragments() ? mesh_gpu::kMeshLayerHasFragments
+                                  : mesh_gpu::kMeshLayerReservedFlags,
+        m_runMesh->occlusionDepthBias(), 0u, m_runMesh->keysMonotone() ? 1u : 0u};
+    vkCmdUpdateBuffer(cmd.getHandle(), m_meshLayerParams->handle(), 0, sizeof(layer), &layer);
+    cmd.bufferBarrier(m_meshLayerParams->handle(), VK_ACCESS_TRANSFER_WRITE_BIT,
+                      VK_ACCESS_SHADER_READ_BIT);
+}
+
+void ForwardPass::bindMeshRasterOitDescriptors()
+{
+    // Built once, on the first WeightedOIT run. A 1.1 shader directory fails here, and only for
+    // those runs.
+    if (!m_meshRasterOitStage.built)
+    {
+        ensureOptionalStage(m_meshRasterOitStage, "tile_rasterize_mesh_oit",
+                            meshRasterOitBindings(), sizeof(CameraUniforms));
+    }
+    ensureMeshLayerParams();
+
+    // The segment and zNear images belong to the caller (MeshPass) and are valid for this run.
+    // The per-Gaussian and per-tile buffers are rebound as the mesh path rebinds them.
+    DescriptorSet & set = m_meshRasterOitStage.descriptors;
+    const VkDescriptorSet target = m_meshRasterOitStage.set;
+    const auto storage = [&](uint32_t binding, Buffer & buffer)
+    {
+        set.bindBuffer(target, binding, buffer.handle(), 0, buffer.size(),
+                       VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
+    };
+    storage(0, *m_projected);
+    storage(1, *m_sortA.values);
+    storage(2, *m_tileRanges);
+    set.bindImage(target, mesh_gpu::kMeshOitRasterFrontBinding, m_runMesh->front(), VK_NULL_HANDLE,
+                  VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
+    set.bindImage(target, mesh_gpu::kMeshOitRasterMiddleBinding, m_runMesh->middle(),
+                  VK_NULL_HANDLE, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
+    set.bindImage(target, mesh_gpu::kMeshOitRasterBehindBinding, m_runMesh->behind(),
+                  VK_NULL_HANDLE, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
+    storage(mesh_gpu::kMeshOitRasterBatchesBinding, *m_batchesFetched);
+    set.bindImage(target, mesh_gpu::kMeshOitRasterZNearBinding, m_runMesh->zNear(), VK_NULL_HANDLE,
+                  VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
+    set.bindBuffer(target, mesh_gpu::kMeshOitRasterLayerBinding, m_meshLayerParams->handle(), 0,
+                   m_meshLayerParams->size(), VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER);
+    set.bindImage(target, mesh_gpu::kMeshOitRasterOpaqueBinding, m_runMesh->opaque(),
+                  VK_NULL_HANDLE, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
+}
+
+void ForwardPass::bindMeshRasterDescriptors()
+{
+    if (m_runMesh == nullptr)
+    {
+        return;
+    }
+    if (m_runMesh->oit())
+    {
+        bindMeshRasterOitDescriptors();
+        return;
+    }
+    // The stage's bindings are built once, on the first mesh run. A 1.1 shader
+    // directory fails here, and only for runs that use meshes.
+    if (!m_meshRasterStage.built)
+    {
+        ensureOptionalStage(m_meshRasterStage, "tile_rasterize_mesh", meshRasterBindings(),
+                            sizeof(CameraUniforms));
+    }
+    ensureMeshLayerParams();
+
+    // Bindings 0-8 mirror m_rasterizeSet, which is rebound in the same places. Every
+    // run binds them again, since resize() and the capacity growth move the buffers.
+    DescriptorSet & set = m_meshRasterStage.descriptors;
+    const VkDescriptorSet target = m_meshRasterStage.set;
+    const auto storage = [&](uint32_t binding, Buffer & buffer)
+    {
+        set.bindBuffer(target, binding, buffer.handle(), 0, buffer.size(),
+                       VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
+    };
+    storage(0, *m_projected);
+    storage(1, *m_sortA.values);
+    storage(2, *m_tileRanges);
+    set.bindImage(target, 3, m_outputImage->getImageView(), VK_NULL_HANDLE,
+                  VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
+    set.bindImage(target, 4, m_depthImage->getImageView(), VK_NULL_HANDLE,
+                  VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
+    storage(5, *m_batchesFetched);
+    storage(6, *m_pixelState);
+    storage(7, *m_outputBuffer);
+    storage(8, *m_depthBuffer);
+    set.bindBuffer(target, mesh_gpu::kMeshRasterLayerBinding, m_meshLayerParams->handle(), 0,
+                   m_meshLayerParams->size(), VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER);
+    // The layer's images belong to the caller (MeshPass) and are valid for this run.
+    set.bindImage(target, mesh_gpu::kMeshRasterOpaqueBinding, m_runMesh->opaque(),
+                  VK_NULL_HANDLE, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
+    set.bindImage(target, mesh_gpu::kMeshRasterTransmittanceBinding, m_runMesh->transmittance(),
+                  VK_NULL_HANDLE, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
+    // Binding 11: the records of this run's transparent pass (or the dummy).
+    bindFragmentRecords(set, target, mesh_gpu::kMeshFragmentBinding);
+}
+
+void ForwardPass::bindFragmentStageDescriptors()
+{
+    if (m_runMesh == nullptr || !m_runMesh->hasFragments())
+    {
+        return;
+    }
+    // Bindings match shaders/fragment_dispatch.slang and shaders/fragment_binning.slang.
+    if (!m_fragmentDispatchStage.built)
+    {
+        ensureOptionalStage(m_fragmentDispatchStage, "fragment_dispatch",
+                            {storageBufferBinding(0),
+                             storageBufferBinding(mesh_gpu::kMeshFragmentCounterBinding)},
+                            sizeof(mesh_gpu::MeshFragmentDispatchPush));
+    }
+    if (!m_fragmentBinningStage.built)
+    {
+        ensureOptionalStage(m_fragmentBinningStage, "fragment_binning",
+                            {storageBufferBinding(0), storageBufferBinding(1),
+                             storageBufferBinding(2), storageBufferBinding(3),
+                             storageBufferBinding(4),
+                             storageBufferBinding(mesh_gpu::kMeshFragmentBinding),
+                             storageBufferBinding(mesh_gpu::kMeshFragmentCounterBinding),
+                             storageBufferBinding(mesh_gpu::kMeshFragmentTieBinding)},
+                            sizeof(mesh_gpu::MeshFragmentBinningPush));
+    }
+
+    const BufferView & fragments = m_runMesh->fragments();
+    const BufferView & fragmentTie = m_runMesh->fragmentTie();
+    const BufferView & counter = m_runMesh->fragmentCounter();
+    const auto bindStorage = [](DescriptorSet & set, VkDescriptorSet target, uint32_t binding,
+                                VkBuffer buffer, VkDeviceSize offset, VkDeviceSize size)
+    {
+        set.bindBuffer(target, binding, buffer, offset, size, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
+    };
+    const auto bindWhole = [&](Buffer & buffer, DescriptorSet & set, VkDescriptorSet target,
+                                uint32_t binding)
+    {
+        bindStorage(set, target, binding, buffer.handle(), 0, buffer.size());
+    };
+
+    DescriptorSet & dispatch = m_fragmentDispatchStage.descriptors;
+    bindWhole(*m_instanceDispatch, dispatch, m_fragmentDispatchStage.set, 0);
+    bindStorage(dispatch, m_fragmentDispatchStage.set, mesh_gpu::kMeshFragmentCounterBinding,
+                counter.buffer, counter.offset, counter.size);
+
+    // The keys and values are the instance sort's set A, where tile_binning writes too.
+    DescriptorSet & binning = m_fragmentBinningStage.descriptors;
+    const VkDescriptorSet binningSet = m_fragmentBinningStage.set;
+    bindWhole(*m_instanceDispatch, binning, binningSet, 0);
+    bindWhole(*m_sortA.keysTile, binning, binningSet, 1);
+    bindWhole(*m_sortA.keysDepth, binning, binningSet, 2);
+    bindWhole(*m_sortA.values, binning, binningSet, 3);
+    bindWhole(*m_sortA.keysTie, binning, binningSet, 4);
+    bindStorage(binning, binningSet, mesh_gpu::kMeshFragmentBinding, fragments.buffer,
+                fragments.offset, fragments.size);
+    bindStorage(binning, binningSet, mesh_gpu::kMeshFragmentCounterBinding, counter.buffer,
+                counter.offset, counter.size);
+    bindStorage(binning, binningSet, mesh_gpu::kMeshFragmentTieBinding, fragmentTie.buffer,
+                fragmentTie.offset, fragmentTie.size);
 }
 
 const Buffer & ForwardPass::rayDepthForm() const
@@ -1496,6 +2019,13 @@ void ForwardPass::run(const CanonicalGaussianBufferViews & views,
                       const CameraUniforms & callerCamera, ForwardStage stopAfter,
                       ForwardMode mode)
 {
+    run(views, callerCamera, stopAfter, mode, nullptr);
+}
+
+void ForwardPass::run(const CanonicalGaussianBufferViews & views,
+                      const CameraUniforms & callerCamera, ForwardStage stopAfter,
+                      ForwardMode mode, const MeshLayerInputs * mesh)
+{
     VkDevice dev = m_device.handle();
 
     // Checked first, before any run state is touched: a refused mode must
@@ -1505,13 +2035,58 @@ void ForwardPass::run(const CanonicalGaussianBufferViews & views,
     const SortMode effectiveMode =
         mode == ForwardMode::Differentiable ? SortMode::Default : m_sort.mode;
     requireSortModeAvailable(effectiveMode);
+    if (mesh != nullptr)
+    {
+        // Transparent fragments are sorted with the tile lists of the Default, Stable and
+        // TileRayDepth modes. Window modes keep one fragment list per pixel, which 1.2 does
+        // not build.
+        if (mesh->hasFragments() && (effectiveMode == SortMode::PixelWindow
+                                     || effectiveMode == SortMode::Hybrid))
+        {
+            throw std::runtime_error(std::string("sort mode ") + sortModeName(effectiveMode)
+                                     + " does not support transparent meshes: use Default, "
+                                       "Stable, TileRayDepth or Stochastic");
+        }
+        if (mesh->keysMonotone() != (effectiveMode == SortMode::Default))
+        {
+            throw std::invalid_argument(
+                "ForwardPass::run: MeshLayerInputs::keysMonotone must be true for the Default "
+                "sort mode and false for Stable and TileRayDepth");
+        }
+        // The mesh kernel is one more shared-memory user. The device must fit it.
+        const VkDeviceSize sharedLimit = m_device.properties().limits.maxComputeSharedMemorySize;
+        const VkDeviceSize meshKernelBytes =
+            mesh->oit() ? kTileRasterizeMeshOitSharedBytes : kTileRasterizeMeshSharedBytes;
+        requireSharedMemory(mesh->oit() ? "tile_rasterize_mesh_oit" : "tile_rasterize_mesh",
+                            static_cast<uint32_t>(meshKernelBytes), sharedLimit);
+        // The window and stochastic mesh variants (plan 3.1.2) are checked against the same limit
+        // when the run uses them. Their sizes are in mesh_sort_modes_layout.h.
+        if (effectiveMode == SortMode::PixelWindow || effectiveMode == SortMode::Hybrid)
+        {
+            const std::string name = "tile_rasterize_window_mesh_k"
+                                     + std::to_string(effectiveMode == SortMode::Hybrid
+                                                          ? 8u
+                                                          : m_sort.pixelWindow);
+            requireSharedMemory(name.c_str(), mesh_sort_gpu::kWindowMeshSharedBytes, sharedLimit);
+        }
+        else if (effectiveMode == SortMode::Stochastic)
+        {
+            requireSharedMemory(m_sort.stochasticSamples == 8 ? "tile_rasterize_stochastic_mesh_s8"
+                                                              : "tile_rasterize_stochastic_mesh_s4",
+                                mesh_sort_gpu::kStochMeshSharedBytes, sharedLimit);
+        }
+    }
+    m_runMesh = mesh;
     m_runSortMode = effectiveMode;
     m_runWindow = effectiveMode == SortMode::Hybrid ? 8u : m_sort.pixelWindow;
 
-    // Timings are per run: cleared here, filled only by a run that stamps.
+    // Timings are per run: cleared here, filled only by a run that stamps. A run without
+    // Gaussians skips the stages the stamps bracket, so it is not stamped.
     m_lastTimings = ForwardStageTimings{};
-    m_stampThisRun = m_timingEnabled && m_timingPool != VK_NULL_HANDLE
-                     && m_timestampValidBits != 0 && stopAfter == ForwardStage::Rasterize;
+    m_lastFragmentCounts = ForwardFragmentCounts{};
+    m_lastRegrowSubmissions = 0;
+    m_stampThisRun = m_timingEnabled && m_timestamps && m_timestamps->valid()
+                     && stopAfter == ForwardStage::Rasterize && views.gaussianCount > 0;
 
     // SAVE_BACKWARD_STATE is ours, derived from the mode -- never trusted
     // from the caller.
@@ -1579,6 +2154,7 @@ void ForwardPass::run(const CanonicalGaussianBufferViews & views,
     m_lastRun.mode = mode;
     m_lastRun.camera = camera;
     m_lastRun.views = views;
+    m_lastRun.hasMeshLayer = mesh != nullptr;
     m_runViews = views;
 
     // The gaussianCount-sized buffers are grow-only: densification
@@ -1586,11 +2162,17 @@ void ForwardPass::run(const CanonicalGaussianBufferViews & views,
     // themselves by camera.gaussianCount, never by buffer size -- so only a
     // count beyond the current capacity reallocates (and rebinds everything
     // that references them).
-    VK_VALIDATE(views.gaussianCount > 0, "ForwardPass::run: gaussianCount must be > 0");
+    // A zero count is only valid for a mesh-only frame with transparent fragments: the chain
+    // then sorts the fragments alone (plan 3.2, mesh-only scenes).
+    const bool fragmentsOnly = mesh != nullptr && mesh->hasFragments();
+    VK_VALIDATE(views.gaussianCount > 0 || fragmentsOnly,
+                "ForwardPass::run: gaussianCount must be > 0");
     m_gaussianCount = views.gaussianCount;
-    if (m_gaussianCount > m_gaussianCapacity)
+    // At least one element, so a zero-count run still binds valid buffers.
+    const uint32_t wantedCapacity = std::max<uint32_t>(m_gaussianCount, 1u);
+    if (wantedCapacity > m_gaussianCapacity)
     {
-        m_gaussianCapacity = m_gaussianCount;
+        m_gaussianCapacity = wantedCapacity;
         m_projected = std::make_unique<Buffer>(
             m_device, static_cast<VkDeviceSize>(m_gaussianCapacity) * sizeof(ProjectedGaussian));
         m_instanceOffsets = std::make_unique<Buffer>(
@@ -1625,23 +2207,30 @@ void ForwardPass::run(const CanonicalGaussianBufferViews & views,
         m_projectDescriptors.bindBuffer(m_projectSet, binding, view.buffer, view.offset, view.size,
                                         VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
     };
-    bindParam(0, views.means);
-    bindParam(1, views.scales);
-    bindParam(2, views.rotations);
-    bindParam(3, views.opacity);
-    bindParam(4, views.shCoefficients);
+    // A zero-count run has no Gaussian views, and its project stage is not recorded.
+    if (m_gaussianCount > 0)
+    {
+        bindParam(0, views.means);
+        bindParam(1, views.scales);
+        bindParam(2, views.rotations);
+        bindParam(3, views.opacity);
+        bindParam(4, views.shCoefficients);
+    }
 
     // Sort-variant stages and their buffers, then their descriptors. Bound
     // here, before the submission records anything, and again after a capacity
     // growth below.
     ensureSortModeResources(m_gaussianCount);
     bindSortModeDescriptors();
+    bindMeshRasterDescriptors();
+    bindFragmentStageDescriptors();
 
     // The selection highlight: a Viewer run tints the projected colors right after
     // projection, when enabled. Its descriptors are written here, before the
     // submission, and the commands below are recorded only when this is true, so a
     // run without a highlight records exactly the default sequence.
-    const bool highlightActive = mode == ForwardMode::Viewer && m_highlightEnabled;
+    const bool highlightActive =
+        mode == ForwardMode::Viewer && m_highlightEnabled && m_gaussianCount > 0;
     if (highlightActive)
     {
         ensureHighlightPipeline();
@@ -1674,12 +2263,12 @@ void ForwardPass::run(const CanonicalGaussianBufferViews & views,
             // values. Nothing is recorded here when timing is off.
             if (m_stampThisRun)
             {
-                vkCmdResetQueryPool(handle, m_timingPool, 0, kTimestampCount);
+                m_timestamps->reset(handle);
             }
 
             // Stable's sticky keys start over when asked. This is before the
             // first stamp, so the refill is charged to no stage.
-            if (m_runSortMode == SortMode::Stable && m_stickyReset)
+            if (m_runSortMode == SortMode::Stable && m_stickyReset && m_gaussianCount > 0)
             {
                 vkCmdFillBuffer(handle, m_sticky->handle(), 0,
                                 static_cast<VkDeviceSize>(m_gaussianCount) * sizeof(uint32_t),
@@ -1695,13 +2284,16 @@ void ForwardPass::run(const CanonicalGaussianBufferViews & views,
             cmd.bufferBarrier(m_instanceDispatch->handle(), VK_ACCESS_TRANSFER_WRITE_BIT,
                               VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
 
-            cmd.pushConstants(m_projectPipeline.getLayout(), VK_SHADER_STAGE_COMPUTE_BIT,
-                              sizeof(CameraUniforms), &camera);
-            cmd.dispatchCompute(m_projectPipeline.getHandle(), m_projectPipeline.getLayout(),
-                                m_projectSet, dispatchGroups(m_gaussianCount, kWorkgroupSize), 1,
-                                1);
-            computeBarrier(handle);
-            stamp(handle, kStampProject);
+            if (m_gaussianCount > 0)
+            {
+                cmd.pushConstants(m_projectPipeline.getLayout(), VK_SHADER_STAGE_COMPUTE_BIT,
+                                  sizeof(CameraUniforms), &camera);
+                cmd.dispatchCompute(m_projectPipeline.getHandle(), m_projectPipeline.getLayout(),
+                                    m_projectSet, dispatchGroups(m_gaussianCount, kWorkgroupSize),
+                                    1, 1);
+                computeBarrier(handle);
+                stamp(handle, kStampProject);
+            }
 
             if (highlightActive)
             {
@@ -1718,7 +2310,7 @@ void ForwardPass::run(const CanonicalGaussianBufferViews & views,
                 computeBarrier(handle);
             }
 
-            if (stopAfter != ForwardStage::Project)
+            if (m_gaussianCount > 0 && stopAfter != ForwardStage::Project)
             {
                 // Exclusive scan of projected[].tileCount -> instanceOffsets.
                 ScanParams scan{m_gaussianCount, kScanCountFromParams, kProjectedStrideUints,
@@ -1726,11 +2318,10 @@ void ForwardPass::run(const CanonicalGaussianBufferViews & views,
                 recordScan(cmd, m_prefixSumPipeline, m_prefixSumSet, scan, VK_NULL_HANDLE,
                            dispatchGroups(m_gaussianCount, kScanBlock));
                 stamp(handle, kStampScan);
-
-                if (stopAfter != ForwardStage::PrefixSum)
-                {
-                    recordInstanceStages(cmd, camera, stopAfter);
-                }
+            }
+            if (stopAfter != ForwardStage::Project && stopAfter != ForwardStage::PrefixSum)
+            {
+                recordInstanceStages(cmd, camera, stopAfter);
             }
 
             cmd.bufferBarrier(m_instanceDispatch->handle(),
@@ -1741,16 +2332,44 @@ void ForwardPass::run(const CanonicalGaussianBufferViews & views,
             region.size = sizeof(uint32_t);
             vkCmdCopyBuffer(handle, m_instanceDispatch->handle(), m_instanceCountReadback, 1,
                             &region);
+            // The transparent counter block follows the instance total in the readback, when
+            // this run has fragments. fragment_dispatch wrote it, and it is read here only.
+            if (m_runMesh != nullptr && m_runMesh->hasFragments())
+            {
+                const BufferView & counter = m_runMesh->fragmentCounter();
+                cmd.bufferBarrier(counter.buffer,
+                                  VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+                                  VK_ACCESS_TRANSFER_READ_BIT);
+                VkBufferCopy counterRegion{};
+                counterRegion.srcOffset = counter.offset;
+                counterRegion.dstOffset = sizeof(uint32_t);
+                counterRegion.size = mesh_gpu::kMeshFragmentCounterBytes;
+                vkCmdCopyBuffer(handle, counter.buffer, m_instanceCountReadback, 1, &counterRegion);
+            }
         },
         "ForwardPass");
 
     vmaInvalidateAllocation(m_device.allocator(), m_instanceCountReadbackAllocation, 0,
-                            sizeof(uint32_t));
-    m_lastInstanceCount = *m_instanceCountReadbackMapped;
+                            kReadbackBytes);
+    m_lastInstanceCount = m_instanceCountReadbackMapped[0];
 
     const bool instanceStagesRan =
         stopAfter != ForwardStage::Project && stopAfter != ForwardStage::PrefixSum;
-    const bool overflowed = instanceStagesRan && m_lastInstanceCount > m_instanceCapacity;
+    // The tile entries the sort holds: the Gaussian instances and the stored fragments. The
+    // fragment count is the one fragment_dispatch made, so the GPU and this test agree.
+    const bool fragmentsRan =
+        instanceStagesRan && m_runMesh != nullptr && m_runMesh->hasFragments();
+    uint64_t neededInstances = m_lastInstanceCount;
+    if (fragmentsRan)
+    {
+        const uint32_t * counter = m_instanceCountReadbackMapped + 1;
+        m_lastFragmentCounts.raw = counter[mesh_gpu::kMeshFragmentCounterRawReadback];
+        m_lastFragmentCounts.capacity = counter[mesh_gpu::kMeshFragmentCounterCapacity];
+        m_lastFragmentCounts.stored = counter[mesh_gpu::kMeshFragmentCounterFragmentCount];
+        m_lastFragmentCounts.dropped = counter[mesh_gpu::kMeshFragmentCounterDroppedCount];
+        neededInstances += m_lastFragmentCounts.stored;
+    }
+    const bool overflowed = instanceStagesRan && neededInstances > m_instanceCapacity;
 
     // Stage times are read only from a run that rendered in full. An overflowed
     // run's stamps time a frame that drew nothing past the scan, so they are dropped
@@ -1768,12 +2387,14 @@ void ForwardPass::run(const CanonicalGaussianBufferViews & views,
     // feedback it read is unaffected. Once per growth, not per frame. --
     if (overflowed)
     {
-        uint64_t withHeadroom = static_cast<uint64_t>(m_lastInstanceCount)
-                                + m_lastInstanceCount / kInstanceHeadroomDivisor;
+        uint64_t withHeadroom = neededInstances + neededInstances / kInstanceHeadroomDivisor;
         ensureInstanceCapacity(
             static_cast<uint32_t>(std::min<uint64_t>(withHeadroom, UINT32_MAX)));
         // The sort buffers may have been reallocated; the variant stages point at them.
         bindSortModeDescriptors();
+        bindMeshRasterDescriptors();
+        bindFragmentStageDescriptors();
+        m_lastRegrowSubmissions = 1;
         // The first submission already ran the Stochastic resolve on this frame's
         // empty raster and wrote the history, so the re-run would blend the frame in
         // a second time. A weight of 1 takes the raw frame outright, so the repeat
@@ -1790,6 +2411,8 @@ void ForwardPass::run(const CanonicalGaussianBufferViews & views,
                       "ForwardPass capacity re-run");
     }
 
+    // The caller's layer is needed only while this run records.
+    m_runMesh = nullptr;
     m_lastRun.completed = stopAfter == ForwardStage::Rasterize;
 
     // Every submission of this run succeeded, so the Stochastic history and noise
@@ -1823,60 +2446,112 @@ void ForwardPass::recordInstanceStages(CommandBuffer & cmd, const CameraUniforms
                         m_dispatchSet, 1, 1, 1);
     computeBarrier(handle);
 
-    cmd.pushConstants(m_tileBinPipeline.getLayout(), VK_SHADER_STAGE_COMPUTE_BIT,
-                      sizeof(CameraUniforms), &camera);
-    cmd.dispatchCompute(m_tileBinPipeline.getHandle(), m_tileBinPipeline.getLayout(),
-                        m_tileBinSet, dispatchGroups(m_gaussianCount, kWorkgroupSize), 1, 1);
-    if (stopAfter == ForwardStage::TileBinning)
+    // A run with no Gaussians (a mesh-only frame with fragments) has no tile binning and no
+    // key stages: the Gaussian stages are skipped, and fragment_dispatch sizes the rest.
+    if (m_gaussianCount > 0)
     {
-        return;
-    }
-    computeBarrier(handle);
-    stamp(handle, kStampBinning);
-
-    // Sort-variant key stages. They rewrite keysDepth (or, for the ray-depth
-    // form, read it from the instance list), so each ends in a barrier and the
-    // radix sort below sees the final keys. The default path records none of
-    // them and sorts tile_binning's keys as they are.
-    if (m_runSortMode == SortMode::Stable)
-    {
-        StableParams stableParams{m_gaussianCount, static_cast<float>(m_sort.stableBucketsPerOctave),
-                                  m_sort.stableHysteresis, 0};
-        cmd.pushConstants(m_stableUpdateStage.pipeline.getLayout(), VK_SHADER_STAGE_COMPUTE_BIT,
-                          sizeof(stableParams), &stableParams);
-        cmd.dispatchCompute(m_stableUpdateStage.pipeline.getHandle(),
-                            m_stableUpdateStage.pipeline.getLayout(), m_stableUpdateStage.set,
-                            dispatchGroups(m_gaussianCount, kWorkgroupSize), 1, 1);
-        computeBarrier(handle);
-
-        cmd.dispatchComputeIndirect(m_stableKeysStage.pipeline.getHandle(),
-                                    m_stableKeysStage.pipeline.getLayout(), m_stableKeysStage.set,
-                                    indirectArgs, instanceGroupsOffset);
-        computeBarrier(handle);
-    }
-    else if (m_runSortMode == SortMode::TileRayDepth || m_runSortMode == SortMode::Hybrid)
-    {
-        recordRayFormDispatch(cmd, camera);
-        computeBarrier(handle);
-        m_rayFormComputed = true;
-
-        cmd.pushConstants(m_tileRayKeysStage.pipeline.getLayout(), VK_SHADER_STAGE_COMPUTE_BIT,
+        cmd.pushConstants(m_tileBinPipeline.getLayout(), VK_SHADER_STAGE_COMPUTE_BIT,
                           sizeof(CameraUniforms), &camera);
-        cmd.dispatchComputeIndirect(m_tileRayKeysStage.pipeline.getHandle(),
-                                    m_tileRayKeysStage.pipeline.getLayout(),
-                                    m_tileRayKeysStage.set, indirectArgs, instanceGroupsOffset);
+        cmd.dispatchCompute(m_tileBinPipeline.getHandle(), m_tileBinPipeline.getLayout(),
+                            m_tileBinSet, dispatchGroups(m_gaussianCount, kWorkgroupSize), 1, 1);
+        if (stopAfter == ForwardStage::TileBinning)
+        {
+            return;
+        }
         computeBarrier(handle);
-    }
-    else if (m_runSortMode == SortMode::PixelWindow || m_runSortMode == SortMode::Stochastic)
-    {
-        // The window and stochastic rasterizers read the form at the end, not the
-        // keys here. Stochastic's coverage does not depend on the order, so it
-        // needs no key rewrite either.
-        recordRayFormDispatch(cmd, camera);
-        computeBarrier(handle);
-        m_rayFormComputed = true;
+        stamp(handle, kStampBinning);
+
+        // Sort-variant key stages. They rewrite keysDepth (or, for the ray-depth
+        // form, read it from the instance list), so each ends in a barrier and the
+        // radix sort below sees the final keys. The default path records none of
+        // them and sorts tile_binning's keys as they are. They read Gaussian entries
+        // only, so they run before the fragments are added (plan 3.0 step 4.1).
+        if (m_runSortMode == SortMode::Stable)
+        {
+            StableParams stableParams{m_gaussianCount,
+                                      static_cast<float>(m_sort.stableBucketsPerOctave),
+                                      m_sort.stableHysteresis, 0};
+            cmd.pushConstants(m_stableUpdateStage.pipeline.getLayout(), VK_SHADER_STAGE_COMPUTE_BIT,
+                              sizeof(stableParams), &stableParams);
+            cmd.dispatchCompute(m_stableUpdateStage.pipeline.getHandle(),
+                                m_stableUpdateStage.pipeline.getLayout(), m_stableUpdateStage.set,
+                                dispatchGroups(m_gaussianCount, kWorkgroupSize), 1, 1);
+            computeBarrier(handle);
+
+            cmd.dispatchComputeIndirect(m_stableKeysStage.pipeline.getHandle(),
+                                        m_stableKeysStage.pipeline.getLayout(),
+                                        m_stableKeysStage.set, indirectArgs, instanceGroupsOffset);
+            computeBarrier(handle);
+        }
+        else if (m_runSortMode == SortMode::TileRayDepth || m_runSortMode == SortMode::Hybrid)
+        {
+            recordRayFormDispatch(cmd, camera);
+            computeBarrier(handle);
+            m_rayFormComputed = true;
+
+            cmd.pushConstants(m_tileRayKeysStage.pipeline.getLayout(), VK_SHADER_STAGE_COMPUTE_BIT,
+                              sizeof(CameraUniforms), &camera);
+            cmd.dispatchComputeIndirect(m_tileRayKeysStage.pipeline.getHandle(),
+                                        m_tileRayKeysStage.pipeline.getLayout(),
+                                        m_tileRayKeysStage.set, indirectArgs, instanceGroupsOffset);
+            computeBarrier(handle);
+        }
+        else if (m_runSortMode == SortMode::PixelWindow || m_runSortMode == SortMode::Stochastic)
+        {
+            // The window and stochastic rasterizers read the form at the end, not the
+            // keys here. Stochastic's coverage does not depend on the order, so it
+            // needs no key rewrite either.
+            recordRayFormDispatch(cmd, camera);
+            computeBarrier(handle);
+            m_rayFormComputed = true;
+        }
     }
     stamp(handle, kStampSortKeys);
+
+    // Transparent fragments (plan 3.0 step 4.2-4.3, 3.2). fragment_dispatch appends them to
+    // the instance list after the Gaussians: it sets fragmentBase, the instance count and the
+    // sort groups, and the counter's group count for fragment_binning. fragment_binning then
+    // writes their keys and values, indirectly dispatched from the counter block. The sort
+    // below is unchanged and sees the combined list. The stage is timed with the sort.
+    //
+    // The tie passes order equal (tile, depth) fragments by their tie word (meshFragmentTie),
+    // so they run for the modes whose lists hold fragments in depth order: Default, Stable and
+    // TileRayDepth. Stochastic (content-hash coverage, tile word only) and the window modes do
+    // not. The Gaussian slots [0, fragmentBase) must hold tie 0, so keysTie is cleared here,
+    // before fragment_binning writes the fragment slots above them.
+    const bool fragmentsRun = m_runMesh != nullptr && m_runMesh->hasFragments();
+    const bool tieSort = fragmentsRun && (m_runSortMode == SortMode::Default
+                                          || m_runSortMode == SortMode::Stable
+                                          || m_runSortMode == SortMode::TileRayDepth);
+    if (tieSort)
+    {
+        vkCmdFillBuffer(handle, m_sortA.keysTie->handle(), 0, m_sortA.keysTie->size(), 0);
+        cmd.bufferBarrier(m_sortA.keysTie->handle(), VK_ACCESS_TRANSFER_WRITE_BIT,
+                          VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+    }
+    if (fragmentsRun)
+    {
+        const mesh_gpu::MeshFragmentDispatchPush dispatchPush{m_instanceCapacity};
+        cmd.pushConstants(m_fragmentDispatchStage.pipeline.getLayout(),
+                          VK_SHADER_STAGE_COMPUTE_BIT, sizeof(dispatchPush), &dispatchPush);
+        cmd.dispatchCompute(m_fragmentDispatchStage.pipeline.getHandle(),
+                            m_fragmentDispatchStage.pipeline.getLayout(),
+                            m_fragmentDispatchStage.set, 1, 1, 1);
+        computeBarrier(handle);
+
+        // SortMode values as the shader defines them: 0 Default, 1 Stable, 2 TileRayDepth.
+        const mesh_gpu::MeshFragmentBinningPush binningPush{
+            static_cast<uint32_t>(m_runSortMode), m_width, m_tilesX,
+            static_cast<float>(m_sort.stableBucketsPerOctave)};
+        cmd.pushConstants(m_fragmentBinningStage.pipeline.getLayout(),
+                          VK_SHADER_STAGE_COMPUTE_BIT, sizeof(binningPush), &binningPush);
+        const BufferView & counter = m_runMesh->fragmentCounter();
+        cmd.dispatchComputeIndirect(m_fragmentBinningStage.pipeline.getHandle(),
+                                    m_fragmentBinningStage.pipeline.getLayout(),
+                                    m_fragmentBinningStage.set, counter.buffer,
+                                    mesh_gpu::kMeshFragmentCounterGroupsX * sizeof(uint32_t));
+        computeBarrier(handle);
+    }
 
     // 8 LSD radix passes: 4 over the depth word (least significant), then 4
     // over the tile word (most significant) -- must finish on the most-
@@ -1887,32 +2562,55 @@ void ForwardPass::recordInstanceStages(CommandBuffer & cmd, const CameraUniforms
     // depth word is not needed, and the tile-word passes alone group the list by
     // tile (stably, so each tile keeps the binning's Gaussian-index order). Four
     // passes is an even count, so the result still lands in set A.
-    const uint32_t firstPass = m_runSortMode == SortMode::Stochastic ? kRadixPasses : 0;
+    // With tie sorting (transparent fragments in Default, Stable or TileRayDepth), 4 tie passes
+    // run first, on the tie word (the least significant key). Their scatter moves all four
+    // streams, because the 8 passes after them read tile and depth at the positions the tie
+    // passes left them. Those later passes use the legacy kernels, which move the three legacy
+    // streams. 12 passes is an even count, so the result still lands in set A.
     ScanParams counterScan{0, kCounterCountSlot, 1, 0, 0};
-    for (uint32_t pass = firstPass; pass < 2 * kRadixPasses; ++pass)
+    const auto recordRadixPass = [&](const Pipeline & histogram, VkDescriptorSet histogramSet,
+                                     const Pipeline & scatter, VkDescriptorSet scatterSet,
+                                     const SortParams & sortParams)
     {
-        bool evenPass = (pass % 2) == 0;
-        SortParams sortParams{
-            (pass % kRadixPasses) * kRadixBits,
-            pass < kRadixPasses ? 0u : 1u,
-        };
-        VkDescriptorSet histogramSet = evenPass ? m_histogramSetAtoB : m_histogramSetBtoA;
-        VkDescriptorSet scatterSet = evenPass ? m_scatterSetAtoB : m_scatterSetBtoA;
-
-        cmd.pushConstants(m_histogramPipeline.getLayout(), VK_SHADER_STAGE_COMPUTE_BIT,
-                          sizeof(sortParams), &sortParams);
-        cmd.dispatchComputeIndirect(m_histogramPipeline.getHandle(),
-                                    m_histogramPipeline.getLayout(), histogramSet, indirectArgs,
-                                    instanceGroupsOffset);
+        cmd.pushConstants(histogram.getLayout(), VK_SHADER_STAGE_COMPUTE_BIT, sizeof(sortParams),
+                          &sortParams);
+        cmd.dispatchComputeIndirect(histogram.getHandle(), histogram.getLayout(), histogramSet,
+                                    indirectArgs, instanceGroupsOffset);
         computeBarrier(handle);
 
         recordScan(cmd, m_prefixSumPipeline, m_counterScanSet, counterScan, indirectArgs, 0);
 
-        cmd.pushConstants(m_scatterPipeline.getLayout(), VK_SHADER_STAGE_COMPUTE_BIT,
-                          sizeof(sortParams), &sortParams);
-        cmd.dispatchComputeIndirect(m_scatterPipeline.getHandle(), m_scatterPipeline.getLayout(),
-                                    scatterSet, indirectArgs, instanceGroupsOffset);
+        cmd.pushConstants(scatter.getLayout(), VK_SHADER_STAGE_COMPUTE_BIT, sizeof(sortParams),
+                          &sortParams);
+        cmd.dispatchComputeIndirect(scatter.getHandle(), scatter.getLayout(), scatterSet,
+                                    indirectArgs, instanceGroupsOffset);
         computeBarrier(handle);
+    };
+
+    if (tieSort)
+    {
+        for (uint32_t pass = 0; pass < kRadixPasses; ++pass)
+        {
+            const bool evenPass = (pass % 2) == 0;
+            const SortParams tieParams{pass * kRadixBits, 0u};
+            recordRadixPass(m_tieHistogramPipeline,
+                            evenPass ? m_tieHistogramSetAtoB : m_tieHistogramSetBtoA,
+                            m_tieScatterPipeline,
+                            evenPass ? m_tieScatterSetAtoB : m_tieScatterSetBtoA, tieParams);
+        }
+    }
+
+    const uint32_t firstPass = m_runSortMode == SortMode::Stochastic ? kRadixPasses : 0;
+    for (uint32_t pass = firstPass; pass < 2 * kRadixPasses; ++pass)
+    {
+        const bool evenPass = (pass % 2) == 0;
+        const SortParams sortParams{
+            (pass % kRadixPasses) * kRadixBits,
+            pass < kRadixPasses ? 0u : 1u,
+        };
+        recordRadixPass(m_histogramPipeline, evenPass ? m_histogramSetAtoB : m_histogramSetBtoA,
+                        m_scatterPipeline, evenPass ? m_scatterSetAtoB : m_scatterSetBtoA,
+                        sortParams);
     }
     stamp(handle, kStampSort);
     if (stopAfter == ForwardStage::RadixSort)
@@ -1969,7 +2667,10 @@ void ForwardPass::recordInstanceStages(CommandBuffer & cmd, const CameraUniforms
         cmd.bufferBarrier(m_stochParams->handle(), VK_ACCESS_TRANSFER_WRITE_BIT,
                           VK_ACCESS_SHADER_READ_BIT);
 
-        OptionalStage & raster = m_stochRasterStage[m_sort.stochasticSamples == 8 ? 1 : 0];
+        // A triangle layer selects the mesh variant, which also samples the opaque layer (P6).
+        OptionalStage & raster = m_runMesh != nullptr
+                                     ? m_stochMeshRasterStage[m_sort.stochasticSamples == 8 ? 1 : 0]
+                                     : m_stochRasterStage[m_sort.stochasticSamples == 8 ? 1 : 0];
         cmd.pushConstants(raster.pipeline.getLayout(), VK_SHADER_STAGE_COMPUTE_BIT,
                           sizeof(CameraUniforms), &camera);
         cmd.dispatchCompute(raster.pipeline.getHandle(), raster.pipeline.getLayout(), raster.set,
@@ -1992,7 +2693,28 @@ void ForwardPass::recordInstanceStages(CommandBuffer & cmd, const CameraUniforms
 
     if (windowRaster)
     {
-        OptionalStage & stage = m_windowStage[windowStageIndex(m_runWindow)];
+        // With a triangle layer the window stop is its mesh variant (plan 3.1.2): the same outputs,
+        // plus the layer params and the opaque layer it reads.
+        OptionalStage & stage = m_runMesh != nullptr
+                                    ? m_windowMeshStage[windowStageIndex(m_runWindow)]
+                                    : m_windowStage[windowStageIndex(m_runWindow)];
+        if (m_runMesh != nullptr)
+        {
+            recordMeshLayerParams(cmd);
+        }
+        cmd.pushConstants(stage.pipeline.getLayout(), VK_SHADER_STAGE_COMPUTE_BIT,
+                          sizeof(CameraUniforms), &camera);
+        cmd.dispatchCompute(stage.pipeline.getHandle(), stage.pipeline.getLayout(), stage.set,
+                            m_tilesX, m_tilesY, 1);
+    }
+    else if (m_runMesh != nullptr)
+    {
+        // The splat stop with the triangle layer (plan 3.1.2). The params are written here, not
+        // at bind time, because keysMonotone follows the run's sort mode.
+        recordMeshLayerParams(cmd);
+
+        // A WeightedOIT layer has no fragments and runs the three-segment variant (plan 3.11.4).
+        OptionalStage & stage = m_runMesh->oit() ? m_meshRasterOitStage : m_meshRasterStage;
         cmd.pushConstants(stage.pipeline.getLayout(), VK_SHADER_STAGE_COMPUTE_BIT,
                           sizeof(CameraUniforms), &camera);
         cmd.dispatchCompute(stage.pipeline.getHandle(), stage.pipeline.getLayout(), stage.set,

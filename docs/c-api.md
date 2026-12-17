@@ -101,6 +101,7 @@ or fill a `SabercatDeviceInfo` yourself.
 | `vulkan_api_version` | The instance's API version. Must be at least 1.3. |
 | `float32_atomic_add` | Whether `shaderBufferFloat32AtomicAdd` was enabled. Needed for backward. |
 | `ray_query` | Whether ray query was enabled. Read only when `struct_size` covers the field. |
+| `reserved0` | Written as 0, never read. |
 
 The device is checked first. A failure returns `SABERCAT_ERROR_INVALID_ARGUMENT` with
 a message that names the problem. The renderer does not own the device. Destroy
@@ -143,11 +144,24 @@ callers.
 These structs carry `struct_size`: `SabercatRendererDesc`, `SabercatGaussians`,
 `SabercatGradients`, `SabercatCamera`, `SabercatDeviceInfo`,
 `SabercatBorrowedGaussians`, `SabercatGaussianStorage`, `SabercatLight`,
-`SabercatEnvironment`, `SabercatLightingSettings` and `SabercatShadowSettings`.
+`SabercatEnvironment`, `SabercatLightingSettings`, `SabercatShadowSettings`,
+`SabercatMaterial`, `SabercatTexture`, `SabercatMeshData` and
+`SabercatMeshRenderSettings`.
 
 The view structs (`SabercatBufferView`, `SabercatGaussianViews`,
 `SabercatGradientViews`, `SabercatRelightViews`) have no `struct_size`. Their
-layout is fixed.
+layout is fixed. The mesh records (`SabercatMeshPrimitive`, `SabercatMesh`,
+`SabercatMeshInstance`) have no `struct_size` either, and their arrays are
+dense.
+
+The 1.2 structs (the mesh ones) are new, so there is no older caller: a
+`struct_size` below the struct's own size is `SABERCAT_ERROR_INVALID_ARGUMENT`.
+The versioned arrays of the mesh data (materials, textures) take their stride
+from element 0's `struct_size`, as lights do.
+
+`SabercatDeviceInfo` is 56 B in 1.2, the 1.1 layout unchanged. `reserved0` at
+byte 52 is always written as 0 and never read. Mesh support is not a field: ask
+`sabercat_renderer_get_mesh_support` instead.
 
 Additive changes keep `SABERCAT_C_API_VERSION` at 1. A change that breaks
 existing callers raises it.
@@ -224,7 +238,7 @@ Most functions return `SabercatResult` (exceptions listed above).
 |---|---|
 | `sabercat_renderer_set_camera(r, cam)` | Set the `SabercatCamera` for later forward and backward calls |
 | `sabercat_renderer_set_sh_degree(r, d)` | Max SH degree evaluated, 0 to 3 |
-| `sabercat_renderer_forward(r)` | Differentiable forward pass |
+| `sabercat_renderer_forward(r)` | Differentiable forward pass over the Gaussians and the visible meshes (see [Triangle meshes](#triangle-meshes)) |
 | `sabercat_renderer_read_image(r, rgba, n)` | Copy the image to host memory. `n` must be `width * height * 4`. |
 | `sabercat_renderer_get_image_view(r, out)` | The image as a device buffer view. Needs a forward of the current scene. |
 | `sabercat_renderer_set_image_size(r, w, h)` | Change the output size. Invalidates the last forward. |
@@ -233,7 +247,9 @@ Most functions return `SabercatResult` (exceptions listed above).
 | `sabercat_renderer_read_gradients(r, out)` | Copy the gradients to host memory (`SabercatGradients`) |
 
 Backward needs a differentiable forward of the current scene with the same camera.
-It returns `SABERCAT_ERROR_INVALID_STATE` otherwise.
+It returns `SABERCAT_ERROR_INVALID_STATE` otherwise. After a forward that drew
+visible meshes, every backward function returns `SABERCAT_ERROR_UNSUPPORTED`:
+mesh frames are forward-only in 1.2.
 
 ### Depth output
 
@@ -371,6 +387,78 @@ Enum values:
 Enum-typed struct fields are `uint32_t`, because the size of an enum is the
 compiler's choice.
 
+### Triangle meshes
+
+Triangle meshes (1.2) are drawn in the same frame as the Gaussians. A mesh scene
+is a host triangle set (`SabercatMeshData`, or a `.obj`, `.gltf` or `.glb` file)
+with instances. Each instance has an object-to-world transform and a visible
+flag. Instance indices count from 0 in the order they were loaded or added.
+
+| Function | Purpose |
+|---|---|
+| `sabercat_renderer_get_mesh_support(r, &supported)` | 1 when this renderer can draw meshes, else 0 (a borrowed renderer reports 0) |
+| `sabercat_renderer_load_meshes(r, path, &first, &count)` | Load the triangles of a file and append their instances. `first` and `count` (each may be NULL) receive the new range. |
+| `sabercat_renderer_add_meshes(r, data, &first)` | Append a host scene (`SabercatMeshData`). `first` may be NULL. |
+| `sabercat_renderer_clear_meshes(r)` | Remove every instance. The splats are unchanged. |
+| `sabercat_renderer_get_mesh_instance_count(r, &count)` | The number of instances |
+| `sabercat_renderer_set_mesh_instance_transform(r, i, m)` | Set instance `i`'s object-to-world matrix: 16 floats, column-major |
+| `sabercat_renderer_set_mesh_instance_visible(r, i, flag)` | Show (nonzero) or hide (0) instance `i` |
+| `sabercat_renderer_set_mesh_render_settings(r, s)` | Set `SabercatMeshRenderSettings` |
+| `sabercat_renderer_get_mesh_render_settings(r, out)` | Read `SabercatMeshRenderSettings` |
+
+Rules:
+
+- **Device.** Load and add need `sabercat_renderer_get_mesh_support` to report 1:
+  a Sabercat-created device whose submit queue's family has graphics, with
+  dynamicRendering and fragmentStoresAndAtomics enabled. Otherwise they return
+  `SABERCAT_ERROR_UNSUPPORTED`. A renderer created with
+  `sabercat_renderer_create_borrowed` reports 0, because this struct cannot
+  declare those features. The other mesh calls work on any device.
+- **Transforms.** A matrix is column-major, the memory layout of `glm::mat4`: the
+  translation is in elements 12, 13 and 14. A NaN or infinite matrix is
+  `SABERCAT_ERROR_INVALID_ARGUMENT`. The winding flip for a mirroring transform
+  (determinant below 0) is derived from the matrix.
+- **Forward.** `sabercat_renderer_forward` renders the Gaussians and every visible
+  instance together. It is `SABERCAT_ERROR_INVALID_STATE` only without a camera,
+  or without both Gaussians and a visible instance, so a mesh alone is a scene.
+  `read_image` and `get_image_view` work for a mesh-only frame. `read_depth` and
+  `get_depth_view` return `SABERCAT_ERROR_RUNTIME` for a frame with no
+  Gaussians, because the depth output is defined for splats.
+- **Lighting.** The C forward is always differentiable, and lit meshes need the
+  C++ Viewer path. With lighting enabled and a visible mesh, forward returns
+  `SABERCAT_ERROR_RUNTIME`. Lighting for splats alone is unchanged.
+- **Backward.** Every backward function returns `SABERCAT_ERROR_UNSUPPORTED`
+  after a frame with a visible mesh. A later splat-only forward is
+  differentiable again.
+- **Host data (`SabercatMeshData`).** Every array is copied during the call.
+  - `positions`: 3 floats per vertex. Required when `vertex_count` is nonzero.
+  - `normals`: 3 floats per vertex, or NULL. With NULL, each triangle gets its face
+    normal, and each of its corners becomes its own vertex, so the shading stays
+    flat. The vertex count of the scene then grows to `index_count`.
+  - `uv0`: 2 floats per vertex, or NULL (zeros).
+  - `indices`: `uint32`, with `index_count` a multiple of 3. Each index plus its
+    primitive's `base_vertex` addresses `positions`.
+  - Primitives `{first_index, index_count, material, base_vertex}`, meshes
+    `{first_primitive, primitive_count}` and instances
+    `{transform[16], mesh, flags}`. The only defined flag is
+    `SABERCAT_MESH_INSTANCE_VISIBLE` (1). Other bits are `SABERCAT_ERROR_INVALID_ARGUMENT`.
+  - Materials are `SabercatMaterial`, the glTF core PBR subset with linear factors.
+    `alpha_mode` is `SABERCAT_ALPHA_OPAQUE`, `_MASK` or `_BLEND`. A material's
+    texture is an index into `textures`, or -1.
+  - Textures are `SabercatTexture`: 8-bit RGBA with straight alpha. `srgb` must be
+    1 (sRGB encoded, decoded on sampling). A linear texture is
+    `SABERCAT_ERROR_INVALID_ARGUMENT` in 1.2.
+- **Limits.** Above these, `SABERCAT_ERROR_INVALID_ARGUMENT`: 2^28 vertices, 2^28
+  triangles, 65535 materials, 4096 textures, a texture side of 16384 texels, a
+  texture of 2^26 texels, and 2 GiB of texel data in all.
+- **Transparency.** `transparency_mode` is `SABERCAT_MESH_TRANSPARENCY_SORTED_LISTS`
+  (0, the exact default) or `SABERCAT_MESH_TRANSPARENCY_WEIGHTED_OIT` (1, an opt-in
+  approximation for BLEND triangles, less accurate for stacked or interpenetrating
+  panes). Any other value is `SABERCAT_ERROR_INVALID_ARGUMENT`.
+- **Settings.** `SabercatMeshRenderSettings` has the defaults listed in its
+  header comment. A value out of range is `SABERCAT_ERROR_INVALID_ARGUMENT`, and the
+  current settings are kept.
+
 ## Not in the C ABI
 
 These C++ calls have no C equivalent yet. Use the C++ API for them.
@@ -381,6 +469,12 @@ These C++ calls have no C equivalent yet. Use the C++ API for them.
 - The G-buffer readback (`readGBuffer`) and the visibility layers
   (`visibilityView`, `readVisibility`)
 - Viewer controls: LOD parameters, debug views, and the up-axis flip
+- The Viewer render mode itself (`forward_viewer`, `RenderMode::Viewer`). The C
+  `forward` is always differentiable, so lit meshes are C++ only.
+- Sort settings (`setSortSettings`: the window, stochastic, hybrid and tile-ray
+  depth modes). The C forward uses the renderer's default sort.
+- Stage timings (`setStageTimingEnabled`, `lastStageTimings`,
+  `lastMeshStageTimings`) and mesh frame statistics (`meshFrameStats`)
 - Presentation to a window
 - Project files (`ProjectIO`) and layer transforms
 

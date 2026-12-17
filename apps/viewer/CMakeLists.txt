@@ -11,7 +11,14 @@ sabercat_add_app_resources(sabercat_viewer "Sabercat Viewer")
 
 # The app links the renderer library AND its own windowing library. The library
 # itself does not depend on GLFW; the app injects the windowing bits.
-target_link_libraries(sabercat_viewer PRIVATE sabercat sabercat_app_common glfw imgui)
+target_link_libraries(sabercat_viewer PRIVATE sabercat sabercat_app_common glfw imgui nlohmann_json::nlohmann_json)
+
+# The Viewer is view-only: it must not link Studio's GPU-free core (gizmo, edit commands,
+# selection). Checked at configure time, so a change to the link line fails the configure.
+get_target_property(sabercat_viewer_link_libraries sabercat_viewer LINK_LIBRARIES)
+if(sabercat_viewer_link_libraries AND "sabercat_studio_core" IN_LIST sabercat_viewer_link_libraries)
+    message(FATAL_ERROR "sabercat_viewer must not link sabercat_studio_core: the Viewer is view-only")
+endif()
 
 # bin/<Config>/, beside sabercat_c and the zlib DLL, like the libraries -- so
 # Debug and Release share a prefix and the viewer finds

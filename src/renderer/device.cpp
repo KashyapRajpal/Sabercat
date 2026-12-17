@@ -4,7 +4,9 @@
 #include "sabercat/device.h"
 
 #include <cstring>
+#include <sstream>
 #include <stdexcept>
+#include <string>
 #include <vector>
 
 #include "sabercat/logger.h"
@@ -86,11 +88,15 @@ struct SupportedFeatures
     VkPhysicalDeviceShaderAtomicFloatFeaturesEXT atomicFloat{};
     VkPhysicalDeviceAccelerationStructureFeaturesKHR accelerationStructure{};
     VkPhysicalDeviceRayQueryFeaturesKHR rayQueryFeatures{};
+    VkPhysicalDeviceFragmentShadingRateFeaturesKHR shadingRateFeatures{};
+    // Core VkPhysicalDeviceFeatures (fragmentStoresAndAtomics, samplerAnisotropy).
+    VkPhysicalDeviceFeatures core{};
     bool atomicFloatExtension = false;
     bool swapchainExtension = false;
     // Acceleration structures (and the deferred-host-operations
     // extension they depend on) and ray query.
     bool rayTracingExtensions = false;
+    bool shadingRateExtension = false;
 
     explicit SupportedFeatures(VkPhysicalDevice physicalDevice)
     {
@@ -103,6 +109,8 @@ struct SupportedFeatures
             && deviceExtensionAvailable(physicalDevice,
                                         VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME)
             && deviceExtensionAvailable(physicalDevice, VK_KHR_RAY_QUERY_EXTENSION_NAME);
+        shadingRateExtension =
+            deviceExtensionAvailable(physicalDevice, VK_KHR_FRAGMENT_SHADING_RATE_EXTENSION_NAME);
 
         vulkan11.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES;
         vulkan12.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
@@ -111,6 +119,8 @@ struct SupportedFeatures
         accelerationStructure.sType =
             VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR;
         rayQueryFeatures.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR;
+        shadingRateFeatures.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADING_RATE_FEATURES_KHR;
         vulkan11.pNext = &vulkan12;
         vulkan12.pNext = &vulkan13;
         // An extension's feature struct may only be chained when it exists.
@@ -129,15 +139,21 @@ struct SupportedFeatures
             append(&accelerationStructure);
             append(&rayQueryFeatures);
         }
+        if (shadingRateExtension)
+        {
+            append(&shadingRateFeatures);
+        }
 
         VkPhysicalDeviceFeatures2 features2{};
         features2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
         features2.pNext = &vulkan11;
         vkGetPhysicalDeviceFeatures2(physicalDevice, &features2);
+        core = features2.features;
         vulkan13.pNext = nullptr;
         atomicFloat.pNext = nullptr;
         accelerationStructure.pNext = nullptr;
         rayQueryFeatures.pNext = nullptr;
+        shadingRateFeatures.pNext = nullptr;
     }
 
     bool atomicAdd() const
@@ -149,6 +165,16 @@ struct SupportedFeatures
     {
         return rayTracingExtensions && accelerationStructure.accelerationStructure
                && rayQueryFeatures.rayQuery && vulkan12.bufferDeviceAddress;
+    }
+
+    bool fragmentShadingRate() const
+    {
+        return shadingRateExtension && shadingRateFeatures.attachmentFragmentShadingRate;
+    }
+
+    bool sampledImageNonUniformIndexing() const
+    {
+        return vulkan12.runtimeDescriptorArray && vulkan12.shaderSampledImageArrayNonUniformIndexing;
     }
 };
 
@@ -213,6 +239,7 @@ DeviceRequirements::DeviceRequirements(VkPhysicalDevice physicalDevice, const Op
     m_accelerationStructure.sType =
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR;
     m_rayQuery.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR;
+    m_shadingRate.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADING_RATE_FEATURES_KHR;
     m_features2.pNext = &m_vulkan11;
     m_vulkan11.pNext = &m_vulkan12;
     m_vulkan12.pNext = &m_vulkan13;
@@ -286,6 +313,61 @@ DeviceRequirements::DeviceRequirements(VkPhysicalDevice physicalDevice, const Op
             m_deviceExtensions.push_back(VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME);
             m_deviceExtensions.push_back(VK_KHR_RAY_QUERY_EXTENSION_NAME);
             m_enabled.rayQuery = true;
+        }
+    }
+
+    // Mesh rendering. dynamicRendering and fragmentStoresAndAtomics are the
+    // hard pair; the rest are optional. With Need::None nothing here runs, so
+    // the chain and extensions are exactly what they were before this option.
+    if (options.meshes != Need::None)
+    {
+        std::string missing;
+        const auto noteMissing = [&missing](bool has, const char * name)
+        {
+            if (!has)
+            {
+                missing += missing.empty() ? name : std::string(" and ") + name;
+            }
+        };
+        noteMissing(supported.vulkan13.dynamicRendering, "dynamicRendering");
+        noteMissing(supported.core.fragmentStoresAndAtomics, "fragmentStoresAndAtomics");
+        VK_VALIDATE(missing.empty() || options.meshes != Need::Required,
+                    "Sabercat device requirements: mesh rendering needs " + missing
+                        + ", which this GPU lacks");
+
+        if (supported.vulkan13.dynamicRendering)
+        {
+            m_vulkan13.dynamicRendering = VK_TRUE;
+            m_enabled.dynamicRendering = true;
+        }
+        if (supported.core.fragmentStoresAndAtomics)
+        {
+            m_features2.features.fragmentStoresAndAtomics = VK_TRUE;
+            m_enabled.fragmentStoresAndAtomics = true;
+        }
+        if (supported.core.samplerAnisotropy)
+        {
+            m_features2.features.samplerAnisotropy = VK_TRUE;
+            m_enabled.samplerAnisotropy = true;
+        }
+        if (supported.core.independentBlend)
+        {
+            m_features2.features.independentBlend = VK_TRUE;
+            m_enabled.independentBlend = true;
+        }
+        if (supported.fragmentShadingRate())
+        {
+            // Only the attachment bit: primitive and pipeline rates stay off.
+            m_shadingRate.attachmentFragmentShadingRate = VK_TRUE;
+            append(&m_shadingRate);
+            m_deviceExtensions.push_back(VK_KHR_FRAGMENT_SHADING_RATE_EXTENSION_NAME);
+            m_enabled.fragmentShadingRate = true;
+        }
+        if (supported.sampledImageNonUniformIndexing())
+        {
+            m_vulkan12.runtimeDescriptorArray = VK_TRUE;
+            m_vulkan12.shaderSampledImageArrayNonUniformIndexing = VK_TRUE;
+            m_enabled.sampledImageNonUniformIndexing = true;
         }
     }
 
@@ -387,6 +469,25 @@ void validateBorrowedContext(const VulkanContext & context, const EnabledDeviceF
         require(vkGetDeviceProcAddr(context.device, "vkCreateDeferredOperationKHR") != nullptr,
                 "rayQuery declared enabled, but VK_KHR_deferred_host_operations is not enabled on "
                 "the device (vkGetDeviceProcAddr(vkCreateDeferredOperationKHR) is null)");
+    }
+    require(!enabled.fragmentStoresAndAtomics || supported.core.fragmentStoresAndAtomics,
+            "fragmentStoresAndAtomics declared enabled, but the GPU does not support it");
+    require(!enabled.samplerAnisotropy || supported.core.samplerAnisotropy,
+            "samplerAnisotropy declared enabled, but the GPU does not support it");
+    require(!enabled.independentBlend || supported.core.independentBlend,
+            "independentBlend declared enabled, but the GPU does not support it");
+    require(!enabled.sampledImageNonUniformIndexing || supported.sampledImageNonUniformIndexing(),
+            "sampledImageNonUniformIndexing declared enabled, but the GPU does not support "
+            "runtimeDescriptorArray and shaderSampledImageArrayNonUniformIndexing");
+    if (enabled.fragmentShadingRate)
+    {
+        require(supported.fragmentShadingRate(),
+                "fragmentShadingRate declared enabled, but the GPU does not support "
+                "VK_KHR_fragment_shading_rate with attachmentFragmentShadingRate");
+        // The extension's device command can be confirmed, as for swapchain and ray query.
+        require(vkGetDeviceProcAddr(context.device, "vkCmdSetFragmentShadingRateKHR") != nullptr,
+                "fragmentShadingRate declared enabled, but VK_KHR_fragment_shading_rate is not "
+                "enabled on the device (vkGetDeviceProcAddr(vkCmdSetFragmentShadingRateKHR) is null)");
     }
 }
 
@@ -529,9 +630,28 @@ void Device::queryFeatures()
     VkPhysicalDeviceSubgroupProperties subgroupProps{};
     subgroupProps.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES;
 
+    // Depth resolve modes are core in 1.2, so this struct is always present on
+    // a 1.3 device (capability report only).
+    VkPhysicalDeviceDepthStencilResolveProperties depthResolveProps{};
+    depthResolveProps.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_STENCIL_RESOLVE_PROPERTIES;
+    depthResolveProps.pNext = &subgroupProps;
+
+    // Shading-rate properties exist only with VK_KHR_fragment_shading_rate, and
+    // a driver that lacks the extension may reject the struct, so it is chained
+    // only when the extension is listed.
+    const bool hasFragmentShadingRateExtension = deviceExtensionAvailable(
+        m_context.physicalDevice, VK_KHR_FRAGMENT_SHADING_RATE_EXTENSION_NAME);
+    VkPhysicalDeviceFragmentShadingRatePropertiesKHR shadingRateProps{};
+    shadingRateProps.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADING_RATE_PROPERTIES_KHR;
+    shadingRateProps.pNext = &depthResolveProps;
+
     VkPhysicalDeviceProperties2 props2{};
     props2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
-    props2.pNext = &subgroupProps;
+    props2.pNext = &depthResolveProps;
+    if (hasFragmentShadingRateExtension)
+    {
+        props2.pNext = &shadingRateProps;
+    }
     vkGetPhysicalDeviceProperties2(m_context.physicalDevice, &props2);
 
     m_features.subgroupSize = subgroupProps.subgroupSize;
@@ -569,9 +689,26 @@ void Device::queryFeatures()
     float16Int8Features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES;
     float16Int8Features.pNext = &storage16Features;
 
+    // Vulkan 1.2 features for the capability report (descriptor indexing).
+    // Core in 1.2, so chained unconditionally; the Vulkan 1.2 aggregate does
+    // not clash with the individual 1.2 structs above, which have their own sType.
+    VkPhysicalDeviceVulkan12Features vulkan12Features{};
+    vulkan12Features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
+
+    // Shading-rate features exist only with the extension (see the properties
+    // chain above), so this struct is chained only when it is listed.
+    VkPhysicalDeviceFragmentShadingRateFeaturesKHR shadingRateFeatures{};
+    shadingRateFeatures.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADING_RATE_FEATURES_KHR;
+    shadingRateFeatures.pNext = &float16Int8Features;
+    vulkan12Features.pNext = &float16Int8Features;
+    if (hasFragmentShadingRateExtension)
+    {
+        vulkan12Features.pNext = &shadingRateFeatures;
+    }
+
     VkPhysicalDeviceFeatures2 features2{};
     features2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
-    features2.pNext = &float16Int8Features;
+    features2.pNext = &vulkan12Features;
     vkGetPhysicalDeviceFeatures2(m_context.physicalDevice, &features2);
 
     m_features.shaderBufferFloat32AtomicAdd =
@@ -587,6 +724,75 @@ void Device::queryFeatures()
     // Support only; createLogicalDevice()/adopt() replace it with what is
     // actually enabled/declared.
     m_features.rayQuery = SupportedFeatures(m_context.physicalDevice).rayQuery();
+
+    // Capability report: support only, never enabled here. Reads what the
+    // device reports, so initialize() and adopt() agree on these fields.
+    const VkPhysicalDeviceLimits & limits = props2.properties.limits;
+    m_features.fragmentShadingRate = hasFragmentShadingRateExtension
+                                     && shadingRateFeatures.attachmentFragmentShadingRate;
+    // Texel sizes only mean something with the feature, so they stay zero
+    // without it.
+    if (m_features.fragmentShadingRate)
+    {
+        const VkExtent2D & texel = shadingRateProps.minFragmentShadingRateAttachmentTexelSize;
+        m_features.shadingRateTexelWidth = texel.width;
+        m_features.shadingRateTexelHeight = texel.height;
+    }
+
+    // Largest sample count set in both the color and depth limits. Each
+    // VkSampleCountFlagBits value equals its count, so the highest shared bit
+    // is the largest shared count.
+    const uint32_t sharedSampleCounts = limits.framebufferColorSampleCounts
+                                        & limits.framebufferDepthSampleCounts;
+    for (uint32_t bit = 1; bit != 0 && bit <= sharedSampleCounts; bit <<= 1)
+    {
+        if ((sharedSampleCounts & bit) != 0)
+        {
+            m_features.maxMsaaSamples = bit;
+        }
+    }
+    m_features.maxComputeSharedMemory = limits.maxComputeSharedMemorySize;
+    m_features.depthResolveMax =
+        (depthResolveProps.supportedDepthResolveModes & VK_RESOLVE_MODE_MAX_BIT) != 0;
+    m_features.sampledImageNonUniformIndexing =
+        vulkan12Features.runtimeDescriptorArray
+        && vulkan12Features.shaderSampledImageArrayNonUniformIndexing;
+    m_features.fragmentStoresAndAtomics = features2.features.fragmentStoresAndAtomics;
+    m_features.samplerAnisotropy = features2.features.samplerAnisotropy;
+    m_features.independentBlend = features2.features.independentBlend;
+
+    // The submit family is the compute family. Under adopt() the queues are
+    // already set, and submitQueueFamily() says which family they belong to.
+    // Otherwise (initialize(), before createLogicalDevice()) take the first
+    // compute family, which is how createLogicalDevice() selects it.
+    const std::vector<VkQueueFamilyProperties> families = queueFamilies(m_context.physicalDevice);
+    uint32_t submitFamily = UINT32_MAX;
+    if (m_context.computeQueue != VK_NULL_HANDLE)
+    {
+        submitFamily = m_context.computeFamily;
+    }
+    else if (m_context.graphicsQueue != VK_NULL_HANDLE)
+    {
+        submitFamily = m_context.graphicsFamily;
+    }
+    else
+    {
+        for (uint32_t i = 0; i < families.size(); ++i)
+        {
+            if ((families[i].queueFlags & VK_QUEUE_COMPUTE_BIT) != 0)
+            {
+                submitFamily = i;
+                break;
+            }
+        }
+    }
+    m_submitQueueSupportsGraphics =
+        submitFamily < families.size()
+        && (families[submitFamily].queueFlags & VK_QUEUE_GRAPHICS_BIT) != 0;
+    m_features.graphicsOnSubmitQueue = m_submitQueueSupportsGraphics;
+    m_features.meshRendering = m_submitQueueSupportsGraphics
+                               && m_features.fragmentStoresAndAtomics
+                               && m_features.dynamicRendering;
 
     // Cooperative matrix/vector: detect extension presence only. Not enabled,
     // not used by the core rasterizer -- reserved for a future neural module.
@@ -691,11 +897,14 @@ void Device::createLogicalDevice(bool enableValidation)
     // surface extension: VK_KHR_swapchain requires VK_KHR_surface, and
     // headless callers pass no instance extensions. Ray tracing is
     // IfSupported like training: only GaussianAccelerationStructure needs it.
+    // Mesh rendering is IfSupported as well, so a headless device can draw
+    // triangles too (dynamicRendering is enabled for it even without presentation).
     DeviceRequirements requirements(
         m_context.physicalDevice,
         {DeviceRequirements::Need::IfSupported,
          m_surfaceExtensionEnabled ? DeviceRequirements::Need::IfSupported
                                    : DeviceRequirements::Need::None,
+         DeviceRequirements::Need::IfSupported,
          DeviceRequirements::Need::IfSupported});
     const EnabledDeviceFeatures enabled = requirements.enabled();
     if (m_surfaceExtensionEnabled && !enabled.swapchain)
@@ -706,6 +915,7 @@ void Device::createLogicalDevice(bool enableValidation)
     m_features.shaderBufferFloat32AtomicAdd = enabled.shaderBufferFloat32AtomicAdd;
     m_features.dynamicRendering = enabled.dynamicRendering;
     m_features.rayQuery = enabled.rayQuery;
+    reportEnabledFeatures(enabled);
     // bufferDeviceAddress keeps queryFeatures()'s support value: the
     // requirements chain enables BDA whenever it is supported (a perf extra,
     // and part of rayTracing), so here support == enabled.
@@ -741,6 +951,58 @@ void Device::createLogicalDevice(bool enableValidation)
 
     Logger::info(std::string("  dedicated compute queue: ")
                  + (m_features.hasDedicatedComputeQueue ? "yes" : "no (shared, index 0)"));
+}
+
+// Replaces the queryFeatures() support values of the bits DeviceRequirements
+// can enable with what is enabled (created) or declared (adopted), so the
+// report never claims a feature the device does not have.
+void Device::reportEnabledFeatures(const EnabledDeviceFeatures & enabled)
+{
+    m_features.fragmentStoresAndAtomics = enabled.fragmentStoresAndAtomics;
+    m_features.samplerAnisotropy = enabled.samplerAnisotropy;
+    m_features.independentBlend = enabled.independentBlend;
+    m_features.sampledImageNonUniformIndexing = enabled.sampledImageNonUniformIndexing;
+    m_features.fragmentShadingRate = enabled.fragmentShadingRate;
+    // The texel size describes the shading-rate attachment, so it is reported
+    // only while that attachment can be used.
+    if (!m_features.fragmentShadingRate)
+    {
+        m_features.shadingRateTexelWidth = 0;
+        m_features.shadingRateTexelHeight = 0;
+    }
+    m_features.meshRendering = m_submitQueueSupportsGraphics && enabled.fragmentStoresAndAtomics
+                               && enabled.dynamicRendering;
+}
+
+void Device::requireMeshRendering() const
+{
+    if (!m_submitQueueSupportsGraphics)
+    {
+        const std::vector<VkQueueFamilyProperties> families = queueFamilies(m_context.physicalDevice);
+        const uint32_t family = submitQueueFamily();
+        std::ostringstream flags;
+        flags << "0x" << std::hex
+              << (family < families.size() ? families[family].queueFlags : VkQueueFlags{0});
+        throw std::runtime_error("mesh rendering needs a submit queue whose family supports graphics: "
+                                 "submit queue family "
+                                 + std::to_string(family) + " has queue flags " + flags.str()
+                                 + " without VK_QUEUE_GRAPHICS_BIT (0x1)");
+    }
+    if (!m_enabled.dynamicRendering || !m_enabled.fragmentStoresAndAtomics)
+    {
+        std::string missing;
+        if (!m_enabled.dynamicRendering)
+        {
+            missing += "dynamicRendering";
+        }
+        if (!m_enabled.fragmentStoresAndAtomics)
+        {
+            missing += missing.empty() ? "fragmentStoresAndAtomics" : " and fragmentStoresAndAtomics";
+        }
+        throw std::runtime_error("mesh rendering needs " + missing
+                                 + " enabled on the device (not created with DeviceRequirements::Options::meshes, "
+                                   "or not declared in EnabledDeviceFeatures)");
+    }
 }
 
 void Device::createAllocator()
@@ -798,6 +1060,7 @@ void Device::adopt(const VulkanContext & context, const EnabledDeviceFeatures & 
     m_features.hasDedicatedComputeQueue =
         m_context.computeQueue != VK_NULL_HANDLE && m_context.computeQueue != m_context.graphicsQueue;
     m_enabled = enabled;
+    reportEnabledFeatures(enabled);
 
     // The allocator and transfer pool are Sabercat-owned even over a
     // borrowed device (docs/library.md: the allocator is not part of the shared

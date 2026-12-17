@@ -8,6 +8,7 @@
 #include "sabercat/logger.h"
 #include "sabercat/vk_check.h"
 
+#include <algorithm>
 #include <cstring>
 #include <vector>
 
@@ -135,6 +136,76 @@ bool parseDebugViewKey(const char * key, DebugView & view)
 void checkVkResult(VkResult result)
 {
     VK_VALIDATE(result == VK_SUCCESS, "Dear ImGui Vulkan backend call failed");
+}
+
+SceneBounds unionBounds(const SceneBounds & a, const SceneBounds & b)
+{
+    if (!a.valid)
+    {
+        return b;
+    }
+    if (!b.valid)
+    {
+        return a;
+    }
+    SceneBounds out;
+    out.valid = true;
+    out.min = glm::min(a.min, b.min);
+    out.max = glm::max(a.max, b.max);
+    // The smallest sphere that holds both focus spheres.
+    const glm::vec3 delta = b.focusCenter - a.focusCenter;
+    const float distance = glm::length(delta);
+    if (distance + b.focusRadius <= a.focusRadius)
+    {
+        out.focusCenter = a.focusCenter;
+        out.focusRadius = a.focusRadius;
+    }
+    else if (distance + a.focusRadius <= b.focusRadius)
+    {
+        out.focusCenter = b.focusCenter;
+        out.focusRadius = b.focusRadius;
+    }
+    else if (distance > 0.0f)
+    {
+        out.focusRadius = 0.5f * (distance + a.focusRadius + b.focusRadius);
+        out.focusCenter = a.focusCenter + delta * ((out.focusRadius - a.focusRadius) / distance);
+    }
+    else
+    {
+        out.focusCenter = a.focusCenter;
+        out.focusRadius = std::max(a.focusRadius, b.focusRadius);
+    }
+    return out;
+}
+
+uint32_t defaultMsaaSamples(bool lighting, uint32_t maxSamples)
+{
+    const uint32_t wanted = lighting ? 2u : 4u;
+    uint32_t chosen = 1u;
+    for (const uint32_t samples : {2u, 4u, 8u})
+    {
+        if (samples <= wanted && samples <= maxSamples)
+        {
+            chosen = samples;
+        }
+    }
+    return chosen;
+}
+
+DebugFrameFacts debugFrameFacts(const Renderer & renderer, bool visibleMeshes)
+{
+    DebugFrameFacts facts;
+    facts.sort = renderer.sortSettings().mode;
+    facts.transparency = renderer.meshRenderSettings().transparencyMode;
+    facts.hasSplats = renderer.gaussianCount() > 0;
+    facts.visibleMeshes = visibleMeshes;
+    facts.visibleTransparentMeshes = renderer.hasVisibleTransparentMeshes();
+    return facts;
+}
+
+bool debugViewAvailable(const Renderer & renderer, DebugView view, bool visibleMeshes)
+{
+    return debugViewAvailableFor(debugFrameFacts(renderer, visibleMeshes), view);
 }
 
 } // namespace sabercat::app

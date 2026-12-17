@@ -300,15 +300,21 @@ roll the camera.
 
 ## 4. Project file format
 
-S1 writes this layout, as implemented in `src/renderer/project.cpp`. A
-`.sabercat` project is a ZIP that stores its entries without compression, so
-float data is not recompressed:
+This layout is written by `src/renderer/project.cpp` as format version 2, which
+1.2.0 writes. Format version 1 (1.1.0, S1) has the same splat layers and no mesh
+layers. Version 1 files are still read. A `.sabercat` project is a ZIP that stores
+its entries without compression, so float data is not recompressed:
 
 ```
 project.json            format, formatVersion, savedWith, layers, app
-layers/<id>/            one sabercat.cloud-v1 directory per layer (the exchange format)
-layers/<id>/relight/    relight streams, schema sabercat.relight-v1, when the layer has any
+layers/<id>/            one sabercat.cloud-v1 directory per splat layer (the exchange format)
+layers/<id>/relight/    relight streams, schema sabercat.relight-v1, when the splat layer has any
 ```
+
+Mesh layers, built in 1.2.0, have no directory. Their record in `project.json`
+refers to the source file (`.obj`, `.gltf` or `.glb`) by path, and holds the
+placement and the per-instance edits. The triangles are read from the file when
+the project loads.
 
 Planned, not written in S1:
 
@@ -317,10 +323,13 @@ sources/                input photos and capture metadata, copied in
 thumbnails/project.png  preview image
 ```
 
-- `project.json` records, as S1 writes it:
+- `project.json` records:
   - `format`, `formatVersion` and `savedWith` (the Sabercat version);
-  - per layer: id, name, transform (translation, rotation, scale), and the
+  - per splat layer: id, name, transform (translation, rotation, scale), and the
     visible, locked and antialiased flags;
+  - per mesh layer: id, name, the visible and locked flags, `kind` (`mesh`),
+    placement (translation, rotation, and a scale per axis), `source` (the path,
+    the file's size and its instance count) and the optional `instances` edits;
   - `app`: Studio's camera, SH degree, debug view and Relight settings.
 - Planned, not written in S1: lights and environment; camera bookmarks,
   including a photo camera; training configuration; provenance beyond

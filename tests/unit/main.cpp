@@ -16,7 +16,12 @@ void testAppState(Context & ctx);
 void testLayerModel(Context & ctx);
 void testEditHistory(Context & ctx);
 void testEditMath(Context & ctx);
+void testMeshPlacement(Context & ctx);
+void testTransformFields(Context & ctx);
+void testGizmo(Context & ctx);
+void testGizmoTargets(Context & ctx);
 void testAppPolicy(Context & ctx);
+void testDebugGate(Context & ctx);
 void testSystemInfo(Context & ctx);
 void testFileDialog(Context & ctx);
 void testFileAssociation(Context & ctx);
@@ -55,7 +60,12 @@ int main()
         {"layer model", sabercat::unit::testLayerModel},
         {"edit history", sabercat::unit::testEditHistory},
         {"edit math", sabercat::unit::testEditMath},
+        {"mesh layer placement", sabercat::unit::testMeshPlacement},
+        {"transform fields", sabercat::unit::testTransformFields},
+        {"gizmo core", sabercat::unit::testGizmo},
+        {"gizmo targets", sabercat::unit::testGizmoTargets},
         {"app policy, scene scan", sabercat::unit::testAppPolicy},
+        {"debug view gate", sabercat::unit::testDebugGate},
         {"system info, session logs, log mirror", sabercat::unit::testSystemInfo},
         {"file dialog helpers", sabercat::unit::testFileDialog},
         {"file association", sabercat::unit::testFileAssociation},

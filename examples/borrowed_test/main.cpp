@@ -605,6 +605,32 @@ int main()
             check(enabled.apiVersion == kRequiredVulkanApiVersion
                       && enabled.shaderBufferFloat32AtomicAdd && !enabled.swapchain,
                   "DeviceRequirements: training enabled, no presentation, Vulkan 1.3");
+            // This device asks for no mesh features, so none of the mesh bits is declared.
+            check(!enabled.fragmentStoresAndAtomics && !enabled.fragmentShadingRate
+                      && !enabled.sampledImageNonUniformIndexing && !enabled.samplerAnisotropy
+                      && !enabled.independentBlend,
+                  "meshes None: the mesh bits are not declared on the borrowed device");
+            check(sizeof(EnabledDeviceFeatures) == 16, "EnabledDeviceFeatures must be 16 bytes");
+            // Meshes IfSupported: independentBlend is declared exactly when the GPU has it, and the
+            // chain carries it. Declaring it on a GPU that has it is accepted, so no rejection here.
+            DeviceRequirements meshes(app->gpu, DeviceRequirements::Options{
+                                                    DeviceRequirements::Need::None,
+                                                    DeviceRequirements::Need::None,
+                                                    DeviceRequirements::Need::None,
+                                                    DeviceRequirements::Need::IfSupported});
+            VkPhysicalDeviceFeatures core{};
+            vkGetPhysicalDeviceFeatures(app->gpu, &core);
+            const EnabledDeviceFeatures withMeshes = meshes.enabled();
+            check(withMeshes.independentBlend == (core.independentBlend == VK_TRUE)
+                      && !withMeshes.reserved0 && !withMeshes.reserved1 && !withMeshes.reserved2,
+                  "meshes IfSupported declares independentBlend exactly when the GPU supports it");
+            const auto * chain = static_cast<const VkPhysicalDeviceFeatures2 *>(meshes.featureChain());
+            check(chain->features.independentBlend == (core.independentBlend == VK_TRUE),
+                  "meshes IfSupported sets independentBlend in the chain exactly when supported");
+            if (core.independentBlend == VK_TRUE)
+            {
+                std::printf("[SKIP] independentBlend adopt rejection: device supports independentBlend\n");
+            }
         }
         Renderer b(kWidth, kHeight);
         b.initializeBorrowed(app->context(), app->requirements->enabled(), SHADER_DIR);
@@ -872,6 +898,11 @@ int main()
             e = enabled;
             e.swapchain = true;
             rejects(good, e, "no graphics queue", "a swapchain without a graphics queue");
+            // This device never enabled VK_KHR_fragment_shading_rate, so declaring it is a lie.
+            EnabledDeviceFeatures shading = enabled;
+            shading.fragmentShadingRate = true;
+            rejects(good, shading, "vkCmdSetFragmentShadingRateKHR",
+                    "a declared fragment shading rate the device has no extension for");
             c = good;
             if (app->families[app->family].queueFlags & VK_QUEUE_GRAPHICS_BIT)
             {

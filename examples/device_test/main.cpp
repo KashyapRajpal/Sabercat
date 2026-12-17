@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <cstring>
 #include <exception>
+#include <functional>
 #include <iostream>
 #include <random>
 #include <stdexcept>
@@ -63,6 +64,9 @@ struct GpuSupport
     VkPhysicalDeviceShaderAtomicFloatFeaturesEXT atomicFloat{};
     VkPhysicalDeviceAccelerationStructureFeaturesKHR accel{};
     VkPhysicalDeviceRayQueryFeaturesKHR rayQuery{};
+    VkPhysicalDeviceFragmentShadingRateFeaturesKHR shadingRate{};
+    bool shadingRateExtension = false;
+    VkPhysicalDeviceFeatures core{};
     VkPhysicalDeviceProperties properties{};
 };
 
@@ -82,16 +86,76 @@ GpuSupport querySupport(VkPhysicalDevice gpu)
     s.atomicFloat.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_ATOMIC_FLOAT_FEATURES_EXT;
     s.accel.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR;
     s.rayQuery.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR;
+    s.shadingRate.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADING_RATE_FEATURES_KHR;
+    s.shadingRateExtension =
+        deviceExtensionAvailable(gpu, VK_KHR_FRAGMENT_SHADING_RATE_EXTENSION_NAME);
     s.v11.pNext = &s.v12;
     s.v12.pNext = &s.v13;
     s.v13.pNext = &s.atomicFloat;
     s.atomicFloat.pNext = &s.accel;
     s.accel.pNext = &s.rayQuery;
+    s.rayQuery.pNext = s.shadingRateExtension ? &s.shadingRate : nullptr;
     VkPhysicalDeviceFeatures2 features2{};
     features2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
     features2.pNext = &s.v11;
     vkGetPhysicalDeviceFeatures2(gpu, &features2);
+    s.core = features2.features;
     return s;
+}
+
+// Runs fn. Returns true if it threw, with the exception's message in `what`.
+bool throwsMessage(const std::function<void()> & fn, std::string & what)
+{
+    try
+    {
+        fn();
+    }
+    catch (const std::exception & e)
+    {
+        what = e.what();
+        return true;
+    }
+    return false;
+}
+
+// A second logical device on one queue family, with the features `req` asks
+// for. The caller destroys it with vkDestroyDevice after every Device that
+// adopted it has shut down.
+VkDevice createDeviceOnFamily(VkPhysicalDevice gpu, uint32_t family, DeviceRequirements & req,
+                              VkQueue & queue)
+{
+    const float priority = 1.0f;
+    VkDeviceQueueCreateInfo qci{};
+    qci.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
+    qci.queueFamilyIndex = family;
+    qci.queueCount = 1;
+    qci.pQueuePriorities = &priority;
+    VkDeviceCreateInfo dci{};
+    dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
+    dci.pNext = req.featureChain();
+    dci.queueCreateInfoCount = 1;
+    dci.pQueueCreateInfos = &qci;
+    dci.enabledExtensionCount = static_cast<uint32_t>(req.deviceExtensions().size());
+    dci.ppEnabledExtensionNames = req.deviceExtensions().data();
+    VkDevice device = VK_NULL_HANDLE;
+    if (vkCreateDevice(gpu, &dci, nullptr, &device) != VK_SUCCESS)
+    {
+        throw std::runtime_error("vkCreateDevice for the test device failed");
+    }
+    vkGetDeviceQueue(device, family, 0, &queue);
+    return device;
+}
+
+// The context a borrower sees for a one-queue device created by the test.
+VulkanContext contextOnFamily(const Device & owner, VkDevice device, VkQueue queue, uint32_t family)
+{
+    VulkanContext c;
+    c.instance = owner.instance();
+    c.physicalDevice = owner.physicalDevice();
+    c.device = device;
+    c.computeQueue = queue;
+    c.computeFamily = family;
+    return c;
 }
 
 bool hasBit(VkQueueFlags flags, VkQueueFlags bit)
@@ -157,10 +221,39 @@ void testDeviceState(Device & device)
           "uniform+storage 16-bit != GPU support");
     check(f.bufferDeviceAddress == (s.v12.bufferDeviceAddress == VK_TRUE),
           "bufferDeviceAddress != GPU support");
-    // Presentation is only requested with a surface extension, so a headless
-    // device reports dynamicRendering as NOT enabled even on a GPU that has it.
+    // Model A asks for mesh rendering IfSupported, so a headless device still
+    // enables dynamicRendering on a GPU that has it.
     check(f.dynamicRendering == device.enabledFeatures().dynamicRendering,
           "dynamicRendering must report the enabled declaration");
+    check(device.enabledFeatures().dynamicRendering == (s.v13.dynamicRendering == VK_TRUE),
+          "model A headless must enable dynamicRendering exactly when the GPU has it");
+    // The mesh-path bits: model A enables each one the GPU supports.
+    check(f.fragmentStoresAndAtomics == (s.core.fragmentStoresAndAtomics == VK_TRUE)
+              && device.enabledFeatures().fragmentStoresAndAtomics == f.fragmentStoresAndAtomics,
+          "fragmentStoresAndAtomics must match the GPU and the enabled declaration");
+    check(f.samplerAnisotropy == (s.core.samplerAnisotropy == VK_TRUE)
+              && device.enabledFeatures().samplerAnisotropy == f.samplerAnisotropy,
+          "samplerAnisotropy must match the GPU and the enabled declaration");
+    check(f.independentBlend == (s.core.independentBlend == VK_TRUE)
+              && device.enabledFeatures().independentBlend == f.independentBlend,
+          "independentBlend must match the GPU and the enabled declaration");
+    const bool nonUniformSupported = s.v12.runtimeDescriptorArray == VK_TRUE
+                                     && s.v12.shaderSampledImageArrayNonUniformIndexing == VK_TRUE;
+    check(f.sampledImageNonUniformIndexing == nonUniformSupported
+              && device.enabledFeatures().sampledImageNonUniformIndexing == nonUniformSupported,
+          "sampledImageNonUniformIndexing must match the GPU and the enabled declaration");
+    const bool shadingRateSupported = s.shadingRateExtension
+                                      && s.shadingRate.attachmentFragmentShadingRate == VK_TRUE;
+    check(f.fragmentShadingRate == shadingRateSupported
+              && device.enabledFeatures().fragmentShadingRate == shadingRateSupported,
+          "fragmentShadingRate must match the GPU and the enabled declaration");
+    // Mesh rendering on the local GPU: the submit family has graphics and the
+    // mesh feature bits are on.
+    check(device.meshRenderingSupported() == (f.graphicsOnSubmitQueue && f.fragmentStoresAndAtomics
+                                              && f.dynamicRendering),
+          "meshRenderingSupported must be graphicsOnSubmitQueue && fragmentStoresAndAtomics && dynamicRendering");
+    check(device.meshRenderingSupported() && device.submitQueueSupportsGraphics(),
+          "mesh rendering must be supported on the local GPU (meshes IfSupported)");
     check(!f.dynamicRendering || s.v13.dynamicRendering == VK_TRUE,
           "dynamicRendering enabled on a GPU without it");
     check(f.shaderBufferFloat32AtomicAdd == (s.atomicFloat.shaderBufferFloat32AtomicAdd == VK_TRUE),
@@ -182,6 +275,32 @@ void testDeviceState(Device & device)
               << device.computeQueueFamily() << " of " << familyCount << ", dedicated compute "
               << (f.hasDedicatedComputeQueue ? "yes" : "no") << ", rayQuery "
               << (f.rayQuery ? "yes" : "no") << "\n";
+}
+
+// Capability report: internal consistency only. The checks compare the
+// fields with each other, never with fixed numbers, so the test holds on any
+// GPU (the report's values are read by eye against the GPU's own query).
+void testCapabilityReport(const Device & device)
+{
+    const DeviceFeatures & f = device.features();
+
+    // A shading-rate texel size is non-zero exactly when the feature is reported.
+    check((f.shadingRateTexelWidth != 0) == f.fragmentShadingRate,
+          "shadingRateTexelWidth must be non-zero exactly when fragmentShadingRate is set");
+    check((f.shadingRateTexelHeight != 0) == f.fragmentShadingRate,
+          "shadingRateTexelHeight must be non-zero exactly when fragmentShadingRate is set");
+
+    // A sample count is a power of two, and every GPU offers at least 1x.
+    check(f.maxMsaaSamples >= 1 && (f.maxMsaaSamples & (f.maxMsaaSamples - 1)) == 0,
+          "maxMsaaSamples must be a power of two, at least 1");
+    // 16 KiB is the Vulkan minimum for maxComputeSharedMemorySize.
+    check(f.maxComputeSharedMemory >= 16384,
+          "maxComputeSharedMemory " + std::to_string(f.maxComputeSharedMemory)
+              + " is below the Vulkan minimum of 16384");
+
+    // Mesh rendering runs on the submit queue and needs fragment stores/atomics.
+    check(!f.meshRendering || (f.graphicsOnSubmitQueue && f.fragmentStoresAndAtomics),
+          "meshRendering requires graphicsOnSubmitQueue and fragmentStoresAndAtomics");
 }
 
 // Buffer transfers at edge sizes, then a large random buffer.
@@ -319,11 +438,30 @@ void testRequirements(Device & device)
 {
     const VkPhysicalDevice gpu = device.physicalDevice();
 
+    // The public struct is 16 B: the 12 B struct plus independentBlend and three reserved bools.
+    check(sizeof(EnabledDeviceFeatures) == 16, "EnabledDeviceFeatures must be 16 bytes");
+
     DeviceRequirements all(gpu, {DeviceRequirements::Need::IfSupported,
+                                 DeviceRequirements::Need::IfSupported,
                                  DeviceRequirements::Need::IfSupported,
                                  DeviceRequirements::Need::IfSupported});
     const EnabledDeviceFeatures e = all.enabled();
     check(e.apiVersion == kRequiredVulkanApiVersion, "requirements apiVersion must be 1.3");
+    // Meshes IfSupported on this GPU: the mesh bits are enabled exactly as the device reports them.
+    check(e.dynamicRendering && e.fragmentStoresAndAtomics && e.samplerAnisotropy
+              && e.independentBlend && e.fragmentShadingRate && e.sampledImageNonUniformIndexing,
+          "meshes IfSupported must enable every mesh bit on this GPU");
+    check(!e.reserved0 && !e.reserved1 && !e.reserved2,
+          "the reserved EnabledDeviceFeatures bits must stay false");
+    const auto * allFeatures = static_cast<const VkPhysicalDeviceFeatures2 *>(all.featureChain());
+    check(allFeatures->features.independentBlend == VK_TRUE,
+          "meshes IfSupported must set independentBlend in the core feature chain");
+    bool shadingExtensionRequested = false;
+    for (const char * ext : all.deviceExtensions())
+    {
+        shadingExtensionRequested |= std::strcmp(ext, VK_KHR_FRAGMENT_SHADING_RATE_EXTENSION_NAME) == 0;
+    }
+    check(shadingExtensionRequested, "meshes IfSupported must request VK_KHR_fragment_shading_rate");
     check(e.shaderBufferFloat32AtomicAdd == device.features().shaderBufferFloat32AtomicAdd,
           "requirements must enable the atomic float exactly as Device does");
     check(e.rayQuery == device.features().rayQuery,
@@ -342,7 +480,33 @@ void testRequirements(Device & device)
     const EnabledDeviceFeatures n = none.enabled();
     check(!n.shaderBufferFloat32AtomicAdd && !n.rayQuery && !n.swapchain && !n.dynamicRendering,
           "Need::None must enable nothing");
+    check(!n.fragmentStoresAndAtomics && !n.fragmentShadingRate && !n.sampledImageNonUniformIndexing
+              && !n.samplerAnisotropy && !n.independentBlend,
+          "meshes None must enable none of the mesh bits");
     check(none.deviceExtensions().empty(), "Need::None must request no device extensions");
+    // With meshes None the chain carries no core feature bits and no shading-rate struct.
+    const auto * noneFeatures = static_cast<const VkPhysicalDeviceFeatures2 *>(none.featureChain());
+    check(noneFeatures->features.fragmentStoresAndAtomics == VK_FALSE
+              && noneFeatures->features.samplerAnisotropy == VK_FALSE
+              && noneFeatures->features.independentBlend == VK_FALSE,
+          "meshes None must leave the core feature bits zero in the chain");
+
+    // Required on this GPU, where dynamicRendering and fragmentStoresAndAtomics both exist, succeeds.
+    bool requiredThrew = false;
+    try
+    {
+        DeviceRequirements required(gpu, {DeviceRequirements::Need::IfSupported,
+                                          DeviceRequirements::Need::None,
+                                          DeviceRequirements::Need::None,
+                                          DeviceRequirements::Need::Required});
+        requiredThrew = !(required.enabled().dynamicRendering
+                          && required.enabled().fragmentStoresAndAtomics);
+    }
+    catch (const std::runtime_error &)
+    {
+        requiredThrew = true;
+    }
+    check(!requiredThrew, "meshes Required must succeed on this GPU and enable the two hard bits");
 
     // Required on a GPU that is absent: the check runs before anything else.
     bool threw = false;
@@ -363,6 +527,134 @@ void testRequirements(Device & device)
               << (e.rayQuery ? "yes" : "no") << "; None enables nothing; null GPU rejected\n";
     std::cout << "[SKIP] Need::Required throwing on a missing feature: this GPU supports every "
                  "optional feature\n";
+}
+
+// Mesh rendering through adopt(): what a borrower may declare, what it reports,
+// and the named error when the submit queue cannot draw.
+void testMeshDeclarations(Device & owner)
+{
+    const VkPhysicalDevice gpu = owner.physicalDevice();
+    const uint32_t family = owner.computeQueueFamily();
+    std::string what;
+
+    // A borrower of the owner's device with meshes declared None: no mesh rendering,
+    // and the error names the missing dynamicRendering.
+    {
+        DeviceRequirements none(gpu, {DeviceRequirements::Need::None, DeviceRequirements::Need::None,
+                                      DeviceRequirements::Need::None, DeviceRequirements::Need::None});
+        Device borrower;
+        borrower.adopt(owner.context(), none.enabled());
+        check(!borrower.meshRenderingSupported(), "meshes None declared: meshRenderingSupported must be false");
+        check(borrower.submitQueueSupportsGraphics() == owner.submitQueueSupportsGraphics(),
+              "submitQueueSupportsGraphics must be the family property, whatever is declared");
+        check(throwsMessage([&] { borrower.requireMeshRendering(); }, what)
+                  && what.find("mesh rendering needs dynamicRendering") != std::string::npos,
+              "requireMeshRendering without dynamicRendering must name it");
+        check(!borrower.features().fragmentStoresAndAtomics && !borrower.features().independentBlend
+                  && !borrower.features().fragmentShadingRate
+                  && borrower.features().shadingRateTexelWidth == 0,
+              "undeclared mesh bits must be reported false, with no shading-rate texel size");
+        borrower.shutdown();
+    }
+
+    // The owner's full meshes-IfSupported declaration is accepted, and the mesh path is open.
+    {
+        Device borrower;
+        borrower.adopt(owner.context(), owner.enabledFeatures());
+        check(borrower.meshRenderingSupported(), "owner's declaration must give meshRenderingSupported");
+        check(!throwsMessage([&] { borrower.requireMeshRendering(); }, what),
+              "requireMeshRendering must pass when the submit family has graphics and bits are declared");
+        borrower.shutdown();
+    }
+    check(!throwsMessage([&] { owner.requireMeshRendering(); }, what),
+          "requireMeshRendering must pass on the model A owner");
+
+    // A second device on the same family that never enabled VK_KHR_fragment_shading_rate.
+    // Declaring fragmentShadingRate on it is a lie that adopt() must catch.
+    {
+        DeviceRequirements plain(gpu, {DeviceRequirements::Need::None, DeviceRequirements::Need::None,
+                                       DeviceRequirements::Need::None, DeviceRequirements::Need::None});
+        VkQueue queue = VK_NULL_HANDLE;
+        const VkDevice plainDevice = createDeviceOnFamily(gpu, family, plain, queue);
+        const VulkanContext plainContext = contextOnFamily(owner, plainDevice, queue, family);
+
+        EnabledDeviceFeatures lie = plain.enabled();
+        lie.fragmentShadingRate = true;
+        Device rejected;
+        check(throwsMessage([&] { rejected.adopt(plainContext, lie); }, what)
+                  && what.find("vkCmdSetFragmentShadingRateKHR") != std::string::npos,
+              "adopt() must reject fragmentShadingRate when VK_KHR_fragment_shading_rate is not enabled");
+        check(rejected.handle() == VK_NULL_HANDLE,
+              "a rejected adopt() must leave the Device without a context");
+        rejected.shutdown();
+
+        vkDeviceWaitIdle(plainDevice);
+        vkDestroyDevice(plainDevice, nullptr);
+    }
+
+    // independentBlend declared on a GPU without it must be rejected by adopt(). This GPU has the
+    // feature, so the rejection can only run where it is missing.
+    {
+        VkPhysicalDeviceFeatures core{};
+        vkGetPhysicalDeviceFeatures(gpu, &core);
+        if (core.independentBlend == VK_TRUE)
+        {
+            std::cout << "[SKIP] independentBlend adopt rejection: this GPU supports independentBlend\n";
+        }
+        else
+        {
+            DeviceRequirements plain(gpu, {DeviceRequirements::Need::None, DeviceRequirements::Need::None,
+                                           DeviceRequirements::Need::None, DeviceRequirements::Need::None});
+            EnabledDeviceFeatures lie = plain.enabled();
+            lie.independentBlend = true;
+            Device rejected;
+            check(throwsMessage([&] { rejected.adopt(owner.context(), lie); }, what)
+                      && what.find("independentBlend") != std::string::npos,
+                  "adopt() must reject independentBlend when the GPU does not support it");
+            rejected.shutdown();
+        }
+    }
+
+    // A compute-only submit family: meshes cannot run there, and the error names the family.
+    uint32_t computeOnly = UINT32_MAX;
+    {
+        uint32_t count = 0;
+        vkGetPhysicalDeviceQueueFamilyProperties(gpu, &count, nullptr);
+        std::vector<VkQueueFamilyProperties> families(count);
+        vkGetPhysicalDeviceQueueFamilyProperties(gpu, &count, families.data());
+        for (uint32_t i = 0; i < count && computeOnly == UINT32_MAX; ++i)
+        {
+            if (hasBit(families[i].queueFlags, VK_QUEUE_COMPUTE_BIT)
+                && !hasBit(families[i].queueFlags, VK_QUEUE_GRAPHICS_BIT))
+            {
+                computeOnly = i;
+            }
+        }
+    }
+    if (computeOnly == UINT32_MAX)
+    {
+        std::cout << "[SKIP] compute-only submit family: this GPU exposes no compute-only queue family\n";
+    }
+    else
+    {
+        DeviceRequirements req(gpu, {DeviceRequirements::Need::IfSupported, DeviceRequirements::Need::None,
+                                     DeviceRequirements::Need::None, DeviceRequirements::Need::IfSupported});
+        VkQueue queue = VK_NULL_HANDLE;
+        const VkDevice computeDevice = createDeviceOnFamily(gpu, computeOnly, req, queue);
+        Device borrower;
+        borrower.adopt(contextOnFamily(owner, computeDevice, queue, computeOnly), req.enabled());
+        check(!borrower.submitQueueSupportsGraphics() && !borrower.meshRenderingSupported(),
+              "a compute-only submit family must not support mesh rendering");
+        check(throwsMessage([&] { borrower.requireMeshRendering(); }, what)
+                  && what.find("mesh rendering needs a submit queue whose family supports graphics")
+                         != std::string::npos
+                  && what.find("family " + std::to_string(computeOnly)) != std::string::npos,
+              "compute-only submit family must give the named graphics-queue error with its family");
+        borrower.shutdown();
+        vkDeviceWaitIdle(computeDevice);
+        vkDestroyDevice(computeDevice, nullptr);
+    }
+    std::cout << "mesh declarations: borrower None reports no mesh rendering; owner's declaration enables it\n";
 }
 
 } // namespace
@@ -399,12 +691,26 @@ int main()
               << "  bufferDeviceAddress:    " << (f.bufferDeviceAddress ? "yes" : "no") << "\n"
               << "  cooperative matrix:     " << (f.hasCooperativeMatrix ? "yes" : "no") << "\n"
               << "  cooperative vector:     " << (f.hasCooperativeVector ? "yes" : "no") << "\n"
+              << "  fragment shading rate:   " << (f.fragmentShadingRate ? "yes" : "no") << "\n"
+              << "  shading rate texel:     " << f.shadingRateTexelWidth << "x"
+              << f.shadingRateTexelHeight << "\n"
+              << "  max MSAA samples:       " << f.maxMsaaSamples << "\n"
+              << "  max compute shared mem: " << f.maxComputeSharedMemory << " bytes\n"
+              << "  graphics on submit:     " << (f.graphicsOnSubmitQueue ? "yes" : "no") << "\n"
+              << "  mesh rendering:         " << (f.meshRendering ? "yes" : "no") << "\n"
+              << "  depth resolve max:      " << (f.depthResolveMax ? "yes" : "no") << "\n"
+              << "  sampled image NU index: " << (f.sampledImageNonUniformIndexing ? "yes" : "no")
+              << "\n"
+              << "  fragment stores/atomic: " << (f.fragmentStoresAndAtomics ? "yes" : "no") << "\n"
+              << "  sampler anisotropy:     " << (f.samplerAnisotropy ? "yes" : "no") << "\n"
+              << "  independent blend:      " << (f.independentBlend ? "yes" : "no") << "\n"
               << "  dedicated compute queue:" << (f.hasDedicatedComputeQueue ? "yes" : "no")
               << std::endl;
 
     try
     {
         testDeviceState(device);
+        testCapabilityReport(device);
 
         // Verification: the original round trip of 256 ints.
         {
@@ -426,6 +732,7 @@ int main()
         testAdoptRejections(device);
         testBorrowedRoundTrip(device);
         testRequirements(device);
+        testMeshDeclarations(device);
     }
     catch (const std::exception & e)
     {

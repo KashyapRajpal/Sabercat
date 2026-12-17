@@ -4,11 +4,78 @@ All notable changes to Sabercat are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased 1.2.0]
+
+### Added
+
+- **Hybrid rendering.** Triangle meshes draw in the same frame as the splats, with occlusion and blending between the two.
+  - Meshes load from glTF and GLB (triangle primitives) and from Wavefront OBJ with its MTL file: `Renderer::loadMeshes()`, `ObjReader` and `GltfReader::readMeshes()`. `probeSceneContents()` reports whether a file holds splats, meshes or both.
+  - Materials use a minimal glTF PBR subset: base color factor and base color texture, metallic and roughness factors, an emissive factor with `KHR_materials_emissive_strength`, `KHR_texture_transform` on the base color texture, alpha modes (opaque, MASK and BLEND) and double-sided rendering. Textures are PNG or JPEG, and WebP in glTF through `EXT_texture_webp`. Other textures and extensions are ignored with one warning.
+  - Opaque and alpha-tested (MASK) triangles occlude the splats in every sort mode.
+  - Transparent (BLEND) triangles are fragments in the per-tile lists, sorted with the splats in the Default, Stable and TileRayDepth modes. Fragments that tie are ordered by a deterministic tie word, so a frame is the same on every run. Stochastic uses them as per-sample candidates. PixelWindow and Hybrid are refused while a visible BLEND triangle exists.
+  - Opt-in weighted blended OIT, `MeshTransparencyMode::WeightedOIT`, for unlit BLEND triangles. It is approximate (see Numerics), so the sorted lists stay the default. A one-layer 1080p merge takes 0.06 ms against 1.7 ms for the sorted merge.
+  - Lit hybrid rendering: a two-layer deferred shade of splats and triangles, emission on triangles, and shadows through triangles. Ray-traced shadows use a scene acceleration structure, PCSS takes opaque triangles as blockers, BakedSH lets triangles receive full light, and External applies to both layers.
+  - MSAA for triangle edges (`MeshRenderSettings::msaaSamples`: 1, 2, 4 or 8), with hardware resolve and a coverage-aware composite. The library default is 1x. The Viewer defaults to 4x unlit and 2x lit.
+  - Opt-in variable rate shading, `MeshRenderSettings::shadingRate = Adaptive`. It is off by default. The color pass drops by up to 17%, but the whole frame is slower in every measured case.
+  - Mesh stage timings: `Renderer::lastMeshStageTimings()` returns `MeshStageTimings`, one value per stage, NaN for a stage that did not run.
+  - C ABI: eight mesh functions (`sabercat_renderer_load_meshes`, `_add_meshes`, `_clear_meshes`, `_set_mesh_instance_transform`, `_set_mesh_instance_visible`, `_get_mesh_instance_count`, `_get_mesh_render_settings` and `_set_mesh_render_settings`) and `sabercat_renderer_get_mesh_support`, which reports whether a renderer can draw meshes. `SabercatDeviceInfo` is unchanged.
+  - Viewer: a Meshes panel (MSAA, transparency mode, frame statistics and stage timings) and `.obj` and glTF mesh loading. The Viewer opens one asset at a time and is view-only: it opens a splat file, a mesh file or a `.sabercat` project read-only. It has no Add, `--meshes` or editing controls. A Scene objects list shows the splats and each mesh instance, with per-instance visibility. Selecting a row enables its debug view or render settings, and with nothing selected they are disabled.
+  - Compare: mesh scenes (`.obj`, `.gltf`, `.glb`) render beside images. They are read-only.
+  - Scene suite harness, `examples/scene_suite_test` and [docs/testing.md](docs/testing.md). It renders local scenes at several sizes and poses and compares the results with a recorded baseline. It skips when no suite is supplied.
+  - New public headers: `sabercat/mesh.h` (`MeshScene`, `MeshInstance`, `MeshRenderSettings`, `MeshFrameStats`, `MeshStageTimings`), `sabercat/material.h` (`Material`, `AlphaMode`) and `sabercat/obj_reader.h` (`ObjReader`).
+  - New tests. GPU: `graphics_smoke_test`, `mesh_render_test`, `mesh_composite_test`, `mesh_glass_test`, `mesh_oit_test`, `mesh_sortmodes_test`, `mesh_lit_test`, `mesh_shadow_test`, `mesh_vrs_test` and `scene_suite_test`. CPU: `mesh_io_test`, `c_abi_layout_test`, `spirv_manifest_test` and `viewer_readonly_scan`. `spirv_manifest_test` checks the SHA-256 of each shipped kernel. Kernels new in 1.2 are listed in `tests/spirv/new-in-1.2.txt`. `hybrid_bench` times the mesh passes by hand and is not a test.
+- **Studio mesh layers.** Studio adds `.obj`, `.gltf` and `.glb` files as mesh layers. A mesh layer refers to its source file by path and is not embedded in the project. Its placement is a translation, a rotation and a scale per axis. Its Inspector has a source panel (reload, and locate when the source is unavailable) and a list of instances, where each instance has a transform and a visibility. A mixed glTF adds its splats and its meshes as two layers in one undo step. Materials come from the file and are read-only.
+- **Studio transform gizmo.** Move, Rotate and Scale handles in World or Local space, with the keys W, R, S and X, Ctrl snapping (15 degrees, a scale step of 2^0.1, and a move step from the scene size), and the same state as the numeric fields. Each drag is one undo step. Esc, or Ctrl+Z or Ctrl+Y, cancels a drag. Light drags, made with the gizmo, are not recorded in the undo history.
+- **Project format version 2.** It adds mesh layers, as described under Changed.
+- `readMeshes()` in `sabercat/scene_loader.h` reads the triangles of a `.obj`, `.gltf` or `.glb` file by extension, and needs no device. New project types: `ProjectMeshLayer`, `MeshLayerPlacement` and `MeshInstanceOverride`, with `ProjectLayer::mesh`, `Project::loadedFormatVersion` and the helpers `meshInstanceToLayer()`, `meshInstanceToWorld()` and `meshInstanceVisible()`.
+- CMake option `SABERCAT_STUDIO_INSTANCE_EDITING` (default `ON`). `OFF` removes the instance editing UI and its undo commands from Studio. Projects with instance edits still load, render and save with the edits kept.
+
+### Changed
+
+- `EnabledDeviceFeatures` grows from 8 to 16 bytes. The new bools are appended after `rayQuery`: `fragmentStoresAndAtomics`, `fragmentShadingRate`, `sampledImageNonUniformIndexing`, `samplerAnisotropy` and `independentBlend`, then three reserved bools that must stay false. Code that checks its size with `static_assert` must change.
+- `DeviceFeatures` gains appended fields: `meshRendering`, `graphicsOnSubmitQueue`, the shading-rate texel size, the MSAA and shared-memory limits, and the feature bits above.
+- `DeviceRequirements::Options` gains `meshes` (default `Need::None`). `Required` throws when dynamic rendering or fragment stores and atomics are missing. The owned device path requests meshes as `IfSupported`, so dynamic rendering is enabled headless when the GPU has it.
+- `SceneFormat::OBJ` is appended. `detectFormat(".obj")` returns it. `loadScene()` on an `.obj` throws "holds meshes; use loadMeshes". `loadScene()` is otherwise unchanged and loads splats only.
+- `Renderer::forward()` renders a frame that has visible meshes and no splats. Such a frame supports `DebugView::Final` only.
+- Projects are saved in format version 2, which adds mesh layers. Sabercat 1.2.0 opens version 1 and version 2 projects and saves every project as version 2. A project saved by 1.2.0 cannot be opened by Sabercat 1.1 or earlier, which refuse it with "project format version 2 is newer than this Sabercat reads". A version 1 project is converted in memory when it is opened, and saving over it writes version 2.
+- `ProjectLayer` gained a member (`mesh`). Positional aggregate initialization of a `ProjectLayer` breaks. Designated initialization and member assignment keep working.
+- `MeshSet` bounds are now conservative boxes for rotated instances: the eight corners of each mesh's local box, transformed. They are exact for translation and axis-aligned scale.
+- glTF splat loading applies the buffer URI rules and the size and depth caps listed under Security.
+- New dependency: stb_image, pinned to commit 6b5799b and checked by SHA-256, for PNG and JPEG decoding. See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+
+### Security
+
+- glTF external buffer URIs that are absolute, UNC, device, alternate-data-stream or URL-scheme paths are rejected. A `..` that leaves the scene folder still resolves, with a warning.
+- glTF and GLB files are capped at 4 GiB, and node hierarchies at 256 levels of depth.
+- Asset paths for MTL files, textures and glTF images are checked. Absolute, rooted, drive-letter, UNC, device, URL-scheme and alternate-stream names are rejected, and so are reserved device names (CON, NUL, COM1 to COM9, LPT1 to LPT9). A reference that leaves the scene folder is rejected unless `MeshReadOptions::allowPathsOutsideSceneFolder` is set.
+- Textures that exceed the dimension caps, and images that do not decode, fall back to the material factor with a warning. An MTL file over 64 MiB is skipped with a warning.
+- A project's mesh source path that is a UNC, device, URL-scheme or alternate-data-stream path is refused. The layer is shown as unavailable, and the project still loads. Relative paths and local absolute paths are read.
+
+### Numerics
+
+- Unchanged: the splat forward pass and every 1.1.0 regression hash are bit-identical. The four original hashes and the ten rows added to `forward_regression_test` before the mesh work are unchanged. Kernels shipped in 1.1.0 are byte-identical, as `spirv_manifest_test` checks.
+- Weighted blended OIT is approximate. Against SortedLists on the measured scenes, the mean absolute error per channel reaches 0.013 on interpenetrating glass and 0.062 on eight stacked panes of alpha 0.2 (FLIP 0.21). Behind or in front of splat fog, it stays within 1/255 on the mean. The numbers are in [docs/architecture.md](docs/architecture.md).
+- Variable rate shading (Adaptive) is opt-in. On an RTX 5070 Ti at 1080p, unlit and WeightedOIT frames stay within the threshold tau; lit frames stay within tau + 1e-3 (measured 0.418 at tau 1.0). At a threshold of 1e-6 it is bit-identical to Off. The speed targets were not met, so the Viewer default is Off. The measurements are in [PERFORMANCE.md](PERFORMANCE.md).
+
+### Known limitations
+
+- TileRayDepth with transparent meshes is approximate. On a bonsai probe the error reaches 0.35.
+- Mesh-only frames support only `DebugView::Final`, and they write no depth layout.
+- At 4x MSAA, a pixel on an edge shared by two triangles can have alpha 0.4375 instead of 0.5.
+- Adaptive variable rate shading is off for the Stochastic sort and for Differentiable forwards.
+- WeightedOIT is unlit only. A lit frame with a visible BLEND triangle is refused.
+- `backward()` is not supported with meshes. It throws, and the C ABI returns `SABERCAT_ERROR_UNSUPPORTED`.
+- Studio's mesh instances are picked in the Inspector's list, not in the viewport. Mesh layers have no Gaussian selection, their materials are read-only, and they are not exported. The PLY, GLB and SPZ exports write the visible splat layers.
+- Lit frames are refused with a visibility debug view.
+- Studio's debug view does not follow the layer selection. Views the scene cannot show are disabled by scene content only.
+- The 1.1.0 package's C self-test passes against the 1.2 library.
+
 ## [1.1.1] - 2026-12-03
 
 ### Fixed
 
 - A library-only configure (`SABERCAT_BUILD_APPS`, `SABERCAT_BUILD_EXAMPLES` and `SABERCAT_BUILD_TESTS` all OFF, such as building `sabercat_c` alone) no longer fetches GLFW from GitHub. GLFW is fetched only when an app, example or test is built and no system `glfw3` is found. The build options are now declared before the GLFW decision in `CMakeLists.txt`.
+
 
 ## [1.1.0] - 2026-11-22
 
@@ -108,6 +175,7 @@ First public release.
 
 Numerical behavior is covered by `forward_regression_test`, which stores hashes of the forward output. Any change that alters a stored hash gets an entry under Numerics in the release that makes it.
 
+[Unreleased 1.2.0]: https://github.com/KashyapRajpal/Sabercat/compare/v1.1.1...HEAD
 [1.1.1]: https://github.com/KashyapRajpal/Sabercat/compare/v1.1.0...v1.1.1
 [1.1.0]: https://github.com/KashyapRajpal/Sabercat/compare/v1.0.1...v1.1.0
 [1.0.1]: https://github.com/KashyapRajpal/Sabercat/compare/v1.0.0...v1.0.1

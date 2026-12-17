@@ -372,7 +372,10 @@ SABERCAT_C_API SabercatResult sabercat_renderer_create(const SabercatRendererDes
  * float32_atomic_add whether shaderBufferFloat32AtomicAdd (with
  * VK_EXT_shader_atomic_float) was enabled; ray_query (read only when
  * struct_size covers it -- a 48-byte struct declares 0) whether the ray
- * query set it describes was. Everything is checked first;
+ * query set it describes was. A borrowed renderer cannot declare
+ * dynamicRendering and fragmentStoresAndAtomics, so its mesh support is 0
+ * (sabercat_renderer_get_mesh_support) and its mesh calls are UNSUPPORTED.
+ * Everything is checked first;
  * INVALID_ARGUMENT names the problem. desc->enable_validation is ignored
  * (the owner decides). Destroy this renderer before the device's owner
  * destroys the device. */
@@ -406,7 +409,10 @@ SABERCAT_C_API SabercatResult sabercat_renderer_set_sh_degree(SabercatRenderer *
 SABERCAT_C_API SabercatResult sabercat_renderer_set_antialiased(SabercatRenderer * renderer,
                                                                 int32_t antialiased);
 
-/* Always a differentiable forward: viewer LOD knobs never apply here. */
+/* Always a differentiable forward: viewer LOD knobs never apply here. Renders
+ * the Gaussians and the visible mesh instances together. INVALID_STATE only
+ * without a camera, or without both Gaussians and a visible mesh. A frame with
+ * visible meshes is forward-only (see backward). */
 SABERCAT_C_API SabercatResult sabercat_renderer_forward(SabercatRenderer * renderer);
 /* Display-referred sRGB rgb, premultiplied by coverage, alpha = coverage
  * (the forward color is not linear; composite your background over it).
@@ -414,7 +420,8 @@ SABERCAT_C_API SabercatResult sabercat_renderer_forward(SabercatRenderer * rende
 SABERCAT_C_API SabercatResult sabercat_renderer_read_image(SabercatRenderer * renderer,
                                                            float * rgba, size_t float_count);
 /* Differentiates the last forward. Gradients are OVERWRITTEN, not summed.
- * float_count must be width*height*4. */
+ * float_count must be width*height*4. UNSUPPORTED after a forward that drew
+ * visible meshes (every backward function below does the same). */
 SABERCAT_C_API SabercatResult sabercat_renderer_backward(SabercatRenderer * renderer,
                                                          const float * dl_dimage_rgba,
                                                          size_t float_count);
@@ -560,6 +567,208 @@ SABERCAT_C_API SabercatResult sabercat_renderer_read_lit_image(SabercatRenderer 
  * first lit forward after a set_image_size. */
 SABERCAT_C_API SabercatResult sabercat_renderer_get_lit_image_view(SabercatRenderer * renderer,
                                                                    SabercatBufferView * out);
+
+/* --- Triangle meshes (1.2) ---
+ *
+ * Meshes are a second scene beside the Gaussians, drawn in the same frame by
+ * sabercat_renderer_forward. Each load or add appends instances; their indices
+ * count from 0 in that order, and a change to one instance leaves the others'
+ * indices alone. clear_meshes removes every instance. Transforms are
+ * object-to-world 4x4 matrices in column-major order, the memory layout of
+ * glm::mat4 (element 12..14 is the translation).
+ *
+ * Load and add return UNSUPPORTED unless sabercat_renderer_get_mesh_support
+ * reports 1. The other mesh calls work on any device (instance queries and settings
+ * simply have nothing to act on without meshes). Meshes are forward-only: a
+ * frame with visible meshes cannot be differentiated. */
+
+/* Alpha handling of a material (the glTF alphaMode). */
+typedef enum SabercatAlphaMode
+{
+    SABERCAT_ALPHA_OPAQUE = 0, /* alpha ignored */
+    SABERCAT_ALPHA_MASK = 1,   /* discarded below alpha_cutoff */
+    SABERCAT_ALPHA_BLEND = 2,  /* composited in the transparent pass */
+} SabercatAlphaMode;
+
+/* How BLEND triangles are composited (SabercatMeshRenderSettings::
+ * transparency_mode). SORTED_LISTS is the exact default. WEIGHTED_OIT is an
+ * opt-in approximation (weighted blended order-independent transparency) that
+ * is faster on large layers and less accurate for interpenetrating or
+ * stacked panes. */
+typedef enum SabercatMeshTransparencyMode
+{
+    SABERCAT_MESH_TRANSPARENCY_SORTED_LISTS = 0,
+    SABERCAT_MESH_TRANSPARENCY_WEIGHTED_OIT = 1,
+} SabercatMeshTransparencyMode;
+
+/* SabercatMeshInstance::flags: the instance is drawn. Other bits must be 0. */
+#define SABERCAT_MESH_INSTANCE_VISIBLE 1u
+
+/* A material: the glTF core PBR subset, with linear factors. In an array,
+ * materials[0].struct_size is the stride, and every element must carry it.
+ * A struct_size below this struct's size is INVALID_ARGUMENT. base_color is
+ * multiplied with the texture (if any); alpha is base_color[3] * texture
+ * alpha. */
+typedef struct SabercatMaterial
+{
+    uint32_t struct_size;
+    float base_color[4];        /* linear rgba factor */
+    float emissive[3];          /* linear rgb */
+    float metallic;             /* [0, 1] */
+    float roughness;            /* [0, 1] */
+    float alpha_cutoff;         /* [0, 1], used by MASK */
+    int32_t base_color_texture; /* index into SabercatMeshData::textures, -1 = none */
+    uint32_t alpha_mode;        /* SabercatAlphaMode */
+    uint32_t double_sided;      /* 0 or 1 */
+} SabercatMaterial;
+
+/* An 8-bit RGBA base color texture with straight alpha. srgb must be 1 in 1.2:
+ * the RGB is sRGB encoded and decoded when sampled, and a linear texture is
+ * INVALID_ARGUMENT. Sampler fields use the encodings of sabercat::MeshSampler:
+ * wrap 0 repeat, 1 clamp to edge, 2 mirrored repeat; filters 0 nearest, 1
+ * linear; mipmap 0 off, 1 on. In an array, textures[0].struct_size is the
+ * stride, as for materials. Limits (INVALID_ARGUMENT above them): width and
+ * height at most 16384, width * height at most 2^26, 2 GiB of texels in all,
+ * 4096 textures. */
+typedef struct SabercatTexture
+{
+    uint32_t struct_size;
+    uint32_t width;
+    uint32_t height;
+    int32_t srgb;        /* must be 1 in 1.2 */
+    uint32_t wrap_s;
+    uint32_t wrap_t;
+    uint32_t mag_filter;
+    uint32_t min_filter;
+    uint32_t mipmap;
+    uint32_t reserved0;  /* 0: fills the padding before rgba8 */
+    const uint8_t * rgba8; /* width * height * 4 bytes, row-major, texel (0, 0) first */
+} SabercatTexture;
+
+/* Indices [first_index, first_index + index_count) are one material's triangles;
+ * each index plus base_vertex addresses SabercatMeshData::positions.
+ * index_count is a multiple of 3. */
+typedef struct SabercatMeshPrimitive
+{
+    uint32_t first_index;
+    uint32_t index_count;
+    uint32_t material; /* index into SabercatMeshData::materials */
+    uint32_t base_vertex;
+} SabercatMeshPrimitive;
+
+/* A named group of primitives: [first_primitive, first_primitive + primitive_count). */
+typedef struct SabercatMesh
+{
+    uint32_t first_primitive;
+    uint32_t primitive_count;
+} SabercatMesh;
+
+/* One placed copy of a mesh. */
+typedef struct SabercatMeshInstance
+{
+    float transform[16]; /* object to world, column-major (glm::mat4 order) */
+    uint32_t mesh;       /* index into SabercatMeshData::meshes */
+    uint32_t flags;      /* SABERCAT_MESH_INSTANCE_VISIBLE */
+} SabercatMeshInstance;
+
+/* A host triangle scene for sabercat_renderer_add_meshes. Sabercat copies every
+ * array during the call; none is kept. Each pointer must hold its count when
+ * the count is nonzero (INVALID_ARGUMENT otherwise), and the counts are capped
+ * at 2^28 vertices and 2^28 triangles, 65535 materials, 4096 textures.
+ *
+ *   positions  vertex_count * 3 floats (required when vertex_count is nonzero)
+ *   normals    vertex_count * 3 floats, or NULL. NULL gives every triangle its
+ *              face normal: each of its corners becomes its own vertex, so
+ *              the flat shading survives. The vertex count then grows to
+ *              index_count.
+ *   uv0        vertex_count * 2 floats, or NULL (zeros).
+ *   indices    index_count uint32, each less than vertex_count after base_vertex
+ *              is added. index_count is a multiple of 3.
+ *   primitives, meshes, instances, materials, textures: arrays of the counts
+ *              given; materials and textures are versioned (see SabercatMaterial).
+ *
+ * struct_size is sizeof(SabercatMeshData). A material's base_color_texture,
+ * and every primitive's material, must name an element that exists. */
+typedef struct SabercatMeshData
+{
+    uint32_t struct_size;
+    uint32_t vertex_count;
+    uint32_t index_count;
+    uint32_t primitive_count;
+    uint32_t mesh_count;
+    uint32_t instance_count;
+    uint32_t material_count;
+    uint32_t texture_count;
+    const float * positions;
+    const float * normals;
+    const float * uv0;
+    const uint32_t * indices;
+    const SabercatMeshPrimitive * primitives;
+    const SabercatMesh * meshes;
+    const SabercatMeshInstance * instances;
+    const SabercatMaterial * materials;
+    const SabercatTexture * textures;
+} SabercatMeshData;
+
+/* The mesh render settings (sabercat::MeshRenderSettings). Set and get follow
+ * the struct_size rule: a struct shorter than this one is INVALID_ARGUMENT.
+ * Defaults: near_depth 0.01, occlusion_depth_bias 0, mesh_shadow_bias 1e-4,
+ * shading_rate_threshold 0.05, msaa_samples 1, shading_rate 0 (Off),
+ * max_transparent_fragments 2^23, transparency_mode SORTED_LISTS. A value out
+ * of range is INVALID_ARGUMENT and the current settings are kept. */
+typedef struct SabercatMeshRenderSettings
+{
+    uint32_t struct_size;
+    float near_depth;                   /* (0, 0.2] */
+    float occlusion_depth_bias;         /* >= 0, view-space units */
+    float mesh_shadow_bias;             /* [0, 0.1], relative to view depth */
+    float shading_rate_threshold;       /* (0, 1] */
+    uint32_t msaa_samples;              /* 1, 2, 4 or 8, within the device limit */
+    uint32_t shading_rate;              /* 0 Off, 1 Adaptive */
+    uint32_t max_transparent_fragments; /* [1, 2^28], SortedLists only */
+    uint32_t transparency_mode;         /* SabercatMeshTransparencyMode */
+} SabercatMeshRenderSettings;
+
+/* 1 when this renderer can draw triangle meshes (the submit queue's family has
+ * graphics, and dynamicRendering and fragmentStoresAndAtomics are enabled),
+ * else 0. A borrowed renderer reports 0. INVALID_ARGUMENT for a null
+ * argument. */
+SABERCAT_C_API SabercatResult sabercat_renderer_get_mesh_support(SabercatRenderer * renderer,
+                                                                 int32_t * supported);
+/* Loads a .obj, .gltf or .glb file's triangles and appends their instances.
+ * *first_instance and *instance_count (each may be NULL) receive the new
+ * range. INVALID_ARGUMENT for a null argument; RUNTIME for a file that cannot
+ * be read, or an extension other than .obj/.gltf/.glb. UNSUPPORTED unless
+ * sabercat_renderer_get_mesh_support reports 1. Splats in a glTF file are not
+ * loaded here (use sabercat_renderer_load_scene for them). */
+SABERCAT_C_API SabercatResult sabercat_renderer_load_meshes(SabercatRenderer * renderer,
+                                                            const char * path,
+                                                            uint32_t * first_instance,
+                                                            uint32_t * instance_count);
+/* Appends a host scene (see SabercatMeshData). *first_instance (may be NULL)
+ * receives the index of the first new instance; the new instances are
+ * data->instance_count in number. UNSUPPORTED unless get_mesh_support is 1. */
+SABERCAT_C_API SabercatResult sabercat_renderer_add_meshes(SabercatRenderer * renderer,
+                                                           const SabercatMeshData * data,
+                                                           uint32_t * first_instance);
+/* Removes every mesh instance and mesh. The splats are unchanged. */
+SABERCAT_C_API SabercatResult sabercat_renderer_clear_meshes(SabercatRenderer * renderer);
+SABERCAT_C_API SabercatResult sabercat_renderer_get_mesh_instance_count(SabercatRenderer * renderer,
+                                                                        uint32_t * out_count);
+/* Sets an instance's object-to-world matrix (column-major, 16 floats). The
+ * change applies from the next forward. INVALID_ARGUMENT for an unknown
+ * instance or a non-finite matrix. */
+SABERCAT_C_API SabercatResult sabercat_renderer_set_mesh_instance_transform(
+    SabercatRenderer * renderer, uint32_t instance, const float m[16]);
+/* Shows (nonzero) or hides (0) an instance. INVALID_ARGUMENT for an unknown
+ * instance. */
+SABERCAT_C_API SabercatResult sabercat_renderer_set_mesh_instance_visible(
+    SabercatRenderer * renderer, uint32_t instance, int32_t visible);
+SABERCAT_C_API SabercatResult sabercat_renderer_set_mesh_render_settings(
+    SabercatRenderer * renderer, const SabercatMeshRenderSettings * settings);
+/* Output struct: set struct_size. */
+SABERCAT_C_API SabercatResult sabercat_renderer_get_mesh_render_settings(
+    SabercatRenderer * renderer, SabercatMeshRenderSettings * out);
 
 #ifdef __cplusplus
 }

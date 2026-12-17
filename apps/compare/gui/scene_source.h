@@ -48,7 +48,7 @@ struct SceneSettings
 constexpr uint64_t kSceneBytesPerPixelEstimate = 96;
 
 // True when the path names a scene file by extension (case-insensitive): .ply .spz
-// .splat .ksplat .sog .gltf .glb, or a file named meta.json (SOG).
+// .splat .ksplat .sog .gltf .glb .obj, or a file named meta.json (SOG).
 bool isSceneFile(const std::string & utf8Path);
 
 class SceneSource final : public MediaSource
@@ -149,6 +149,14 @@ class SceneSource final : public MediaSource
     {
         return m_renderCount;
     }
+    // True when the file holds splats. A mesh-only file (an OBJ, or a glTF with triangles and
+    // no splats) has no depth layout: depth() is invalid, and the host depth copies are
+    // absent, because a frame with meshes and no Gaussians runs no splat stop. Only the Final
+    // debug view is available for such a scene; the others render empty.
+    bool hasSplats() const
+    {
+        return m_hasSplats;
+    }
     // Device-local bytes of this scene: its own renderer's allocator (loading included).
     // Zero once the scene has failed or been destroyed.
     uint64_t deviceBytes() const;
@@ -199,6 +207,7 @@ class SceneSource final : public MediaSource
     bool m_rendered = false;
     bool m_antialiasFromFile = false;
     bool m_rendererDown = false;
+    bool m_hasSplats = false;
 };
 
 // Device-local memory in use (VMA usage summed over the device-local heaps), in bytes. VMA

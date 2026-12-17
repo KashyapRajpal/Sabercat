@@ -14,6 +14,7 @@
 #include "sabercat/gaussian_cloud.h"
 #include "sabercat/gltf_reader.h"
 #include "sabercat/ksplat_reader.h"
+#include "sabercat/obj_reader.h"
 #include "sabercat/ply_reader.h"
 #include "sabercat/sog_reader.h"
 #include "sabercat/splat_reader.h"
@@ -161,6 +162,11 @@ SceneFormat detectFormat(const std::string & path)
         return SceneFormat::SOG;
     }
 
+    if (ext == ".obj")
+    {
+        return SceneFormat::OBJ;
+    }
+
     if (ext == ".json")
     {
         return SceneFormat::CLOUD_V1; // the reader checks the manifest's schema
@@ -207,9 +213,52 @@ std::shared_ptr<GaussianCloud> loadScene(Device & device, const std::string & pa
 
     case SceneFormat::SOG:
         return SogReader::read(device, path);
+
+    case SceneFormat::OBJ:
+        // Meshes have no Gaussian form; the mesh loaders take this file.
+        throw std::runtime_error("loadScene: " + path
+                                 + " holds meshes; use loadMeshes (Renderer::loadMeshes or "
+                                   "ObjReader::read), not loadScene");
     }
 
     return nullptr; // unreachable
+}
+
+SceneContents probeSceneContents(const std::string & path)
+{
+    switch (detectFormat(path))
+    {
+    case SceneFormat::GLTF:
+        return GltfReader::probeContents(path);
+
+    case SceneFormat::OBJ:
+        return SceneContents{false, true};
+
+    case SceneFormat::PLY:
+    case SceneFormat::SPLAT:
+    case SceneFormat::SPZ:
+    case SceneFormat::CLOUD_V1:
+    case SceneFormat::KSPLAT:
+    case SceneFormat::SOG:
+        return SceneContents{true, false};
+    }
+
+    return SceneContents{}; // unreachable
+}
+
+std::shared_ptr<MeshScene> readMeshes(const std::string & path, const MeshReadOptions & options)
+{
+    const std::string extension = getExtension(path);
+    if (extension == ".obj")
+    {
+        return ObjReader::read(path, options);
+    }
+    if (extension == ".gltf" || extension == ".glb")
+    {
+        return GltfReader::readMeshes(path, options);
+    }
+    throw std::runtime_error("Renderer::loadMeshes: unsupported mesh file '" + path
+                             + "' (expected .obj, .gltf or .glb)");
 }
 
 } // namespace sabercat

@@ -4,7 +4,7 @@
 cmake_minimum_required(VERSION 3.22)
 # C is enabled only for examples/c_api_test, which must compile as genuine C
 # to prove the C ABI header (c_api.h) is C-clean.
-project(Sabercat VERSION 1.1.1 LANGUAGES C CXX)
+project(Sabercat VERSION 1.2.0 LANGUAGES C CXX)
 
 # Pre-release suffix for the version string (cmake -DSABERCAT_VERSION_SUFFIX=beta.1).
 # Validated as semver pre-release identifiers. The CMake package version stays
@@ -242,6 +242,19 @@ FetchContent_Declare(
 FetchContent_MakeAvailable(libwebp)
 add_subdirectory(${libwebp_SOURCE_DIR} ${libwebp_BINARY_DIR} EXCLUDE_FROM_ALL)
 
+# stb_image (public domain or MIT, at the user's option), the PNG and JPEG
+# decoder behind the mesh texture seam (src/renderer/image_decoder.cpp). It is
+# one header, pinned to a single commit of nothings/stb by its raw URL and
+# SHA256, and downloaded without extraction. Only libsabercat includes it, and
+# only privately.
+FetchContent_Declare(
+    stb_image
+    URL https://raw.githubusercontent.com/nothings/stb/6b5799bae8a1fe3792691ef4b72ae26434c3e799/stb_image.h
+    URL_HASH SHA256=dfc2aadda6295f67f677587773f25e5bf8c8ad427ed0db7c518525c91e72e020
+    DOWNLOAD_NO_EXTRACT TRUE
+)
+FetchContent_MakeAvailable(stb_image)
+
 # nlohmann/json (MIT, header-only) parses the JSON of .sog's meta.json, glTF
 # KHR_gaussian_splatting (.gltf / the .glb JSON chunk) and the
 # sabercat cloud-v1 manifest.json. Header-only, so it costs no
@@ -285,6 +298,7 @@ add_library(sabercat
     src/renderer/spz_reader.cpp
     src/renderer/spz_writer.cpp
     src/renderer/gltf_reader.cpp
+    src/renderer/gltf_common.cpp
     src/renderer/gltf_writer.cpp
     src/renderer/layer_transform.cpp
     src/renderer/sh_rotation.cpp
@@ -293,18 +307,28 @@ add_library(sabercat
     src/renderer/project.cpp
     src/renderer/ksplat_reader.cpp
     src/renderer/sog_reader.cpp
+    src/renderer/obj_reader.cpp
     src/renderer/zip_archive.cpp
     src/renderer/scene_loader.cpp
     src/renderer/forward_pass.cpp
     src/renderer/blue_noise.cpp
     src/renderer/backward_pass.cpp
     src/renderer/gpu_scan.cpp
+    src/renderer/gpu_timestamps.cpp
+    src/renderer/texture.cpp
     src/renderer/edit_pass.cpp
     src/renderer/edit_math.cpp
     src/renderer/selection_mask.cpp
     src/renderer/highlight_pass.cpp
     src/renderer/gaussian_acceleration_structure.cpp
     src/renderer/debug_visualizer.cpp
+    src/renderer/asset_path.cpp
+    src/renderer/image_decoder.cpp
+    src/renderer/stb_image_impl.cpp
+    src/renderer/mesh_settings.cpp
+    src/renderer/mesh_set.cpp
+    src/renderer/mesh_pass.cpp
+    src/renderer/scene_acceleration_structure.cpp
     src/utils/logger.cpp
 )
 
@@ -336,6 +360,8 @@ target_include_directories(sabercat
         # webpdecoder's own interface include is libwebp's ROOT (it spells
         # its headers "src/webp/decode.h"); this gives the usual <webp/...>.
         $<BUILD_INTERFACE:${libwebp_SOURCE_DIR}/src>
+        # The vendored stb_image.h (image_decoder.cpp and stb_image_impl.cpp).
+        $<BUILD_INTERFACE:${stb_image_SOURCE_DIR}>
 )
 
 # spz is linked PRIVATE, but a static library still carries its private
@@ -397,6 +423,8 @@ endif()
 # Applications: windowed programs that consume the renderer library. Each owns
 # its own window/input and links its own windowing library (GLFW here).
 # SABERCAT_BUILD_APPS is declared near the GLFW section above.
+option(SABERCAT_STUDIO_INSTANCE_EDITING
+       "Studio: edit the transform and visibility of single mesh instances" ON)
 if(SABERCAT_BUILD_APPS AND SABERCAT_HAVE_GLFW)
     add_subdirectory(apps)
 endif()

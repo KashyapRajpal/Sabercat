@@ -1,0 +1,139 @@
+{
+  "app": {
+    "camera": {
+      "fov": 45.0,
+      "orbit": {
+        "distance": 6.5,
+        "pitch": -0.3125,
+        "yaw": 0.75
+      },
+      "position": [
+        0.5,
+        -1.25,
+        4.0
+      ],
+      "target": [
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    "debugView": "none",
+    "label": "m0 fixture",
+    "relight": {
+      "ambient": 0.125,
+      "exposure": -0.5,
+      "lightDirection": [
+        0.25,
+        0.75,
+        -0.5
+      ],
+      "lightIntensity": 1.5
+    },
+    "shDegree": 3
+  },
+  "device": "NVIDIA GeForce RTX 5070 Ti",
+  "digest": "fnv1a64-over-raw-host-bytes",
+  "fixture": "v1_1_0.sabercat",
+  "formatVersion": 1,
+  "layers": [
+    {
+      "antialiased": false,
+      "count": 150,
+      "id": "ground",
+      "locked": true,
+      "name": "Ground",
+      "shDegree": 0,
+      "streams": {
+        "opacities": "9da294d77ad03c18",
+        "positions": "1a871e76e4ddca5a",
+        "rotations": "64e3844bf190150b",
+        "scales": "52cf893911de6d32",
+        "shCoefficients.dc": "422c9159d3bf48bf"
+      },
+      "transform": {
+        "rotationXyzw": [
+          "0x00000000",
+          "0x00000000",
+          "0x00000000",
+          "0x3f800000"
+        ],
+        "scale": "0x3f800000",
+        "translation": [
+          "0x00000000",
+          "0x00000000",
+          "0x00000000"
+        ]
+      },
+      "visible": true
+    },
+    {
+      "antialiased": true,
+      "count": 200,
+      "id": "hero",
+      "locked": false,
+      "name": "Hero",
+      "shDegree": 3,
+      "streams": {
+        "opacities": "bff675ac15c46686",
+        "positions": "a1aa05b124113d19",
+        "rotations": "705a318f97690b45",
+        "scales": "664f728080d8fb18",
+        "shCoefficients.dc": "e3ce9775e83e971a",
+        "shCoefficients.rest": "63e8107eec101beb"
+      },
+      "transform": {
+        "rotationXyzw": [
+          "0x3f000000",
+          "0x3f000000",
+          "0x3f000000",
+          "0x3f000000"
+        ],
+        "scale": "0x40200000",
+        "translation": [
+          "0x3fc00000",
+          "0xbe800000",
+          "0x447a0000"
+        ]
+      },
+      "visible": true
+    },
+    {
+      "antialiased": false,
+      "count": 120,
+      "id": "detail",
+      "locked": false,
+      "name": "DÃ©tail å±¤",
+      "shDegree": 1,
+      "streams": {
+        "baseColorRoughness": "a580fc50425ad13f",
+        "metallic": "dbbd85fafaf4c3b1",
+        "normals": "eabd7253e39d29cd",
+        "opacities": "91d13025f293eb79",
+        "positions": "d4b737a5c0b4eabf",
+        "rotations": "d9dc939c03cc3420",
+        "scales": "1878ef54cbe2d31b",
+        "shCoefficients.dc": "fb537ea4f53787db",
+        "shCoefficients.rest": "be0f3720dafb8476",
+        "visibility": "efda42685df1e1d3"
+      },
+      "transform": {
+        "rotationXyzw": [
+          "0xbf000000",
+          "0x3f000000",
+          "0xbf000000",
+          "0x3f000000"
+        ],
+        "scale": "0x3f000000",
+        "translation": [
+          "0xc0400000",
+          "0x40000000",
+          "0x3e000000"
+        ]
+      },
+      "visible": false
+    }
+  ],
+  "renderHash": "0x9974bf840e9955bf",
+  "savedWith": "1.1.0"
+}

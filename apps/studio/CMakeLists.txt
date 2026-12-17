@@ -13,16 +13,27 @@ add_library(sabercat_studio_core STATIC
     studio_edit.cpp
     studio_edits.cpp
     edit_history.cpp
+    transform_fields.cpp
+    gizmo.cpp
+    gizmo_targets.cpp
 )
 target_include_directories(sabercat_studio_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+target_compile_definitions(sabercat_studio_core PUBLIC
+    SABERCAT_STUDIO_INSTANCE_EDITING=$<IF:$<BOOL:${SABERCAT_STUDIO_INSTANCE_EDITING}>,1,0>)
 target_link_libraries(sabercat_studio_core PUBLIC sabercat_app_core)
 target_link_libraries(sabercat_studio_core PRIVATE nlohmann_json::nlohmann_json)
 
 add_executable(sabercat_studio
+    gizmo_draw.cpp
     main.cpp
     selftest.cpp
+    selftest_mesh.cpp
     studio_ui.cpp
 )
+# The 1.2 fixture anchor (selftest_mesh.cpp) reads the frozen 1.1.0 fixture and its expected values
+# from the source tree.
+target_compile_definitions(sabercat_studio PRIVATE
+    SABERCAT_STUDIO_FIXTURE_DIR="${PROJECT_SOURCE_DIR}/examples/project_test/fixtures")
 add_dependencies(sabercat_studio sabercat_shaders)
 sabercat_add_app_resources(sabercat_studio "Sabercat Studio")
 

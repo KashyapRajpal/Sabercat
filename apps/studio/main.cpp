@@ -64,6 +64,16 @@ void onDrop(GLFWwindow *, int count, const char ** paths)
     }
 }
 
+// Set when the window loses focus. A gizmo drag in progress is cancelled by the main loop.
+bool g_gizmoFocusLost = false;
+void onWindowFocus(GLFWwindow *, int focused)
+{
+    if (focused == GLFW_FALSE)
+    {
+        g_gizmoFocusLost = true;
+    }
+}
+
 bool isProjectFile(const std::string & path)
 {
     std::string extension = fs::u8path(path).extension().string();
@@ -117,6 +127,21 @@ std::vector<std::string> utf8Arguments(int argc, char * argv[])
     }
 #endif
     return std::vector<std::string>(argv, argv + argc);
+}
+
+// Studio has no antialiasing control in 1.2.0: the mesh MSAA count is the Viewer's default
+// (app::defaultMsaaSamples: 4x unlit, 2x lit, capped by the device). It is re-read every frame,
+// so a change of the lighting state takes effect in the frame it happens.
+void applyDefaultMeshMsaa(Renderer & renderer)
+{
+    const uint32_t wanted = defaultMsaaSamples(renderer.lightingEnabled(),
+                                               renderer.sabercatDevice().features().maxMsaaSamples);
+    MeshRenderSettings settings = renderer.meshRenderSettings();
+    if (settings.msaaSamples != wanted)
+    {
+        settings.msaaSamples = wanted;
+        renderer.setMeshRenderSettings(settings);
+    }
 }
 
 int main(int argc, char * argv[])
@@ -182,6 +207,7 @@ int main(int argc, char * argv[])
     GLFWwindow * window = glfwCreateWindow(1280, 720, baseTitle.c_str(), nullptr, nullptr);
     setWindowIconFromResource(window);
     glfwSetDropCallback(window, onDrop);
+    glfwSetWindowFocusCallback(window, onWindowFocus);
 
     // The app owns the window; it tells the device which instance extensions
     // its windowing layer needs.
@@ -254,6 +280,13 @@ int main(int argc, char * argv[])
         {
             glfwPollEvents();
 
+            // Losing focus during a gizmo drag cancels it (no history step).
+            if (g_gizmoFocusLost)
+            {
+                g_gizmoFocusLost = false;
+                cancelGizmoDrag(state, renderer, ui);
+            }
+
             // Closing the window with unsaved changes asks first; the window
             // is kept open until the discard prompt answers Yes.
             if (glfwWindowShouldClose(window))
@@ -290,7 +323,21 @@ int main(int argc, char * argv[])
                     reportError(ui, std::string("Could not build the scene: ") + e.what());
                 }
             }
-            renderer.setDebugView(kDebugViewCycle[state.debugViewIndex]);
+            // Mesh layers: a change to the list rebuilds the renderer's meshes in list order.
+            // Placement edits are applied before the frame (see below).
+            if (state.meshesDirty)
+            {
+                try
+                {
+                    applyMeshLayers(renderer, state.project.layers, state.meshRanges);
+                    state.meshesDirty = false;
+                    state.meshPlacementDirty = false;
+                }
+                catch (const std::exception & e)
+                {
+                    reportError(ui, std::string("Could not build the meshes: ") + e.what());
+                }
+            }
             renderer.setMaxSHDegree(static_cast<uint32_t>(state.shDegree));
 
             // Minimized (zero-size framebuffer): nothing to draw, so wait for an
@@ -300,6 +347,7 @@ int main(int argc, char * argv[])
             glfwGetFramebufferSize(window, &framebufferWidth, &framebufferHeight);
             if (framebufferWidth == 0 || framebufferHeight == 0)
             {
+                cancelGizmoDrag(state, renderer, ui); // a minimized window cancels a gizmo drag
                 glfwWaitEventsTimeout(0.1);
                 lastFrameTime = glfwGetTime();
                 continue;
@@ -312,8 +360,19 @@ int main(int argc, char * argv[])
             const double now = glfwGetTime();
             const float deltaTime = static_cast<float>(now - lastFrameTime);
             lastFrameTime = now;
-            updateOrbitCamera(window, state.camera, deltaTime, ui.select.rectangleArmed);
-            renderer.setCamera(state.camera.toCamera(renderer.width(), renderer.height()));
+            // The gizmo tests the mouse against the last forward's camera before the orbit camera
+            // reads it. A gizmo drag holds the camera still: the orbit, pan, zoom and roll are undone
+            // for as long as it runs.
+            const bool gizmoClaimsMouse = gizmoBeginFrame(state, renderer, ui);
+            const app::OrbitCamera cameraBeforeOrbit = state.camera;
+            updateOrbitCamera(window, state.camera, deltaTime, ui.select.rectangleArmed || gizmoClaimsMouse);
+            if (ui.gizmo.drag.active)
+            {
+                state.camera = cameraBeforeOrbit;
+            }
+            const Camera frameCamera = state.camera.toCamera(renderer.width(), renderer.height());
+            renderer.setCamera(frameCamera);
+            ui.gizmo.camera = frameCamera;
 
             drawStudioUi(state, renderer, ui);
             if (ui.quitConfirmed)
@@ -338,8 +397,34 @@ int main(int argc, char * argv[])
                 lastTitle = title;
             }
 
+            // The UI has run, so the lighting state is this frame's. A debug view this frame cannot
+            // present shows Final (app::debugViewAvailable, the Viewer's rule).
+            applyDefaultMeshMsaa(renderer);
+            const DebugView debugView = kDebugViewCycle[state.debugViewIndex];
+            renderer.setDebugView(debugViewAvailable(renderer, debugView, renderer.meshBounds().valid)
+                                      ? debugView
+                                      : DebugView::Final);
+
             ImGui::Render();
+            // Placement, instance and visibility edits move their instances now, so a drag has no
+            // one-frame lag. A mesh layer missing from meshRanges was added since the last mesh
+            // rebuild; that rebuild adds it.
+            if (state.meshPlacementDirty)
+            {
+                for (const ProjectLayer & layer : state.project.layers)
+                {
+                    const auto range = state.meshRanges.find(layer.id);
+                    if (layer.isMesh() && range != state.meshRanges.end())
+                    {
+                        updateMeshLayerPlacement(renderer, layer, range->second);
+                    }
+                }
+                state.meshPlacementDirty = false;
+            }
             renderer.forward();
+            // The next frame's gizmo hit tests use the camera this forward() drew with.
+            ui.gizmo.lastCamera = frameCamera;
+            ui.gizmo.hasLastCamera = true;
             renderer.present();
         }
     }

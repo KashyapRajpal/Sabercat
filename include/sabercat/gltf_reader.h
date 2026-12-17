@@ -3,6 +3,8 @@
 
 #pragma once
 
+#include "sabercat/mesh.h"
+
 #include <memory>
 #include <string>
 
@@ -51,6 +53,22 @@ class GltfReader
 {
   public:
     static std::shared_ptr<GaussianCloud> read(Device & device, const std::string & path);
+
+    // Host-only triangle reader. Triangle primitives (modes TRIANGLES, STRIP and FAN,
+    // converted to lists) of the active scene become MeshScene data with
+    // node instancing, and their materials (the glTF core PBR subset of
+    // material.h) and base color textures. Primitives with KHR_gaussian_splatting
+    // are skipped, and so are other primitive modes, with one warning each.
+    // Problems that do not invalidate the file are collected in
+    // MeshScene::warnings. Structural errors and limit violations throw
+    // std::runtime_error, naming the file.
+    static std::shared_ptr<MeshScene> readMeshes(const std::string & path,
+                                                 const MeshReadOptions & options = {});
+
+    // Parses only the JSON (no buffers are read) and reports what the file holds, so
+    // an application can choose between read() and readMeshes(). Throws like read()
+    // on a file it cannot parse.
+    static SceneContents probeContents(const std::string & path);
 };
 
 } // namespace sabercat

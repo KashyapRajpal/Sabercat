@@ -7,6 +7,9 @@
 #include <cmath>
 #include <cstring>
 
+#include "mesh_gpu_layout.h"
+#include "mesh_layer_inputs.h"
+#include "mesh_lit_layout.h"
 #include "sabercat/buffer.h"
 #include "sabercat/camera.h"
 #include "sabercat/command_buffer.h"
@@ -109,18 +112,63 @@ GpuLight packLight(const Light & l)
     return g;
 }
 
+// One binding of a kernel: its number and its descriptor type. The mesh kernels have gaps in
+// their binding numbers, so the list names every binding rather than counting from zero.
+struct BindingSpec
+{
+    uint32_t index;
+    VkDescriptorType type;
+};
+
+// Builds a compute kernel's set layout, pool, set and pipeline from an explicit binding list.
+void buildKernel(DescriptorSet & descriptors, VkDescriptorSetLayout & layout, VkDescriptorSet & set,
+                 Pipeline & pipeline, ShaderCompiler & compiler, VkDevice device,
+                 const std::string & spirvPath, const std::vector<BindingSpec> & specs,
+                 uint32_t pushSize)
+{
+    std::vector<VkDescriptorSetLayoutBinding> bindings;
+    std::vector<VkDescriptorPoolSize> sizes;
+    for (const BindingSpec & spec : specs)
+    {
+        bindings.push_back(binding(spec.index, spec.type));
+        const auto existing = std::find_if(sizes.begin(), sizes.end(),
+                                           [&](const VkDescriptorPoolSize & s)
+                                           { return s.type == spec.type; });
+        if (existing == sizes.end())
+        {
+            sizes.push_back({spec.type, 1});
+        }
+        else
+        {
+            ++existing->descriptorCount;
+        }
+    }
+    layout = descriptors.createLayout(bindings);
+    descriptors.createPool(1, sizes);
+    set = descriptors.allocate(layout);
+
+    auto spirv = compiler.loadSPIRV(spirvPath);
+    VkShaderModule module = compiler.createShaderModule(spirv);
+    VkPipelineLayout pipelineLayout = pipeline.createPipelineLayout(device, layout, pushSize,
+                                                                    VK_SHADER_STAGE_COMPUTE_BIT);
+    pipeline.createComputePipeline(device, module, pipelineLayout);
+    compiler.destroyShaderModule(module);
+}
+
 } // namespace
 
 RelightPass::RelightPass(Device & device, uint32_t width, uint32_t height,
                          const std::string & shaderDir)
     : m_device(device), m_width(width), m_height(height),
       m_prepareDescriptors(device.handle()), m_gbufferDescriptors(device.handle()),
-      m_lightingDescriptors(device.handle())
+      m_lightingDescriptors(device.handle()), m_gbufferMeshDescriptors(device.handle()),
+      m_lightingMeshDescriptors(device.handle())
 {
     // A throw below (a missing shader file is the common one) skips the
     // destructor, so the raw handles created so far are released here.
     try
     {
+        m_shaderDir = shaderDir;
         VkCommandPoolCreateInfo poolInfo{};
         poolInfo.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
         poolInfo.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
@@ -152,6 +200,8 @@ void RelightPass::release()
     m_preparePipeline.destroy(dev);
     m_gbufferPipeline.destroy(dev);
     m_lightingPipeline.destroy(dev);
+    m_gbufferMeshPipeline.destroy(dev);
+    m_lightingMeshPipeline.destroy(dev);
     if (m_commandPool != VK_NULL_HANDLE)
     {
         vkDestroyCommandPool(dev, m_commandPool, nullptr);
@@ -206,12 +256,71 @@ void RelightPass::createPipelines(const std::string & shaderDir)
           "deferred_lighting", 7, 1, 0);
 }
 
+void RelightPass::ensureMeshPipelines()
+{
+    if (m_meshPipelinesBuilt)
+    {
+        return;
+    }
+    // The lit kernels come from the same shader directory; a 1.1 directory fails here, and only
+    // for lit mesh frames.
+    VkDevice dev = m_device.handle();
+    ShaderCompiler compiler(dev);
+    // gbuffer_rasterize_mesh (mesh_lit_common.slangh): the splat walk's inputs (0-3), layer A's four
+    // planes (4-7), MeshLayerParams (9), opaqueDC (10), the fragment records (11), Tf (12) and the
+    // lit payload (14). Push: the camera.
+    buildKernel(m_gbufferMeshDescriptors, m_gbufferMeshLayout, m_gbufferMeshSet, m_gbufferMeshPipeline,
+                compiler, dev, m_shaderDir + "/gbuffer_rasterize_mesh.comp.spv",
+                {{mesh_lit::kGbufferMeshProjectedBinding, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER},
+                 {mesh_lit::kGbufferMeshSortedValuesBinding, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER},
+                 {mesh_lit::kGbufferMeshTileRangesBinding, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER},
+                 {mesh_lit::kGbufferMeshSurfelsBinding, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER},
+                 {mesh_lit::kGbufferMeshPlane1Binding, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER},
+                 {mesh_lit::kGbufferMeshPlane2Binding, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER},
+                 {mesh_lit::kGbufferMeshPlane3Binding, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER},
+                 {mesh_lit::kGbufferMeshPlane4Binding, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER},
+                 {mesh_lit::kGbufferMeshLayerBinding, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER},
+                 {mesh_lit::kGbufferMeshOpaqueBinding, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE},
+                 {mesh_lit::kGbufferMeshFragmentBinding, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER},
+                 {mesh_lit::kGbufferMeshTransmittanceBinding, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE},
+                 {mesh_lit::kMeshLitExtraBinding, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER}},
+                sizeof(CameraUniforms));
+
+    // deferred_lighting_mesh (mesh_lit_common.slangh): layer A's planes (0-3), layer B (4-6),
+    // opaqueDC (7), Tf (8), the lights and params (9-10), the two visibilities (11-12), the lit
+    // buffer (13) and the lit image (14). No push constant.
+    buildKernel(m_lightingMeshDescriptors, m_lightingMeshLayout, m_lightingMeshSet, m_lightingMeshPipeline,
+                compiler, dev, m_shaderDir + "/deferred_lighting_mesh.comp.spv",
+                {{mesh_lit::kDeferredMeshPlane1Binding, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER},
+                 {mesh_lit::kDeferredMeshPlane2Binding, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER},
+                 {mesh_lit::kDeferredMeshPlane3Binding, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER},
+                 {mesh_lit::kDeferredMeshPlane4Binding, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER},
+                 {mesh_lit::kDeferredMeshLayerB0Binding, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE},
+                 {mesh_lit::kDeferredMeshLayerB1Binding, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE},
+                 {mesh_lit::kDeferredMeshLayerB2Binding, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE},
+                 {mesh_lit::kDeferredMeshOpaqueBinding, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE},
+                 {mesh_lit::kDeferredMeshTransmittanceBinding, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE},
+                 {mesh_lit::kDeferredMeshLightsBinding, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER},
+                 {mesh_lit::kDeferredMeshParamsBinding, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER},
+                 {mesh_lit::kDeferredMeshVisibilityABinding, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER},
+                 {mesh_lit::kDeferredMeshVisibilityBBinding, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER},
+                 {mesh_lit::kDeferredMeshLitBufferBinding, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER},
+                 {mesh_lit::kDeferredMeshLitImageBinding, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE}},
+                0);
+
+    m_meshLayerParams = std::make_unique<Buffer>(
+        m_device, sizeof(mesh_gpu::MeshLayerParams),
+        VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+    m_meshPipelinesBuilt = true;
+}
+
 void RelightPass::allocatePixelBuffers()
 {
     const VkDeviceSize pixels = static_cast<VkDeviceSize>(m_width) * m_height;
     m_gNormalDepth = std::make_unique<Buffer>(m_device, pixels * sizeof(glm::vec4));
     m_gBaseRoughness = std::make_unique<Buffer>(m_device, pixels * sizeof(glm::vec4));
     m_gMetalAmbientCoverage = std::make_unique<Buffer>(m_device, pixels * sizeof(glm::vec4));
+    m_gEmission = std::make_unique<Buffer>(m_device, pixels * sizeof(glm::vec4));
     m_visibility = std::make_unique<Buffer>(m_device, pixels * kMaxLights * sizeof(float));
     m_litBuffer = std::make_unique<Buffer>(m_device, pixels * sizeof(glm::vec4));
     m_litImage = std::make_unique<Image>(m_device, m_width, m_height, VK_FORMAT_R32G32B32A32_SFLOAT,
@@ -240,6 +349,9 @@ void RelightPass::resize(uint32_t width, uint32_t height)
 {
     m_width = width;
     m_height = height;
+    // Layer B's visibility is re-allocated by the next lit mesh frame that needs it.
+    m_visibilityB.reset();
+    m_visibilityBCache.reset();
     allocatePixelBuffers();
 }
 
@@ -259,7 +371,8 @@ void RelightPass::submitAndWait(VkCommandBuffer handle, const char * what)
     vkDestroyFence(dev, fence, nullptr);
 }
 
-void RelightPass::runGBuffer(const ForwardPass & forward, const RelightBufferViews & relight)
+void RelightPass::dispatchGBuffer(const ForwardPass & forward, const RelightBufferViews & relight,
+                                  const MeshLayerInputs * layer)
 {
     const ForwardRunRecord & last = forward.lastRun();
     VK_VALIDATE(last.valid && last.completed,
@@ -277,10 +390,22 @@ void RelightPass::runGBuffer(const ForwardPass & forward, const RelightBufferVie
     }
 
     // Bound fresh every run (run waits for completion, so no pending use).
-    bindView(m_prepareDescriptors, m_prepareSet, 0, params.means);
-    bindView(m_prepareDescriptors, m_prepareSet, 1, params.scales);
-    bindView(m_prepareDescriptors, m_prepareSet, 2, params.rotations);
-    bindView(m_prepareDescriptors, m_prepareSet, 3, params.shCoefficients);
+    // With no Gaussians the streams are not allocated: the prepare pass is not dispatched, so the
+    // dummy stands in for them.
+    if (count > 0)
+    {
+        bindView(m_prepareDescriptors, m_prepareSet, 0, params.means);
+        bindView(m_prepareDescriptors, m_prepareSet, 1, params.scales);
+        bindView(m_prepareDescriptors, m_prepareSet, 2, params.rotations);
+        bindView(m_prepareDescriptors, m_prepareSet, 3, params.shCoefficients);
+    }
+    else
+    {
+        for (uint32_t index = 0; index < 4; ++index)
+        {
+            bindWhole(m_prepareDescriptors, m_prepareSet, index, *m_dummy);
+        }
+    }
     PrepareParams prepare{};
     prepare.cameraPosition = camera.cameraPositionWorld;
     prepare.count = count;
@@ -302,10 +427,40 @@ void RelightPass::runGBuffer(const ForwardPass & forward, const RelightBufferVie
     optional(7, relight.visibility, kHasVisibility);
     bindWhole(m_prepareDescriptors, m_prepareSet, 8, *m_surfels);
 
-    bindWhole(m_gbufferDescriptors, m_gbufferSet, 0, forward.projected());
-    bindWhole(m_gbufferDescriptors, m_gbufferSet, 1, forward.sortedValues());
-    bindWhole(m_gbufferDescriptors, m_gbufferSet, 2, forward.tileRanges());
-    bindWhole(m_gbufferDescriptors, m_gbufferSet, 3, *m_surfels);
+    // The splat walk's inputs. The legacy kernel and the mesh kernel share bindings 0-3; the
+    // mesh kernel adds its layer.
+    DescriptorSet & walk = layer ? m_gbufferMeshDescriptors : m_gbufferDescriptors;
+    const VkDescriptorSet walkSet = layer ? m_gbufferMeshSet : m_gbufferSet;
+    const Pipeline & pipeline = layer ? m_gbufferMeshPipeline : m_gbufferPipeline;
+    bindWhole(walk, walkSet, 0, forward.projected());
+    bindWhole(walk, walkSet, 1, forward.sortedValues());
+    bindWhole(walk, walkSet, 2, forward.tileRanges());
+    bindWhole(walk, walkSet, 3, *m_surfels);
+    if (layer != nullptr)
+    {
+        // Layer A's planes (the fourth is the emission), the layer parameters, the MeshOpaqueDC
+        // and Tf the layer was rendered into, and the fragment records with their lit payload.
+        bindWhole(walk, walkSet, mesh_lit::kGbufferMeshPlane1Binding, *m_gNormalDepth);
+        bindWhole(walk, walkSet, mesh_lit::kGbufferMeshPlane2Binding, *m_gBaseRoughness);
+        bindWhole(walk, walkSet, mesh_lit::kGbufferMeshPlane3Binding, *m_gMetalAmbientCoverage);
+        bindWhole(walk, walkSet, mesh_lit::kGbufferMeshPlane4Binding, *m_gEmission);
+        walk.bindBuffer(walkSet, mesh_lit::kGbufferMeshLayerBinding, m_meshLayerParams->handle(), 0,
+                        m_meshLayerParams->size(), VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER);
+        walk.bindImage(walkSet, mesh_lit::kGbufferMeshOpaqueBinding, layer->opaque(), VK_NULL_HANDLE,
+                       VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
+        walk.bindImage(walkSet, mesh_lit::kGbufferMeshTransmittanceBinding, layer->transmittance(),
+                       VK_NULL_HANDLE, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
+        if (layer->hasFragments())
+        {
+            bindView(walk, walkSet, mesh_lit::kGbufferMeshFragmentBinding, layer->fragments());
+            bindView(walk, walkSet, mesh_lit::kMeshLitExtraBinding, layer->litExtra());
+        }
+        else
+        {
+            bindWhole(walk, walkSet, mesh_lit::kGbufferMeshFragmentBinding, *m_dummy);
+            bindWhole(walk, walkSet, mesh_lit::kMeshLitExtraBinding, *m_dummy);
+        }
+    }
 
     VkDevice dev = m_device.handle();
     VK_CHECK(vkResetCommandPool(dev, m_commandPool, 0), "Failed to reset RelightPass command pool");
@@ -321,27 +476,60 @@ void RelightPass::runGBuffer(const ForwardPass & forward, const RelightBufferVie
                             m_prepareSet, dispatchGroups(count, kWorkgroupSize), 1, 1);
         cmd.bufferBarrier(m_surfels->handle(), VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
     }
-    cmd.pushConstants(m_gbufferPipeline.getLayout(), VK_SHADER_STAGE_COMPUTE_BIT,
-                      sizeof(CameraUniforms), &camera);
-    cmd.dispatchCompute(m_gbufferPipeline.getHandle(), m_gbufferPipeline.getLayout(), m_gbufferSet,
-                        camera.tilesX, camera.tilesY, 1);
+    if (layer != nullptr)
+    {
+        const mesh_gpu::MeshLayerParams layerParams{
+            layer->hasFragments() ? mesh_gpu::kMeshLayerHasFragments : mesh_gpu::kMeshLayerReservedFlags,
+            layer->occlusionDepthBias(), 0u, layer->keysMonotone() ? 1u : 0u};
+        vkCmdUpdateBuffer(cmd.getHandle(), m_meshLayerParams->handle(), 0, sizeof(layerParams),
+                          &layerParams);
+        cmd.bufferBarrier(m_meshLayerParams->handle(), VK_ACCESS_TRANSFER_WRITE_BIT,
+                          VK_ACCESS_SHADER_READ_BIT);
+    }
+    cmd.pushConstants(pipeline.getLayout(), VK_SHADER_STAGE_COMPUTE_BIT, sizeof(CameraUniforms),
+                      &camera);
+    cmd.dispatchCompute(pipeline.getHandle(), pipeline.getLayout(), walkSet, camera.tilesX,
+                        camera.tilesY, 1);
 
     Device::recordGlobalBarrier(cmd.getHandle()); // see Device: queue contract
     cmd.end();
     submitAndWait(cmd.getHandle(), "Failed to run RelightPass G-buffer");
 }
 
-void RelightPass::runLighting(const ForwardPass & forward, const std::vector<Light> & lights,
-                              const EnvironmentLight & environment,
-                              const LightingSettings & settings, bool resetVisibility)
+void RelightPass::runGBuffer(const ForwardPass & forward, const RelightBufferViews & relight)
 {
-    const ForwardRunRecord & last = forward.lastRun();
-    VK_VALIDATE(last.valid && last.completed,
-                "RelightPass::runLighting: the last forward run did not complete");
+    dispatchGBuffer(forward, relight, nullptr);
+}
+
+void RelightPass::runGBufferMesh(const ForwardPass * forward, const RelightBufferViews & relight,
+                                 const MeshLayerInputs & layer)
+{
+    if (forward == nullptr)
+    {
+        // A mesh-only frame without a splat chain: layer A has no splats and no fragments, so
+        // its planes are empty (coverage 0). Tf was set to 1 by the lit layer.
+        m_device.immediateSubmit(
+            [this](VkCommandBuffer cmd)
+            {
+                vkCmdFillBuffer(cmd, m_gNormalDepth->handle(), 0, VK_WHOLE_SIZE, 0);
+                vkCmdFillBuffer(cmd, m_gBaseRoughness->handle(), 0, VK_WHOLE_SIZE, 0);
+                vkCmdFillBuffer(cmd, m_gMetalAmbientCoverage->handle(), 0, VK_WHOLE_SIZE, 0);
+                vkCmdFillBuffer(cmd, m_gEmission->handle(), 0, VK_WHOLE_SIZE, 0);
+            });
+        return;
+    }
+    ensureMeshPipelines();
+    dispatchGBuffer(*forward, relight, &layer);
+}
+
+void RelightPass::dispatchLighting(const CameraUniforms & camera, const std::vector<Light> & lights,
+                                   const EnvironmentLight & environment,
+                                   const LightingSettings & settings, bool resetVisibility,
+                                   const MeshLayerInputs * layer)
+{
     VK_VALIDATE(lights.size() <= kMaxLights,
                 "RelightPass::runLighting: more than kMaxLights (" + std::to_string(kMaxLights)
                     + ") lights");
-    const CameraUniforms & camera = last.camera;
 
     LightingParams params{};
     params.cameraToWorld = glm::inverse(camera.worldToCamera);
@@ -367,6 +555,38 @@ void RelightPass::runLighting(const ForwardPass & forward, const std::vector<Lig
         packed[i] = packLight(lights[i]);
     }
 
+    DescriptorSet & set = layer ? m_lightingMeshDescriptors : m_lightingDescriptors;
+    const VkDescriptorSet target = layer ? m_lightingMeshSet : m_lightingSet;
+    const Pipeline & pipeline = layer ? m_lightingMeshPipeline : m_lightingPipeline;
+    if (layer != nullptr)
+    {
+        // Layer A's planes, layer B's planes and the composite's inputs. Layer B's visibility is
+        // its own buffer when one is allocated, and the layer A buffer otherwise (ShadowMode::None
+        // and the ones that bind one visibility for both layers).
+        bindWhole(set, target, mesh_lit::kDeferredMeshPlane1Binding, *m_gNormalDepth);
+        bindWhole(set, target, mesh_lit::kDeferredMeshPlane2Binding, *m_gBaseRoughness);
+        bindWhole(set, target, mesh_lit::kDeferredMeshPlane3Binding, *m_gMetalAmbientCoverage);
+        bindWhole(set, target, mesh_lit::kDeferredMeshPlane4Binding, *m_gEmission);
+        set.bindImage(target, mesh_lit::kDeferredMeshLayerB0Binding, layer->layerB0(), VK_NULL_HANDLE,
+                      VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
+        set.bindImage(target, mesh_lit::kDeferredMeshLayerB1Binding, layer->layerB1(), VK_NULL_HANDLE,
+                      VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
+        set.bindImage(target, mesh_lit::kDeferredMeshLayerB2Binding, layer->layerB2(), VK_NULL_HANDLE,
+                      VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
+        set.bindImage(target, mesh_lit::kDeferredMeshOpaqueBinding, layer->opaque(), VK_NULL_HANDLE,
+                      VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
+        set.bindImage(target, mesh_lit::kDeferredMeshTransmittanceBinding, layer->transmittance(),
+                      VK_NULL_HANDLE, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
+        bindWhole(set, target, mesh_lit::kDeferredMeshLightsBinding, *m_lights);
+        bindWhole(set, target, mesh_lit::kDeferredMeshParamsBinding, *m_params);
+        bindWhole(set, target, mesh_lit::kDeferredMeshVisibilityABinding, *m_visibility);
+        bindWhole(set, target, mesh_lit::kDeferredMeshVisibilityBBinding,
+                  m_visibilityB ? *m_visibilityB : *m_visibility);
+        bindWhole(set, target, mesh_lit::kDeferredMeshLitBufferBinding, *m_litBuffer);
+        set.bindImage(target, mesh_lit::kDeferredMeshLitImageBinding, m_litImage->getImageView(),
+                      VK_NULL_HANDLE, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
+    }
+
     VkDevice dev = m_device.handle();
     VK_CHECK(vkResetCommandPool(dev, m_commandPool, 0), "Failed to reset RelightPass command pool");
     CommandBuffer cmd(dev, m_commandPool);
@@ -380,17 +600,119 @@ void RelightPass::runLighting(const ForwardPass & forward, const std::vector<Lig
     {
         vkCmdFillBuffer(handle, m_visibility->handle(), 0, VK_WHOLE_SIZE, 0x3F800000u);
     }
+    if (layer != nullptr && m_visibilityB && resetVisibility)
+    {
+        // Layer B's visibility is all ones with no shadows. Otherwise the shadow source wrote it,
+        // or the caller mirrored or cleared it (copyVisibilityToB, clearVisibilityB).
+        vkCmdFillBuffer(handle, m_visibilityB->handle(), 0, VK_WHOLE_SIZE, 0x3F800000u);
+    }
     // Transfer writes above -> the lighting kernel's reads.
     Device::recordGlobalBarrier(handle);
 
     m_litImage->transitionLayout(handle, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
-    cmd.dispatchCompute(m_lightingPipeline.getHandle(), m_lightingPipeline.getLayout(),
-                        m_lightingSet, dispatchGroups(m_width, kTileSize),
-                        dispatchGroups(m_height, kTileSize), 1);
+    cmd.dispatchCompute(pipeline.getHandle(), pipeline.getLayout(), target,
+                        dispatchGroups(m_width, kTileSize), dispatchGroups(m_height, kTileSize), 1);
 
     Device::recordGlobalBarrier(handle); // see Device: queue contract
     cmd.end();
     submitAndWait(handle, "Failed to run RelightPass lighting");
+}
+
+void RelightPass::runLighting(const ForwardPass & forward, const std::vector<Light> & lights,
+                              const EnvironmentLight & environment,
+                              const LightingSettings & settings, bool resetVisibility)
+{
+    const ForwardRunRecord & last = forward.lastRun();
+    VK_VALIDATE(last.valid && last.completed,
+                "RelightPass::runLighting: the last forward run did not complete");
+    dispatchLighting(last.camera, lights, environment, settings, resetVisibility, nullptr);
+}
+
+void RelightPass::runLightingMesh(const CameraUniforms & camera, const std::vector<Light> & lights,
+                                  const EnvironmentLight & environment,
+                                  const LightingSettings & settings, bool resetVisibility,
+                                  const MeshLayerInputs & layer)
+{
+    ensureMeshPipelines();
+    dispatchLighting(camera, lights, environment, settings, resetVisibility, &layer);
+}
+
+void RelightPass::copyVisibilityToB()
+{
+    if (!m_visibilityB)
+    {
+        return;
+    }
+    m_device.immediateSubmit(
+        [this](VkCommandBuffer cmd)
+        {
+            const VkBufferCopy region{0, 0, m_visibilityB->size()};
+            vkCmdCopyBuffer(cmd, m_visibility->handle(), m_visibilityB->handle(), 1, &region);
+        });
+}
+
+void RelightPass::clearVisibilityB()
+{
+    if (!m_visibilityB)
+    {
+        return;
+    }
+    m_device.immediateSubmit(
+        [this](VkCommandBuffer cmd)
+        { vkCmdFillBuffer(cmd, m_visibilityB->handle(), 0, VK_WHOLE_SIZE, 0x3F800000u); });
+}
+
+void RelightPass::saveVisibilityB()
+{
+    if (!m_visibilityB)
+    {
+        return;
+    }
+    if (!m_visibilityBCache || m_visibilityBCache->size() != m_visibilityB->size())
+    {
+        m_visibilityBCache = std::make_unique<Buffer>(m_device, m_visibilityB->size());
+    }
+    m_device.immediateSubmit(
+        [this](VkCommandBuffer cmd)
+        {
+            const VkBufferCopy region{0, 0, m_visibilityB->size()};
+            vkCmdCopyBuffer(cmd, m_visibilityB->handle(), m_visibilityBCache->handle(), 1, &region);
+        });
+}
+
+void RelightPass::restoreVisibilityB()
+{
+    if (!m_visibilityB)
+    {
+        return;
+    }
+    VK_VALIDATE(m_visibilityBCache && m_visibilityBCache->size() == m_visibilityB->size(),
+                "RelightPass::restoreVisibilityB: no saved layer B of this size");
+    m_device.immediateSubmit(
+        [this](VkCommandBuffer cmd)
+        {
+            const VkBufferCopy region{0, 0, m_visibilityB->size()};
+            vkCmdCopyBuffer(cmd, m_visibilityBCache->handle(), m_visibilityB->handle(), 1, &region);
+        });
+}
+
+void RelightPass::setLayerBVisibility(bool needed)
+{
+    if (!needed)
+    {
+        m_visibilityB.reset();
+        m_visibilityBCache.reset();
+        return;
+    }
+    if (m_visibilityB)
+    {
+        return;
+    }
+    const VkDeviceSize pixels = static_cast<VkDeviceSize>(m_width) * m_height;
+    m_visibilityB = std::make_unique<Buffer>(m_device, pixels * kMaxLights * sizeof(float));
+    m_device.immediateSubmit(
+        [this](VkCommandBuffer cmd)
+        { vkCmdFillBuffer(cmd, m_visibilityB->handle(), 0, VK_WHOLE_SIZE, 0x3F800000u); });
 }
 
 void RelightPass::clearVisibility()
@@ -406,3 +728,4 @@ void RelightPass::prepareLitForRead(VkCommandBuffer cmd)
 }
 
 } // namespace sabercat
+

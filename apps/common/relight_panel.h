@@ -28,6 +28,10 @@ struct RelightPanelState
 
     // Grouped by size, largest first, so the struct has no interior padding.
     std::vector<Light> lights;
+    // Parallel to lights (kept the same size by drawRelightPanel). 1 = a Rect light aims at
+    // the scene center, as always; 0 = its axes are its own (set by the Studio gizmo's rotate).
+    // Kept out of Light: its bytes are hashed into the frame cache key.
+    std::vector<uint8_t> aimAtCenter;
     std::string bakeStatus;
     uint64_t bakedGeneration = UINT64_MAX; // storage generation the bake was made for
 
@@ -41,14 +45,22 @@ struct RelightPanelState
     int rtQuality = 0; // exact, balanced, fast
     int visibilityDebug = 0; // off, |error| vs reference, sample locations
     int bakeDirections = 256;
+    int selectedLight = -1; // the light row picked in the panel (allowSelection), or -1
 
     bool enabled = false; // relighting on
     bool progressiveShadows = true;
     bool placed = false; // default lights placed for the current scene
 };
 
+// The bounds lights are placed in and aimed at: the loaded splats and the visible
+// mesh instances together (app::unionBounds of the renderer's two bounds).
+SceneBounds relightSceneBounds(const Renderer & renderer);
+
 // Draws the Relight window and pushes its settings to the renderer. Call once
 // per frame between ImGui::NewFrame() and ImGui::Render().
-void drawRelightPanel(Renderer & renderer, RelightPanelState & state);
+// allowSelection (the Studio passes true): each light row is selectable into
+// selectedLight, and a Rect light shows an "Aim at scene center" checkbox. The Viewer
+// keeps false: no light selection, and every Rect light aims at the scene center.
+void drawRelightPanel(Renderer & renderer, RelightPanelState & state, bool allowSelection = false);
 
 } // namespace sabercat::app

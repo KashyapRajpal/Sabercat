@@ -34,7 +34,7 @@ std::vector<std::string> scanSceneDirectory(const std::string & directory)
                           [](unsigned char c) { return std::tolower(c); });
 
             if (ext == ".ply" || ext == ".splat" || ext == ".spz" || ext == ".ksplat" || ext == ".sog" ||
-                ext == ".gltf" || ext == ".glb")
+                ext == ".gltf" || ext == ".glb" || ext == ".obj")
             {
                 scenes.push_back(entry.path().string());
             }

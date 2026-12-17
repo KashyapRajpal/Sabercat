@@ -98,10 +98,16 @@ void BorrowedVulkanHost::create(const std::vector<const char *> & windowExtensio
     }
     VK_VALIDATE(family != UINT32_MAX, "No queue family with graphics and compute on the GPU");
 
+    // Ray tracing stays None here (the host never enables it). Mesh rendering
+    // is IfSupported: the family above has graphics, so meshes run on the
+    // submit queue, and its optional bits (independentBlend for the OIT pass
+    // among them) are declared exactly when the GPU has them.
     sabercat::DeviceRequirements requirements(
         gpu, {sabercat::DeviceRequirements::Need::IfSupported,
               presentation ? sabercat::DeviceRequirements::Need::Required
-                           : sabercat::DeviceRequirements::Need::None});
+                           : sabercat::DeviceRequirements::Need::None,
+              sabercat::DeviceRequirements::Need::None,
+              sabercat::DeviceRequirements::Need::IfSupported});
     const float priority = 1.0f;
     VkDeviceQueueCreateInfo qci{};
     qci.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;

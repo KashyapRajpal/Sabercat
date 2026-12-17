@@ -71,6 +71,41 @@ struct DeviceFeatures
     // (own family, or a second queue index within a shared family) --
     // required for the async compute overlap in design rule 5.
     bool hasDedicatedComputeQueue = false;
+
+    // Capability report (1.2). queryFeatures() fills it from the GPU; a
+    // created or adopted Device then overwrites the enable-able bits with what
+    // is enabled (created) or declared (adopted), so these never claim more.
+    // Smallest shading-rate attachment texel (VK_KHR_fragment_shading_rate).
+    // Set only when fragmentShadingRate is enabled; zero otherwise.
+    uint32_t shadingRateTexelWidth = 0;
+    uint32_t shadingRateTexelHeight = 0;
+    // Largest sample count present in both the color and depth framebuffer
+    // limits, so one MSAA target can serve either attachment kind.
+    uint32_t maxMsaaSamples = 0;
+    // Workgroup shared-memory budget in bytes; bounds how much scratch a
+    // compute kernel may declare per workgroup.
+    uint32_t maxComputeSharedMemory = 0;
+
+    // The queue family Sabercat submits compute work to also has graphics,
+    // so graphics work can share the submit queue without a family change.
+    bool graphicsOnSubmitQueue = false;
+    // Derived: graphicsOnSubmitQueue && fragmentStoresAndAtomics && dynamicRendering,
+    // with the last two as enabled or declared.
+    bool meshRendering = false;
+    // Variable-rate shading through a shading-rate attachment: coarse shading
+    // in low-detail regions. Needs the extension plus its attachment feature.
+    bool fragmentShadingRate = false;
+    // MSAA depth can be resolved by taking the maximum sample in hardware.
+    bool depthResolveMax = false;
+    // Non-uniform indexing into sampled-image arrays (bindless textures).
+    bool sampledImageNonUniformIndexing = false;
+    // Fragment shaders may write storage buffers/images and use atomics.
+    bool fragmentStoresAndAtomics = false;
+    // Anisotropic texture filtering, for sampling at grazing angles.
+    bool samplerAnisotropy = false;
+    // Color attachments of one pass may use different blend states (the
+    // weighted OIT pass). Enabled or declared, like the other bits here.
+    bool independentBlend = false;
 };
 
 // The Vulkan API version Sabercat targets. A borrowed instance and
@@ -107,8 +142,28 @@ struct EnabledDeviceFeatures
     // required by GaussianAccelerationStructure and gaussianTransmittance.
     // (Fills the struct's last byte: 4 + 4 x 1 B, no padding.)
     bool rayQuery = false;
+    // VkPhysicalDeviceFeatures::fragmentStoresAndAtomics: fragment shaders may
+    // write storage buffers and images and use atomics. Mesh transparency needs it.
+    bool fragmentStoresAndAtomics = false;
+    // VK_KHR_fragment_shading_rate (device extension) with
+    // attachmentFragmentShadingRate: shading-rate attachments for variable-rate shading.
+    bool fragmentShadingRate = false;
+    // VkPhysicalDeviceVulkan12Features::runtimeDescriptorArray and
+    // shaderSampledImageArrayNonUniformIndexing: non-uniform indexing into
+    // sampled-image arrays.
+    bool sampledImageNonUniformIndexing = false;
+    // VkPhysicalDeviceFeatures::samplerAnisotropy: anisotropic texture filtering.
+    bool samplerAnisotropy = false;
+    // VkPhysicalDeviceFeatures::independentBlend: color attachments of one pass
+    // may use different blend states. The weighted OIT pass needs it.
+    bool independentBlend = false;
+    // Reserved, must stay false (Device::adopt does not read them). They keep
+    // the struct padding-free at 16 B and leave room for later bits.
+    bool reserved0 = false;
+    bool reserved1 = false;
+    bool reserved2 = false;
 };
-static_assert(sizeof(EnabledDeviceFeatures) == 8, "EnabledDeviceFeatures must stay padding-free");
+static_assert(sizeof(EnabledDeviceFeatures) == 16, "EnabledDeviceFeatures must stay padding-free");
 
 // Everything Sabercat needs a device to be created with, for an
 // application creating one to lend (model B) -- and what Device itself uses
@@ -141,6 +196,12 @@ class DeviceRequirements
         // Acceleration structures + ray query + buffer device
         // address, for GaussianAccelerationStructure / gaussianTransmittance.
         Need rayTracing = Need::None;
+        // Mesh rendering: dynamicRendering, fragmentStoresAndAtomics and the
+        // optional bits the mesh path uses (samplerAnisotropy, independentBlend,
+        // shading-rate attachments, non-uniform sampled-image indexing).
+        // Required throws when dynamicRendering or fragmentStoresAndAtomics is
+        // missing; the optional bits never throw.
+        Need meshes = Need::None;
     };
 
     // Throws (std::runtime_error) if the GPU fails validatePhysicalDevice()
@@ -191,6 +252,7 @@ class DeviceRequirements
     VkPhysicalDeviceShaderAtomicFloatFeaturesEXT m_atomicFloat{};
     VkPhysicalDeviceAccelerationStructureFeaturesKHR m_accelerationStructure{};
     VkPhysicalDeviceRayQueryFeaturesKHR m_rayQuery{};
+    VkPhysicalDeviceFragmentShadingRateFeaturesKHR m_shadingRate{};
     VkBaseOutStructure * m_tail = nullptr;
     std::vector<const char *> m_deviceExtensions;
     std::vector<const char *> m_instanceExtensions;
@@ -390,6 +452,23 @@ class Device
     // time -- call it from attachSurface() once a surface is available.
     bool supportsPresent(VkSurfaceKHR surface) const;
 
+    // Whether the submit queue's family has VK_QUEUE_GRAPHICS_BIT. Mesh
+    // rendering runs graphics work on the submit queue, so it needs this.
+    bool submitQueueSupportsGraphics() const
+    {
+        return m_submitQueueSupportsGraphics;
+    }
+    // True when mesh rendering can run on this Device: the submit queue's
+    // family has graphics, and dynamicRendering and fragmentStoresAndAtomics
+    // are enabled (created) or declared (adopted).
+    bool meshRenderingSupported() const
+    {
+        return m_features.meshRendering;
+    }
+    // Throws std::runtime_error naming the first unmet mesh requirement, with
+    // the submit queue's family index and queue flags for the queue case.
+    void requireMeshRendering() const;
+
   private:
     void createInstance(const std::vector<const char *> & instanceExtensions,
                         bool enableValidation);
@@ -397,6 +476,7 @@ class Device
     void pickPhysicalDevice();
     void queryFeatures();
     void createLogicalDevice(bool enableValidation);
+    void reportEnabledFeatures(const EnabledDeviceFeatures & enabled);
     void createAllocator();
     void createTransferPool();
 
@@ -418,6 +498,7 @@ class Device
     EnabledDeviceFeatures m_enabled{};
     bool m_validationEnabled = false;
     bool m_surfaceExtensionEnabled = false;
+    bool m_submitQueueSupportsGraphics = false;
 };
 
 } // namespace sabercat

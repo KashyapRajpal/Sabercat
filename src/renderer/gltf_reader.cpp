@@ -9,20 +9,22 @@
 
 #include <algorithm>
 #include <array>
-#include <bit>
-#include <cctype>
 #include <cmath>
-#include <cstdint>
+#include <cstddef>
 #include <cstring>
+#include <cstdint>
 #include <filesystem>
-#include <fstream>
 #include <limits>
 #include <memory>
-#include <nlohmann/json.hpp>
+#include <system_error>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
 
+#include "asset_path.h"
+#include "gltf_common.h"
+#include "image_decoder.h"
 #include "sabercat/gaussian_cloud.h"
 #include "sabercat/logger.h"
 #include "sabercat/parallel_for.h"
@@ -30,10 +32,7 @@
 #include "sabercat/vk_check.h"
 #include "sh_rotation.h"
 
-// glTF buffers are little-endian by definition, and accessors are decoded with
-// memcpy straight from them.
-static_assert(std::endian::native == std::endian::little,
-              "GltfReader assumes a little-endian host (glTF data is little-endian)");
+// glTF buffers are little-endian by definition (checked in gltf_common.cpp).
 
 namespace sabercat
 {
@@ -41,7 +40,8 @@ namespace sabercat
 namespace
 {
 
-using Json = nlohmann::json;
+using namespace gltf;
+namespace fs = std::filesystem;
 
 // --- KHR_gaussian_splatting (ratified) ---
 constexpr const char * kExtensionName = "KHR_gaussian_splatting";
@@ -64,35 +64,9 @@ constexpr spz::CoordinateSystem kSpzGltfCoordinateSystem = spz::CoordinateSystem
 // Extensions this reader can honor when a file lists them in
 // extensionsRequired. KHR_mesh_quantization only widens POSITION's allowed
 // component types, which the generic accessor decode already handles.
-constexpr std::array<const char *, 3> kSupportedRequiredExtensions = {
+constexpr std::array<std::string_view, 3> kSplatRequiredExtensions = {
     "KHR_gaussian_splatting", "KHR_mesh_quantization", kSpzExtensionName};
 
-// --- glTF 2.0 enums ---
-constexpr int kComponentByte = 5120;
-constexpr int kComponentUnsignedByte = 5121;
-constexpr int kComponentShort = 5122;
-constexpr int kComponentUnsignedShort = 5123;
-constexpr int kComponentUnsignedInt = 5125;
-constexpr int kComponentFloat = 5126;
-
-constexpr int kModePoints = 0;
-constexpr int kModeDefault = 4; // TRIANGLES -- what an absent `mode` means
-
-// --- .glb container ---
-constexpr uint32_t kGlbMagic = 0x46546C67; // "glTF"
-constexpr uint32_t kGlbVersion = 2;
-constexpr uint32_t kGlbChunkJson = 0x4E4F534A; // "JSON"
-constexpr uint32_t kGlbChunkBin = 0x004E4942;  // "BIN\0"
-constexpr size_t kGlbHeaderSize = 12;
-constexpr size_t kGlbChunkHeaderSize = 8;
-
-// bufferView.byteStride range from the glTF 2.0 schema.
-constexpr int64_t kMinByteStride = 4;
-constexpr int64_t kMaxByteStride = 252;
-
-// An accessor's count is attacker-controlled and, for a sparse-only accessor
-// (no bufferView), not bounded by any buffer -- cap it before allocating.
-constexpr int64_t kMaxAccessorCount = int64_t{1} << 28;
 
 constexpr int kMaxShDegree = 3; // the canonical layout holds 16 coefficients
 
@@ -121,376 +95,6 @@ using sh_rotation::matrixToQuaternion;
 using sh_rotation::quaternionToMatrix;
 using sh_rotation::shBandRotation;
 
-
-[[noreturn]] void fail(const std::string & path, const std::string & what)
-{
-    throw std::runtime_error("GltfReader: " + what + ": " + path);
-}
-
-// ---------------------------------------------------------------------------
-// File + container
-// ---------------------------------------------------------------------------
-
-std::vector<uint8_t> readWholeFile(const std::filesystem::path & file, const std::string & path)
-{
-    std::ifstream stream(file, std::ios::binary | std::ios::ate);
-    if (!stream.is_open())
-    {
-        fail(path, "failed to open '" + file.string() + "'");
-    }
-    const std::streamsize size = stream.tellg();
-    stream.seekg(0, std::ios::beg);
-    std::vector<uint8_t> bytes(static_cast<size_t>(std::max<std::streamsize>(size, 0)));
-    if (size > 0 && !stream.read(reinterpret_cast<char *>(bytes.data()), size))
-    {
-        fail(path, "truncated read of '" + file.string() + "'");
-    }
-    return bytes;
-}
-
-uint32_t readU32(const uint8_t * bytes)
-{
-    uint32_t value;
-    std::memcpy(&value, bytes, sizeof(value));
-    return value;
-}
-
-struct Container
-{
-    std::string jsonText;
-    const uint8_t * bin = nullptr; // GLB BIN chunk, if any (points into the file bytes)
-    size_t binSize = 0;
-};
-
-// A .glb is a 12-byte header then length-prefixed chunks: JSON first
-// (required), BIN second (optional); unknown chunk types are skipped, per spec.
-Container parseGlb(const std::vector<uint8_t> & file, const std::string & path)
-{
-    Container container;
-    if (file.size() < kGlbHeaderSize + kGlbChunkHeaderSize)
-    {
-        fail(path, "file is too small to be a .glb (" + std::to_string(file.size()) + " bytes)");
-    }
-    const uint32_t version = readU32(file.data() + 4);
-    const uint32_t length = readU32(file.data() + 8);
-    if (version != kGlbVersion)
-    {
-        fail(path,
-             "unsupported .glb container version " + std::to_string(version)
-                 + " (only 2 is defined)");
-    }
-    if (length != file.size())
-    {
-        fail(path,
-             ".glb header length " + std::to_string(length) + " does not match the file size "
-                 + std::to_string(file.size()));
-    }
-
-    size_t offset = kGlbHeaderSize;
-    bool first = true;
-    while (offset + kGlbChunkHeaderSize <= file.size())
-    {
-        const uint64_t chunkLength = readU32(file.data() + offset);
-        const uint32_t chunkType = readU32(file.data() + offset + 4);
-        const size_t dataOffset = offset + kGlbChunkHeaderSize;
-        if (dataOffset + chunkLength > file.size())
-        {
-            fail(path,
-                 ".glb chunk at byte " + std::to_string(offset) + " claims "
-                     + std::to_string(chunkLength) + " bytes, past the end of the file");
-        }
-        if (first)
-        {
-            if (chunkType != kGlbChunkJson)
-            {
-                fail(path, "the first .glb chunk must be JSON");
-            }
-            container.jsonText.assign(reinterpret_cast<const char *>(file.data() + dataOffset),
-                                      static_cast<size_t>(chunkLength));
-            first = false;
-        }
-        else if (chunkType == kGlbChunkBin && container.bin == nullptr)
-        {
-            container.bin = file.data() + dataOffset;
-            container.binSize = static_cast<size_t>(chunkLength);
-        }
-        offset = dataOffset + static_cast<size_t>(chunkLength);
-    }
-    if (first)
-    {
-        fail(path, ".glb has no JSON chunk");
-    }
-    return container;
-}
-
-// ---------------------------------------------------------------------------
-// Buffers (GLB BIN chunk, data: URIs, external files)
-// ---------------------------------------------------------------------------
-
-bool base64Value(char c, uint8_t & value)
-{
-    if (c >= 'A' && c <= 'Z')
-        value = static_cast<uint8_t>(c - 'A');
-    else if (c >= 'a' && c <= 'z')
-        value = static_cast<uint8_t>(c - 'a' + 26);
-    else if (c >= '0' && c <= '9')
-        value = static_cast<uint8_t>(c - '0' + 52);
-    else if (c == '+')
-        value = 62;
-    else if (c == '/')
-        value = 63;
-    else
-        return false;
-    return true;
-}
-
-std::vector<uint8_t> decodeBase64(const std::string & text, size_t begin, const std::string & path)
-{
-    std::vector<uint8_t> out;
-    out.reserve((text.size() - begin) / 4 * 3);
-    uint32_t accumulator = 0;
-    int bits = 0;
-    for (size_t i = begin; i < text.size(); ++i)
-    {
-        const char c = text[i];
-        if (c == '=')
-        {
-            break; // padding ends the payload
-        }
-        uint8_t value = 0;
-        if (!base64Value(c, value))
-        {
-            fail(path, "invalid character in a base64 data URI");
-        }
-        accumulator = (accumulator << 6) | value;
-        bits += 6;
-        if (bits >= 8)
-        {
-            bits -= 8;
-            out.push_back(static_cast<uint8_t>((accumulator >> bits) & 0xFF));
-        }
-    }
-    return out;
-}
-
-// glTF URIs are RFC 3986 references: a relative file name may be
-// percent-encoded (e.g. a space as %20).
-std::string percentDecode(const std::string & uri)
-{
-    std::string out;
-    out.reserve(uri.size());
-    for (size_t i = 0; i < uri.size(); ++i)
-    {
-        if (uri[i] == '%' && i + 2 < uri.size()
-            && std::isxdigit(static_cast<unsigned char>(uri[i + 1]))
-            && std::isxdigit(static_cast<unsigned char>(uri[i + 2])))
-        {
-            out.push_back(static_cast<char>(std::stoi(uri.substr(i + 1, 2), nullptr, 16)));
-            i += 2;
-        }
-        else
-        {
-            out.push_back(uri[i]);
-        }
-    }
-    return out;
-}
-
-struct BufferData
-{
-    const uint8_t * data = nullptr;
-    size_t size = 0; // the buffer's declared byteLength (validated <= what was read)
-};
-
-struct Document
-{
-    Json root;
-    std::vector<std::vector<uint8_t>> ownedBuffers; // decoded data URIs / external files
-    std::vector<BufferData> buffers;
-    std::string path;
-};
-
-void loadBuffers(Document & doc, const Container & container, const std::filesystem::path & baseDir)
-{
-    if (!doc.root.contains("buffers"))
-    {
-        return;
-    }
-    const Json & buffers = doc.root.at("buffers");
-    doc.ownedBuffers.resize(buffers.size());
-    doc.buffers.resize(buffers.size());
-    for (size_t i = 0; i < buffers.size(); ++i)
-    {
-        const Json & buffer = buffers.at(i);
-        const std::string where = "buffer " + std::to_string(i);
-        const int64_t byteLength = buffer.at("byteLength").get<int64_t>();
-        if (byteLength < 1)
-        {
-            fail(doc.path, where + " has byteLength " + std::to_string(byteLength));
-        }
-
-        const uint8_t * data = nullptr;
-        size_t available = 0;
-        if (!buffer.contains("uri") || buffer.at("uri").is_null())
-        {
-            // Only the first buffer of a .glb may omit its uri: it IS the BIN chunk.
-            if (i != 0 || container.bin == nullptr)
-            {
-                fail(doc.path, where + " has no uri and there is no .glb BIN chunk for it");
-            }
-            data = container.bin;
-            available = container.binSize;
-        }
-        else
-        {
-            const std::string uri = buffer.at("uri").get<std::string>();
-            if (uri.rfind("data:", 0) == 0)
-            {
-                const size_t marker = uri.find(";base64,");
-                if (marker == std::string::npos)
-                {
-                    fail(doc.path, where + " has a data: URI that is not base64");
-                }
-                doc.ownedBuffers[i] = decodeBase64(uri, marker + 8, doc.path);
-            }
-            else if (uri.find("://") != std::string::npos)
-            {
-                fail(doc.path,
-                     where + " references a remote URI ('" + uri
-                         + "'); only data: URIs and local files are read");
-            }
-            else
-            {
-                doc.ownedBuffers[i] =
-                    readWholeFile(baseDir / std::filesystem::u8path(percentDecode(uri)), doc.path);
-            }
-            data = doc.ownedBuffers[i].data();
-            available = doc.ownedBuffers[i].size();
-        }
-
-        if (static_cast<uint64_t>(byteLength) > available)
-        {
-            fail(doc.path,
-                 where + " declares byteLength " + std::to_string(byteLength) + " but only "
-                     + std::to_string(available) + " bytes are present");
-        }
-        doc.buffers[i] = {data, static_cast<size_t>(byteLength)};
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Accessors
-// ---------------------------------------------------------------------------
-
-const Json & arrayElement(const Document & doc, const char * arrayName, int64_t index,
-                          const std::string & referrer)
-{
-    if (!doc.root.contains(arrayName) || index < 0
-        || static_cast<uint64_t>(index) >= doc.root.at(arrayName).size())
-    {
-        fail(doc.path,
-             referrer + " references " + arrayName + "[" + std::to_string(index)
-                 + "], which does not exist");
-    }
-    return doc.root.at(arrayName).at(static_cast<size_t>(index));
-}
-
-size_t componentSize(int componentType)
-{
-    switch (componentType)
-    {
-    case kComponentByte:
-    case kComponentUnsignedByte:
-        return 1;
-    case kComponentShort:
-    case kComponentUnsignedShort:
-        return 2;
-    case kComponentUnsignedInt:
-    case kComponentFloat:
-        return 4;
-    default:
-        return 0;
-    }
-}
-
-std::string componentName(int componentType, bool normalized)
-{
-    std::string name;
-    switch (componentType)
-    {
-    case kComponentByte:
-        name = "signed byte";
-        break;
-    case kComponentUnsignedByte:
-        name = "unsigned byte";
-        break;
-    case kComponentShort:
-        name = "signed short";
-        break;
-    case kComponentUnsignedShort:
-        name = "unsigned short";
-        break;
-    case kComponentUnsignedInt:
-        name = "unsigned int";
-        break;
-    case kComponentFloat:
-        name = "float";
-        break;
-    default:
-        name = "component type " + std::to_string(componentType);
-        break;
-    }
-    return normalized ? name + " normalized" : name;
-}
-
-// The glTF 2.0 normalized-integer decode (f = max(c / 127.0, -1.0) etc.):
-// signed types are clamped so -128/-32768 map to -1, not below it.
-float decodeComponent(const uint8_t * bytes, int componentType, bool normalized)
-{
-    switch (componentType)
-    {
-    case kComponentFloat:
-    {
-        float value;
-        std::memcpy(&value, bytes, sizeof(value));
-        return value;
-    }
-    case kComponentByte:
-    {
-        const int8_t value = static_cast<int8_t>(bytes[0]);
-        return normalized ? std::max(static_cast<float>(value) / 127.0f, -1.0f)
-                          : static_cast<float>(value);
-    }
-    case kComponentUnsignedByte:
-        return normalized ? static_cast<float>(bytes[0]) / 255.0f : static_cast<float>(bytes[0]);
-    case kComponentShort:
-    {
-        int16_t value;
-        std::memcpy(&value, bytes, sizeof(value));
-        return normalized ? std::max(static_cast<float>(value) / 32767.0f, -1.0f)
-                          : static_cast<float>(value);
-    }
-    case kComponentUnsignedShort:
-    {
-        uint16_t value;
-        std::memcpy(&value, bytes, sizeof(value));
-        return normalized ? static_cast<float>(value) / 65535.0f : static_cast<float>(value);
-    }
-    default:
-    {
-        uint32_t value;
-        std::memcpy(&value, bytes, sizeof(value));
-        return static_cast<float>(value);
-    }
-    }
-}
-
-struct AllowedFormat
-{
-    int componentType;
-    bool normalized;
-};
-
 // The spec's per-attribute component-type tables.
 const std::vector<AllowedFormat> kPositionFormats = {
     // Base glTF: float. KHR_mesh_quantization adds the integer types.
@@ -514,234 +118,13 @@ const std::vector<AllowedFormat> kOpacityFormats = {
     {kComponentFloat, false}, {kComponentUnsignedByte, true}, {kComponentUnsignedShort, true}};
 const std::vector<AllowedFormat> kShFormats = {{kComponentFloat, false}};
 
-int componentsForType(const std::string & type)
-{
-    if (type == "SCALAR")
-        return 1;
-    if (type == "VEC2")
-        return 2;
-    if (type == "VEC3")
-        return 3;
-    if (type == "VEC4")
-        return 4;
-    return 0;
-}
 
-// Header-level facts about an accessor, checked once in the planning pass so
-// the decode pass can trust them.
-struct AccessorInfo
-{
-    int64_t index = -1;
-    int64_t count = 0;
-    int componentType = 0;
-    int components = 0;
-    bool normalized = false;
-};
-
-AccessorInfo inspectAccessor(const Document & doc, int64_t index, const char * expectedType,
-                             const std::vector<AllowedFormat> & allowed,
-                             const std::string & semantic)
-{
-    const std::string where = "attribute '" + semantic + "'";
-    const Json & accessor = arrayElement(doc, "accessors", index, where);
-
-    AccessorInfo info;
-    info.index = index;
-    info.componentType = accessor.at("componentType").get<int>();
-    info.normalized = accessor.value("normalized", false);
-    info.count = accessor.at("count").get<int64_t>();
-    const std::string type = accessor.at("type").get<std::string>();
-    info.components = componentsForType(type);
-
-    if (type != expectedType)
-    {
-        fail(doc.path,
-             where + " must be a " + expectedType + " accessor, but accessor "
-                 + std::to_string(index) + " is " + type);
-    }
-    const bool formatAllowed = std::any_of(
-        allowed.begin(),
-        allowed.end(),
-        [&](const AllowedFormat & f)
-        { return f.componentType == info.componentType && f.normalized == info.normalized; });
-    if (!formatAllowed)
-    {
-        std::string list;
-        for (const AllowedFormat & f : allowed)
-        {
-            list += (list.empty() ? "" : ", ") + componentName(f.componentType, f.normalized);
-        }
-        fail(doc.path,
-             where + " uses " + componentName(info.componentType, info.normalized)
-                 + ", which KHR_gaussian_splatting does not allow (allowed: " + list + ")");
-    }
-    if (info.count < 1 || info.count > kMaxAccessorCount)
-    {
-        fail(doc.path,
-             where + ": accessor " + std::to_string(index) + " has count "
-                 + std::to_string(info.count));
-    }
-    return info;
-}
-
-// A bufferView resolved against its buffer, with the bounds already checked.
-struct ViewBytes
-{
-    const uint8_t * data = nullptr;
-    uint64_t length = 0;
-    int64_t byteStride = 0; // 0 = not specified (tightly packed)
-};
-
-ViewBytes resolveView(const Document & doc, int64_t viewIndex, const std::string & where)
-{
-    const Json & view = arrayElement(doc, "bufferViews", viewIndex, where);
-    const std::string viewWhere = "bufferView " + std::to_string(viewIndex);
-    const int64_t bufferIndex = view.at("buffer").get<int64_t>();
-    if (bufferIndex < 0 || static_cast<uint64_t>(bufferIndex) >= doc.buffers.size())
-    {
-        fail(doc.path,
-             viewWhere + " references buffer " + std::to_string(bufferIndex)
-                 + ", which does not exist");
-    }
-    const BufferData & buffer = doc.buffers[static_cast<size_t>(bufferIndex)];
-    const int64_t byteOffset = view.value("byteOffset", int64_t{0});
-    const int64_t byteLength = view.at("byteLength").get<int64_t>();
-    if (byteOffset < 0 || byteLength < 1
-        || static_cast<uint64_t>(byteOffset) + static_cast<uint64_t>(byteLength) > buffer.size)
-    {
-        fail(doc.path,
-             viewWhere + " (offset " + std::to_string(byteOffset) + ", length "
-                 + std::to_string(byteLength) + ") is out of bounds of buffer "
-                 + std::to_string(bufferIndex) + " (" + std::to_string(buffer.size) + " bytes)");
-    }
-    ViewBytes bytes;
-    bytes.data = buffer.data + byteOffset;
-    bytes.length = static_cast<uint64_t>(byteLength);
-    bytes.byteStride = view.value("byteStride", int64_t{0});
-    if (view.contains("byteStride")
-        && (bytes.byteStride < kMinByteStride || bytes.byteStride > kMaxByteStride
-            || bytes.byteStride % 4 != 0))
-    {
-        fail(doc.path,
-             viewWhere + " has byteStride " + std::to_string(bytes.byteStride)
-                 + " (must be a multiple of 4 in [4, 252])");
-    }
-    return bytes;
-}
-
-// Decodes a whole accessor to floats (count * components), applying the
-// normalized-integer rule, byteStride and sparse substitution. Every byte
-// range is bounds-checked before it is read.
-std::vector<float> decodeAccessor(const Document & doc, const AccessorInfo & info,
+// The splat reader names KHR_gaussian_splatting in accessor errors.
+AccessorInfo inspectSplatAccessor(const Document & doc, int64_t index, const char * expectedType,
+                                  const std::vector<AllowedFormat> & allowed,
                                   const std::string & semantic)
 {
-    const std::string where =
-        "attribute '" + semantic + "' (accessor " + std::to_string(info.index) + ")";
-    const Json & accessor = doc.root.at("accessors").at(static_cast<size_t>(info.index));
-    const size_t components = static_cast<size_t>(info.components);
-    const size_t count = static_cast<size_t>(info.count);
-    const size_t elementSize = components * componentSize(info.componentType);
-
-    // No bufferView: the spec says the accessor is all zeros (then sparse).
-    std::vector<float> values(count * components, 0.0f);
-
-    if (accessor.contains("bufferView"))
-    {
-        const ViewBytes view = resolveView(doc, accessor.at("bufferView").get<int64_t>(), where);
-        const int64_t byteOffset = accessor.value("byteOffset", int64_t{0});
-        const uint64_t stride =
-            view.byteStride != 0 ? static_cast<uint64_t>(view.byteStride) : elementSize;
-        if (stride < elementSize)
-        {
-            fail(doc.path,
-                 where + ": byteStride " + std::to_string(stride)
-                     + " is smaller than the element size " + std::to_string(elementSize));
-        }
-        // count <= 2^28 and stride <= 252, so this cannot overflow.
-        if (byteOffset < 0
-            || static_cast<uint64_t>(byteOffset) + stride * (count - 1) + elementSize > view.length)
-        {
-            fail(doc.path,
-                 where + " reads past the end of its bufferView (offset "
-                     + std::to_string(byteOffset) + ", " + std::to_string(count)
-                     + " elements, stride " + std::to_string(stride) + ", view length "
-                     + std::to_string(view.length) + ")");
-        }
-        const size_t step = componentSize(info.componentType);
-        const uint8_t * base = view.data + byteOffset;
-        for (size_t i = 0; i < count; ++i)
-        {
-            const uint8_t * element = base + i * stride;
-            for (size_t c = 0; c < components; ++c)
-            {
-                values[i * components + c] =
-                    decodeComponent(element + c * step, info.componentType, info.normalized);
-            }
-        }
-    }
-
-    if (accessor.contains("sparse"))
-    {
-        const Json & sparse = accessor.at("sparse");
-        const int64_t sparseCount = sparse.at("count").get<int64_t>();
-        if (sparseCount < 1 || sparseCount > info.count)
-        {
-            fail(doc.path,
-                 where + ": sparse count " + std::to_string(sparseCount) + " is outside [1, "
-                     + std::to_string(info.count) + "]");
-        }
-        const Json & indices = sparse.at("indices");
-        const Json & sparseValues = sparse.at("values");
-        const int indexType = indices.at("componentType").get<int>();
-        if (indexType != kComponentUnsignedByte && indexType != kComponentUnsignedShort
-            && indexType != kComponentUnsignedInt)
-        {
-            fail(doc.path, where + ": sparse indices must be unsigned byte/short/int");
-        }
-        const size_t indexSize = componentSize(indexType);
-        const ViewBytes indexView =
-            resolveView(doc, indices.at("bufferView").get<int64_t>(), where + " sparse indices");
-        const ViewBytes valueView = resolveView(
-            doc, sparseValues.at("bufferView").get<int64_t>(), where + " sparse values");
-        const int64_t indexOffset = indices.value("byteOffset", int64_t{0});
-        const int64_t valueOffset = sparseValues.value("byteOffset", int64_t{0});
-        const uint64_t n = static_cast<uint64_t>(sparseCount);
-        if (indexOffset < 0
-            || static_cast<uint64_t>(indexOffset) + n * indexSize > indexView.length)
-        {
-            fail(doc.path, where + ": sparse indices read past the end of their bufferView");
-        }
-        if (valueOffset < 0
-            || static_cast<uint64_t>(valueOffset) + n * elementSize > valueView.length)
-        {
-            fail(doc.path, where + ": sparse values read past the end of their bufferView");
-        }
-
-        // Sparse indices and values are tightly packed (the spec forbids a
-        // byteStride on their views).
-        int64_t previous = -1;
-        for (uint64_t s = 0; s < n; ++s)
-        {
-            const int64_t target = static_cast<int64_t>(
-                decodeComponent(indexView.data + indexOffset + s * indexSize, indexType, false));
-            if (target <= previous || target >= info.count)
-            {
-                fail(doc.path,
-                     where + ": sparse index " + std::to_string(target) + " at position "
-                         + std::to_string(s) + " is out of range or not strictly increasing");
-            }
-            previous = target;
-            const uint8_t * element = valueView.data + valueOffset + s * elementSize;
-            for (size_t c = 0; c < components; ++c)
-            {
-                values[static_cast<size_t>(target) * components + c] =
-                    decodeComponent(element + c * componentSize(info.componentType),
-                                    info.componentType,
-                                    info.normalized);
-            }
-        }
-    }
-    return values;
+    return inspectAccessor(doc, index, expectedType, allowed, semantic, kExtensionName);
 }
 
 // ---------------------------------------------------------------------------
@@ -895,48 +278,6 @@ InstanceTransform decomposeTransform(const glm::dmat4 & matrix, int64_t nodeInde
     }
     return transform;
 }
-
-glm::dmat4 nodeLocalMatrix(const Json & node)
-{
-    if (node.contains("matrix"))
-    {
-        const std::vector<double> m = node.at("matrix").get<std::vector<double>>();
-        if (m.size() != 16)
-        {
-            throw std::runtime_error("node matrix must have 16 elements");
-        }
-        glm::dmat4 matrix;
-        for (int c = 0; c < 4; ++c)
-        {
-            for (int r = 0; r < 4; ++r)
-            {
-                matrix[c][r] = m[static_cast<size_t>(c * 4 + r)]; // glTF is column-major too
-            }
-        }
-        return matrix;
-    }
-
-    const std::vector<double> t = node.value("translation", std::vector<double>{0.0, 0.0, 0.0});
-    const std::vector<double> q = node.value("rotation", std::vector<double>{0.0, 0.0, 0.0, 1.0});
-    const std::vector<double> s = node.value("scale", std::vector<double>{1.0, 1.0, 1.0});
-    if (t.size() != 3 || q.size() != 4 || s.size() != 3)
-    {
-        throw std::runtime_error("node translation/rotation/scale has the wrong element count");
-    }
-    // glTF composes T * R * S; node rotations are unit xyzw quaternions.
-    const Mat3 r = quaternionToMatrix(q[0], q[1], q[2], q[3]);
-    glm::dmat4 matrix(1.0);
-    for (int c = 0; c < 3; ++c)
-    {
-        for (int row = 0; row < 3; ++row)
-        {
-            matrix[c][row] = r[row][c] * s[static_cast<size_t>(c)];
-        }
-        matrix[3][c] = t[static_cast<size_t>(c)];
-    }
-    return matrix;
-}
-
 // ---------------------------------------------------------------------------
 // Planning: which primitives, under which transforms, with what data
 // ---------------------------------------------------------------------------
@@ -1149,7 +490,7 @@ bool planPrimitive(const Document & doc, const Json & primitive, int meshIndex, 
     }
 
     // --- Primitive ---
-    const int mode = primitive.value("mode", kModeDefault);
+    const int mode = primitive.value("mode", kModeTriangles);
     if (mode != kModePoints)
     {
         fail(doc.path,
@@ -1190,18 +531,19 @@ bool planPrimitive(const Document & doc, const Json & primitive, int meshIndex, 
             doc, extension.at("extensions").at(kSpzExtensionName), attributes, where, out);
         return true;
     }
-    out.position = inspectAccessor(doc, require("POSITION"), "VEC3", kPositionFormats, "POSITION");
-    out.rotation = inspectAccessor(doc,
+    out.position =
+        inspectSplatAccessor(doc, require("POSITION"), "VEC3", kPositionFormats, "POSITION");
+    out.rotation = inspectSplatAccessor(doc,
                                    require(std::string(kAttributePrefix) + "ROTATION"),
                                    "VEC4",
                                    kRotationFormats,
                                    std::string(kAttributePrefix) + "ROTATION");
-    out.scale = inspectAccessor(doc,
+    out.scale = inspectSplatAccessor(doc,
                                 require(std::string(kAttributePrefix) + "SCALE"),
                                 "VEC3",
                                 kScaleFormats,
                                 std::string(kAttributePrefix) + "SCALE");
-    out.opacity = inspectAccessor(doc,
+    out.opacity = inspectSplatAccessor(doc,
                                   require(std::string(kAttributePrefix) + "OPACITY"),
                                   "SCALAR",
                                   kOpacityFormats,
@@ -1209,7 +551,7 @@ bool planPrimitive(const Document & doc, const Json & primitive, int meshIndex, 
 
     // --- SH: degree discovered from which bands are present, all-or-nothing ---
     out.sh.push_back(
-        inspectAccessor(doc, require(shSemantic(0, 0)), "VEC3", kShFormats, shSemantic(0, 0)));
+        inspectSplatAccessor(doc, require(shSemantic(0, 0)), "VEC3", kShFormats, shSemantic(0, 0)));
     int degree = 0;
     for (int band = 1; band <= kMaxShDegree; ++band)
     {
@@ -1241,7 +583,7 @@ bool planPrimitive(const Document & doc, const Json & primitive, int meshIndex, 
         }
         for (int m = 0; m < 2 * band + 1; ++m)
         {
-            out.sh.push_back(inspectAccessor(doc,
+            out.sh.push_back(inspectSplatAccessor(doc,
                                              attributeIndex(attributes, shSemantic(band, m)),
                                              "VEC3",
                                              kShFormats,
@@ -1297,110 +639,6 @@ bool planPrimitive(const Document & doc, const Json & primitive, int meshIndex, 
     }
     return true;
 }
-
-struct Instance
-{
-    glm::dmat4 global;
-    int64_t mesh;
-    int64_t node; // -1: a mesh with no node at all
-};
-
-void collectInstances(const Document & doc, int64_t nodeIndex, const glm::dmat4 & parent,
-                      std::vector<bool> & visited, std::vector<Instance> & out)
-{
-    const Json & node = arrayElement(doc, "nodes", nodeIndex, "the node hierarchy");
-    if (visited[static_cast<size_t>(nodeIndex)])
-    {
-        fail(doc.path,
-             "node " + std::to_string(nodeIndex)
-                 + " is reached twice (a cycle or a shared child) -- glTF requires a tree");
-    }
-    visited[static_cast<size_t>(nodeIndex)] = true;
-
-    glm::dmat4 local;
-    try
-    {
-        local = nodeLocalMatrix(node);
-    }
-    catch (const std::runtime_error & e)
-    {
-        fail(doc.path, "node " + std::to_string(nodeIndex) + ": " + e.what());
-    }
-    const glm::dmat4 global = parent * local;
-    if (node.contains("mesh"))
-    {
-        if (node.contains("skin"))
-        {
-            Logger::warning("GltfReader: node " + std::to_string(nodeIndex)
-                            + " is skinned; the skin is ignored (rest pose only)");
-        }
-        out.push_back({global, node.at("mesh").get<int64_t>(), nodeIndex});
-    }
-    if (node.contains("children"))
-    {
-        for (const Json & child : node.at("children"))
-        {
-            collectInstances(doc, child.get<int64_t>(), global, visited, out);
-        }
-    }
-}
-
-// The scene glTF says to show: `scene`, else scene 0. A file with nodes but
-// no scenes gets every root node; one with meshes but no nodes gets each mesh
-// once, untransformed (nothing else could ever display it).
-std::vector<Instance> instantiateScene(const Document & doc)
-{
-    std::vector<Instance> instances;
-    const size_t nodeCount = doc.root.contains("nodes") ? doc.root.at("nodes").size() : 0;
-    std::vector<bool> visited(nodeCount, false);
-
-    if (doc.root.contains("scenes") && !doc.root.at("scenes").empty())
-    {
-        const int64_t sceneIndex = doc.root.value("scene", int64_t{0});
-        const Json & scene = arrayElement(doc, "scenes", sceneIndex, "the default scene");
-        if (scene.contains("nodes"))
-        {
-            for (const Json & root : scene.at("nodes"))
-            {
-                collectInstances(doc, root.get<int64_t>(), glm::dmat4(1.0), visited, instances);
-            }
-        }
-    }
-    else if (nodeCount > 0)
-    {
-        std::vector<bool> isChild(nodeCount, false);
-        for (const Json & node : doc.root.at("nodes"))
-        {
-            if (node.contains("children"))
-            {
-                for (const Json & child : node.at("children"))
-                {
-                    const int64_t c = child.get<int64_t>();
-                    if (c >= 0 && static_cast<size_t>(c) < nodeCount)
-                    {
-                        isChild[static_cast<size_t>(c)] = true;
-                    }
-                }
-            }
-        }
-        for (size_t n = 0; n < nodeCount; ++n)
-        {
-            if (!isChild[n])
-            {
-                collectInstances(doc, static_cast<int64_t>(n), glm::dmat4(1.0), visited, instances);
-            }
-        }
-    }
-    else if (doc.root.contains("meshes"))
-    {
-        for (size_t m = 0; m < doc.root.at("meshes").size(); ++m)
-        {
-            instances.push_back({glm::dmat4(1.0), static_cast<int64_t>(m), -1});
-        }
-    }
-    return instances;
-}
-
 // ---------------------------------------------------------------------------
 // Decode pass
 // ---------------------------------------------------------------------------
@@ -1695,34 +933,8 @@ std::shared_ptr<GaussianCloud> readDocument(Device & device, Document & doc,
                                             const Container & container,
                                             const std::filesystem::path & baseDir)
 {
-    // --- Asset + required extensions ---
-    if (!doc.root.is_object() || !doc.root.contains("asset"))
-    {
-        fail(doc.path, "not a glTF document (no 'asset' object)");
-    }
-    const std::string version = doc.root.at("asset").at("version").get<std::string>();
-    if (version.rfind("2.", 0) != 0)
-    {
-        fail(doc.path, "unsupported glTF asset version '" + version + "' (expected 2.x)");
-    }
-    if (doc.root.contains("extensionsRequired"))
-    {
-        for (const Json & required : doc.root.at("extensionsRequired"))
-        {
-            const std::string name = required.get<std::string>();
-            const bool supported = std::any_of(kSupportedRequiredExtensions.begin(),
-                                               kSupportedRequiredExtensions.end(),
-                                               [&](const char * s) { return name == s; });
-            if (!supported)
-            {
-                fail(doc.path,
-                     "file requires extension '" + name
-                         + "', which Sabercat does not implement (supported: "
-                           "KHR_gaussian_splatting, KHR_mesh_quantization, "
-                           "KHR_gaussian_splatting_compression_spz_2)");
-            }
-        }
-    }
+    // --- Required extensions (the asset and version were checked by openDocument) ---
+    checkRequiredExtensions(doc, kSplatRequiredExtensions);
 
     loadBuffers(doc, container, baseDir);
 
@@ -1800,33 +1012,860 @@ std::shared_ptr<GaussianCloud> readDocument(Device & device, Document & doc,
     return cloud;
 }
 
+// ---------------------------------------------------------------------------
+// Mesh reading: triangle primitives, materials, textures and instances
+// ---------------------------------------------------------------------------
+
+// Extensions readMeshes can honor when a file requires them. KHR_materials_transmission
+// is deliberately absent: a file that requires it is rejected, while a file that
+// merely uses it is read with a warning.
+constexpr std::array<std::string_view, 6> kMeshRequiredExtensions = {
+    "KHR_gaussian_splatting",
+    "KHR_mesh_quantization",
+    kSpzExtensionName,
+    "KHR_texture_transform",
+    "KHR_materials_emissive_strength",
+    "EXT_texture_webp"};
+
+constexpr const char * kMeshRule = "the glTF triangle reader";
+constexpr int64_t kNotBuilt = -2;
+
+// The mesh reader's formats. POSITION is the splat table: float, plus the integer
+// types KHR_mesh_quantization allows.
+const std::vector<AllowedFormat> kMeshNormalFormats = {
+    {kComponentFloat, false}, {kComponentByte, true}, {kComponentShort, true}};
+const std::vector<AllowedFormat> kMeshTexCoordFormats = {
+    {kComponentFloat, false}, {kComponentUnsignedByte, true}, {kComponentUnsignedShort, true}};
+const std::vector<AllowedFormat> kMeshIndexFormats = {{kComponentUnsignedByte, false},
+                                                      {kComponentUnsignedShort, false},
+                                                      {kComponentUnsignedInt, false}};
+
+// Per-file state of the mesh reader. Each glTF object is converted once, on first
+// use, so a mesh shared by many nodes or a material shared by many primitives is
+// stored once and instanced.
+struct MeshContext
+{
+    Document & doc;
+    MeshScene & scene;
+    fs::path baseDir;
+    std::vector<int64_t> meshes;    // glTF mesh -> MeshScene::meshes, -1 if no triangles
+    std::vector<int64_t> materials; // glTF material -> MeshScene::materials
+    std::vector<int64_t> textures;  // glTF texture -> MeshScene::textures, -1 if unusable
+    int64_t defaultMaterial = kNotBuilt;
+    uint64_t textureBytes = 0;
+};
+
+// The image types the decoder accepts, by magic bytes. Empty when unknown.
+std::string sniffImageType(const uint8_t * data, size_t size)
+{
+    if (size >= 8 && data[0] == 0x89 && data[1] == 'P' && data[2] == 'N' && data[3] == 'G')
+        return "image/png";
+    if (size >= 3 && data[0] == 0xFF && data[1] == 0xD8 && data[2] == 0xFF)
+        return "image/jpeg";
+    if (size >= 12 && std::memcmp(data, "RIFF", 4) == 0 && std::memcmp(data + 8, "WEBP", 4) == 0)
+        return "image/webp";
+    return {};
+}
+
+// Samplers map 1:1 onto MeshScene::samplers, so MeshTexture::sampler is the glTF index.
+void buildSamplers(MeshContext & ctx)
+{
+    if (!ctx.doc.root.contains("samplers"))
+    {
+        return;
+    }
+    constexpr int kNearest = 9728;
+    constexpr int kLinear = 9729;
+    constexpr int kNearestMipmapNearest = 9984;
+    constexpr int kLinearMipmapNearest = 9985;
+    constexpr int kLinearMipmapLinear = 9987;
+    auto wrapMode = [](int wrap)
+    {
+        if (wrap == 33071)
+            return 1u; // CLAMP_TO_EDGE
+        if (wrap == 33648)
+            return 2u; // MIRRORED_REPEAT
+        return 0u;     // REPEAT, the default
+    };
+    for (const Json & sampler : ctx.doc.root.at("samplers"))
+    {
+        MeshSampler out;
+        out.wrapS = wrapMode(sampler.value("wrapS", 10497));
+        out.wrapT = wrapMode(sampler.value("wrapT", 10497));
+        const int mag = sampler.value("magFilter", kLinear);
+        out.magFilter = mag == kNearest ? 0u : 1u;
+        const int minFilter = sampler.value("minFilter", kLinearMipmapLinear);
+        // minFilter is the texel filter, mipmap says whether levels are used.
+        out.minFilter = (minFilter == kLinear || minFilter == kLinearMipmapNearest
+                         || minFilter == kLinearMipmapLinear)
+                            ? 1u
+                            : 0u;
+        out.mipmap =
+            (minFilter >= kNearestMipmapNearest && minFilter <= kLinearMipmapLinear) ? 1u : 0u;
+        ctx.scene.samplers.push_back(out);
+    }
+}
+
+// Decodes one glTF image into `decoded`. Returns false with a message when the image
+// is unusable (the caller falls back to the factor). Path, limit and structural
+// violations throw.
+bool loadImage(MeshContext & ctx, int64_t imageIndex, DecodedImage & decoded, std::string & message)
+{
+    const Json & image = arrayElement(ctx.doc, "images", imageIndex, "a texture");
+    const std::string where = "image " + std::to_string(imageIndex);
+    std::vector<uint8_t> owned;
+    const uint8_t * data = nullptr;
+    size_t size = 0;
+    if (image.contains("uri"))
+    {
+        const std::string uri = image.at("uri").get<std::string>();
+        if (isDataUri(uri))
+        {
+            const size_t marker = uri.find(";base64,");
+            if (marker == std::string::npos)
+            {
+                message = where + " is a data: URI that is not base64";
+                return false;
+            }
+            std::string error;
+            if (!decodeBase64(uri, marker + 8, ctx.doc.path, ctx.doc.limits.maxFileBytes, owned,
+                              error))
+            {
+                message = where + ": " + error;
+                return false;
+            }
+        }
+        else
+        {
+            std::string error;
+            const fs::path file = resolveAssetPath(ctx.baseDir,
+                                                   uri,
+                                                   ctx.doc.limits.allowPathsOutsideSceneFolder,
+                                                   true,
+                                                   error);
+            if (file.empty())
+            {
+                message = where + " has a rejected uri '" + uri + "' (" + error + ")";
+                return false;
+            }
+            std::error_code ec;
+            if (!fs::is_regular_file(file, ec))
+            {
+                message = where + " names '" + uri + "', which was not found";
+                return false;
+            }
+            owned = readWholeFile(file, ctx.doc.path, ctx.doc.limits.maxFileBytes);
+        }
+        data = owned.data();
+        size = owned.size();
+    }
+    else if (image.contains("bufferView"))
+    {
+        const ViewBytes view = resolveView(ctx.doc, image.at("bufferView").get<int64_t>(), where);
+        data = view.data;
+        size = static_cast<size_t>(view.length);
+    }
+    else
+    {
+        message = where + " has neither uri nor bufferView";
+        return false;
+    }
+
+    // The bytes decide the format. A declared mimeType that disagrees is a warning.
+    const std::string detected = sniffImageType(data, size);
+    const std::string declared = image.value("mimeType", std::string());
+    if (!declared.empty() && declared != detected)
+    {
+        ctx.doc.warnings.warn("GltfReader: " + where + " declares mimeType '" + declared
+                              + "' but its data is "
+                              + (detected.empty() ? std::string("not a supported image") : detected)
+                              + "; decoding by content");
+    }
+    std::string error;
+    if (!decodeImageRGBA8(data, size, ctx.doc.limits, decoded, error))
+    {
+        message = where + " failed to decode: " + error;
+        return false;
+    }
+    return true;
+}
+
+// The MeshScene texture for a glTF texture, or -1 when its image is unusable.
+int64_t textureFor(MeshContext & ctx, int64_t textureIndex)
+{
+    const Json & texture = arrayElement(ctx.doc, "textures", textureIndex, "a material");
+    int64_t & cached = ctx.textures[static_cast<size_t>(textureIndex)];
+    if (cached != kNotBuilt)
+    {
+        return cached;
+    }
+    cached = -1;
+    Json extensions = Json::object();
+    if (texture.contains("extensions"))
+    {
+        extensions = texture.at("extensions");
+    }
+    for (const auto & item : extensions.items())
+    {
+        if (item.key() != "EXT_texture_webp")
+        {
+            ctx.doc.warnings.warnOnce("extension " + item.key(),
+                                      "GltfReader: texture extension '" + item.key()
+                                          + "' is ignored");
+        }
+    }
+
+    // EXT_texture_webp names the WebP source, which this reader can decode.
+    int64_t source = -1;
+    if (extensions.contains("EXT_texture_webp"))
+    {
+        source = extensions.at("EXT_texture_webp").at("source").get<int64_t>();
+    }
+    else if (texture.contains("source"))
+    {
+        source = texture.at("source").get<int64_t>();
+    }
+    uint32_t sampler = 0xFFFFFFFFu; // the default sampler
+    if (texture.contains("sampler"))
+    {
+        const int64_t s = texture.at("sampler").get<int64_t>();
+        arrayElement(ctx.doc, "samplers", s, "a texture");
+        sampler = static_cast<uint32_t>(s);
+    }
+    if (source < 0)
+    {
+        ctx.doc.warnings.warnOnce("texture " + std::to_string(textureIndex) + " no image",
+                                  "GltfReader: texture " + std::to_string(textureIndex)
+                                      + " has no image; the factor is used");
+        return -1;
+    }
+
+    DecodedImage decoded;
+    std::string message;
+    if (!loadImage(ctx, source, decoded, message))
+    {
+        ctx.doc.warnings.warn("GltfReader: " + message + "; the factor is used");
+        return -1;
+    }
+    if (static_cast<uint64_t>(ctx.scene.textures.size()) >= ctx.doc.limits.maxTextures)
+    {
+        fail(ctx.doc.path,
+             "more than maxTextures (" + std::to_string(ctx.doc.limits.maxTextures)
+                 + ") textures are used");
+    }
+    if (ctx.textureBytes + decoded.rgba8.size() > ctx.doc.limits.maxTotalTextureBytes)
+    {
+        fail(ctx.doc.path,
+             "decoded textures exceed maxTotalTextureBytes ("
+                 + std::to_string(ctx.doc.limits.maxTotalTextureBytes) + " bytes)");
+    }
+    MeshTexture out;
+    out.width = decoded.width;
+    out.height = decoded.height;
+    out.sampler = sampler;
+    out.rgba8 = std::move(decoded.rgba8);
+    ctx.textureBytes += out.rgba8.size();
+    cached = static_cast<int64_t>(ctx.scene.textures.size());
+    ctx.scene.textures.push_back(std::move(out));
+    return cached;
+}
+
+// Base color texture with KHR_texture_transform. TEXCOORD_1 (or any other set)
+// is not read in 1.2: the factor is used instead, with a warning.
+void readBaseColorTexture(MeshContext & ctx, const Json & info, Material & out)
+{
+    const int64_t texture = info.at("index").get<int64_t>();
+    uint32_t texCoord = info.value("texCoord", 0u);
+    TextureTransform transform;
+    if (info.contains("extensions"))
+    {
+        for (const auto & item : info.at("extensions").items())
+        {
+            if (item.key() != "KHR_texture_transform")
+            {
+                ctx.doc.warnings.warnOnce("extension " + item.key(),
+                                          "GltfReader: " + item.key() + " is ignored");
+            }
+        }
+        if (info.at("extensions").contains("KHR_texture_transform"))
+        {
+            const Json & t = info.at("extensions").at("KHR_texture_transform");
+            const std::vector<float> offset =
+                t.value("offset", std::vector<float>{0.0f, 0.0f});
+            const std::vector<float> scale = t.value("scale", std::vector<float>{1.0f, 1.0f});
+            if (offset.size() != 2 || scale.size() != 2)
+            {
+                fail(ctx.doc.path, "KHR_texture_transform offset and scale must have 2 elements");
+            }
+            transform.offset[0] = offset[0];
+            transform.offset[1] = offset[1];
+            transform.scale[0] = scale[0];
+            transform.scale[1] = scale[1];
+            transform.rotation = t.value("rotation", 0.0f);
+            transform.enabled = 1;
+            if (t.contains("texCoord"))
+            {
+                texCoord = t.at("texCoord").get<uint32_t>();
+            }
+        }
+    }
+    if (texCoord != 0)
+    {
+        ctx.doc.warnings.warnOnce("TEXCOORD " + std::to_string(texCoord),
+                                  "GltfReader: TEXCOORD_" + std::to_string(texCoord)
+                                      + " is not read in 1.2; the base color factor is used");
+        return;
+    }
+    const int64_t index = textureFor(ctx, texture);
+    if (index < 0)
+    {
+        return;
+    }
+    out.baseColorTexture.texture = static_cast<int32_t>(index);
+    out.baseColorTexture.texCoord = 0;
+    out.baseColorTransform = transform;
+}
+
+uint32_t appendMaterial(MeshContext & ctx, Material material)
+{
+    if (static_cast<uint64_t>(ctx.scene.materials.size()) >= ctx.doc.limits.maxMaterials)
+    {
+        fail(ctx.doc.path,
+             "more than maxMaterials (" + std::to_string(ctx.doc.limits.maxMaterials)
+                 + ") materials are used");
+    }
+    ctx.scene.materials.push_back(std::move(material));
+    return static_cast<uint32_t>(ctx.scene.materials.size() - 1);
+}
+
+// glTF's default material (base color 1, metallic 1, roughness 1), used by a
+// primitive without a `material`.
+uint32_t defaultMaterialIndex(MeshContext & ctx)
+{
+    if (ctx.defaultMaterial == kNotBuilt)
+    {
+        ctx.defaultMaterial = appendMaterial(ctx, Material{});
+    }
+    return static_cast<uint32_t>(ctx.defaultMaterial);
+}
+
+Material parseMaterial(MeshContext & ctx, const Json & json, int64_t index)
+{
+    const std::string where = "material " + std::to_string(index);
+    Material out;
+    out.name = json.value("name", std::string());
+    const Json pbr = json.contains("pbrMetallicRoughness") ? json.at("pbrMetallicRoughness")
+                                                           : Json::object();
+    if (pbr.contains("baseColorFactor"))
+    {
+        const std::vector<float> f = pbr.at("baseColorFactor").get<std::vector<float>>();
+        if (f.size() != 4)
+        {
+            fail(ctx.doc.path, where + ": baseColorFactor must have 4 elements");
+        }
+        out.baseColorFactor = glm::vec4(f[0], f[1], f[2], f[3]);
+    }
+    out.metallicFactor = pbr.value("metallicFactor", 1.0f);
+    out.roughnessFactor = pbr.value("roughnessFactor", 1.0f);
+
+    Json extensions = Json::object();
+    if (json.contains("extensions"))
+    {
+        extensions = json.at("extensions");
+    }
+    glm::vec3 emissive(0.0f);
+    if (json.contains("emissiveFactor"))
+    {
+        const std::vector<float> f = json.at("emissiveFactor").get<std::vector<float>>();
+        if (f.size() != 3)
+        {
+            fail(ctx.doc.path, where + ": emissiveFactor must have 3 elements");
+        }
+        emissive = glm::vec3(f[0], f[1], f[2]);
+    }
+    float strength = 1.0f;
+    if (extensions.contains("KHR_materials_emissive_strength"))
+    {
+        strength = extensions.at("KHR_materials_emissive_strength").value("emissiveStrength", 1.0f);
+    }
+    out.emissiveFactor = emissive * strength;
+
+    const std::string alphaMode = json.value("alphaMode", std::string("OPAQUE"));
+    if (alphaMode == "OPAQUE")
+        out.alphaMode = AlphaMode::Opaque;
+    else if (alphaMode == "MASK")
+        out.alphaMode = AlphaMode::Mask;
+    else if (alphaMode == "BLEND")
+        out.alphaMode = AlphaMode::Blend;
+    else
+        fail(ctx.doc.path, where + " has alphaMode '" + alphaMode + "'");
+    out.alphaCutoff = json.value("alphaCutoff", 0.5f);
+    out.doubleSided = json.value("doubleSided", false) ? 1u : 0u;
+
+    if (pbr.contains("baseColorTexture"))
+    {
+        readBaseColorTexture(ctx, pbr.at("baseColorTexture"), out);
+    }
+
+    // Texture slots other than base color are 1.3 work: one warning per slot per file.
+    for (const char * slot : {"normalTexture", "occlusionTexture", "emissiveTexture"})
+    {
+        if (json.contains(slot))
+        {
+            ctx.doc.warnings.warnOnce(std::string("slot ") + slot,
+                                      std::string("GltfReader: ") + slot
+                                          + " is ignored (only the base color texture is read)");
+        }
+    }
+    if (pbr.contains("metallicRoughnessTexture"))
+    {
+        ctx.doc.warnings.warnOnce("slot metallicRoughnessTexture",
+                                  "GltfReader: metallicRoughnessTexture is ignored (only the "
+                                  "base color texture is read)");
+    }
+    for (const auto & item : extensions.items())
+    {
+        if (item.key() == "KHR_materials_emissive_strength")
+        {
+            continue;
+        }
+        const std::string message =
+            item.key() == "KHR_materials_transmission"
+                ? std::string("GltfReader: KHR_materials_transmission is ignored with a warning; "
+                              "the primitive renders by its alphaMode")
+                : "GltfReader: " + item.key() + " is ignored";
+        ctx.doc.warnings.warnOnce("extension " + item.key(), message);
+    }
+    return out;
+}
+
+uint32_t materialIndex(MeshContext & ctx, int64_t gltfMaterial)
+{
+    const Json & json = arrayElement(ctx.doc, "materials", gltfMaterial, "a primitive");
+    int64_t & cached = ctx.materials[static_cast<size_t>(gltfMaterial)];
+    if (cached == kNotBuilt)
+    {
+        cached = appendMaterial(ctx, parseMaterial(ctx, json, gltfMaterial));
+    }
+    return static_cast<uint32_t>(cached);
+}
+
+// Appends one triangle primitive (TRIANGLES, STRIP or FAN) of a mesh to the scene.
+// Splat primitives and other modes are skipped. Those with no triangles are skipped
+// with a warning.
+void appendTrianglePrimitive(MeshContext & ctx, const Json & primitive, const std::string & where)
+{
+    Document & doc = ctx.doc;
+    MeshScene & scene = ctx.scene;
+    if (primitive.contains("extensions") && primitive.at("extensions").contains(kExtensionName))
+    {
+        return; // a splat primitive; the splat reader owns it
+    }
+    const int mode = primitive.value("mode", kModeTriangles);
+    if (mode != kModeTriangles && mode != kModeTriangleStrip && mode != kModeTriangleFan)
+    {
+        doc.warnings.warnOnce("mode " + std::to_string(mode),
+                              "GltfReader: primitive mode " + std::to_string(mode)
+                                  + " is not a triangle mode; such primitives are skipped");
+        return;
+    }
+    if (!primitive.contains("attributes"))
+    {
+        fail(doc.path, where + ": primitive has no attributes");
+    }
+    const Json & attributes = primitive.at("attributes");
+    if (!attributes.contains("POSITION"))
+    {
+        fail(doc.path, where + ": missing required attribute 'POSITION'");
+    }
+
+    // --- Attributes ---
+    const AccessorInfo positionInfo = inspectAccessor(doc,
+                                                      attributes.at("POSITION").get<int64_t>(),
+                                                      "VEC3",
+                                                      kPositionFormats,
+                                                      "POSITION",
+                                                      kMeshRule);
+    const size_t vertexCount = static_cast<size_t>(positionInfo.count);
+    const std::vector<float> positions = decodeAccessor(doc, positionInfo, "POSITION of " + where);
+    for (size_t i = 0; i < positions.size(); ++i)
+    {
+        if (!std::isfinite(positions[i]))
+        {
+            fail(doc.path, where + ": POSITION " + std::to_string(i / 3) + " is not finite");
+        }
+    }
+
+    const bool hasNormals = attributes.contains("NORMAL");
+    std::vector<float> normals;
+    if (hasNormals)
+    {
+        const AccessorInfo info = inspectAccessor(doc,
+                                                  attributes.at("NORMAL").get<int64_t>(),
+                                                  "VEC3",
+                                                  kMeshNormalFormats,
+                                                  "NORMAL",
+                                                  kMeshRule);
+        if (info.count != positionInfo.count)
+        {
+            fail(doc.path,
+                 where + ": NORMAL has " + std::to_string(info.count)
+                     + " elements but POSITION has " + std::to_string(positionInfo.count));
+        }
+        normals = decodeAccessor(doc, info, "NORMAL of " + where);
+    }
+
+    const bool hasUv = attributes.contains("TEXCOORD_0");
+    std::vector<float> uvs;
+    if (hasUv)
+    {
+        const AccessorInfo info = inspectAccessor(doc,
+                                                  attributes.at("TEXCOORD_0").get<int64_t>(),
+                                                  "VEC2",
+                                                  kMeshTexCoordFormats,
+                                                  "TEXCOORD_0",
+                                                  kMeshRule);
+        if (info.count != positionInfo.count)
+        {
+            fail(doc.path,
+                 where + ": TEXCOORD_0 has " + std::to_string(info.count)
+                     + " elements but POSITION has " + std::to_string(positionInfo.count));
+        }
+        uvs = decodeAccessor(doc, info, "TEXCOORD_0 of " + where);
+    }
+
+    // --- Vertex indices in glTF order ---
+    std::vector<uint32_t> source;
+    if (primitive.contains("indices"))
+    {
+        const int64_t indexAccessor = primitive.at("indices").get<int64_t>();
+        const AccessorInfo info = inspectAccessor(
+            doc, indexAccessor, "SCALAR", kMeshIndexFormats, "indices", kMeshRule);
+        if (static_cast<uint64_t>(info.count) > 3 * doc.limits.maxTriangles + 2)
+        {
+            fail(doc.path,
+                 where + " has " + std::to_string(info.count)
+                     + " indices, more than maxTriangles allows");
+        }
+        // glTF forbids byteStride on an index view. It is an error here rather than
+        // a guess at the intended layout.
+        const Json & accessor = doc.root.at("accessors").at(static_cast<size_t>(indexAccessor));
+        if (accessor.contains("bufferView"))
+        {
+            const Json & view = arrayElement(doc,
+                                             "bufferViews",
+                                             accessor.at("bufferView").get<int64_t>(),
+                                             where);
+            if (view.contains("byteStride"))
+            {
+                fail(doc.path,
+                     where + ": the index bufferView has a byteStride, which the glTF spec "
+                             "forbids");
+            }
+        }
+        source = decodeUnsignedAccessor(doc, info, "indices of " + where);
+        for (uint32_t index : source)
+        {
+            if (index >= vertexCount)
+            {
+                fail(doc.path,
+                     where + ": index " + std::to_string(index) + " is outside the "
+                         + std::to_string(vertexCount) + " vertices of POSITION");
+            }
+        }
+    }
+    else
+    {
+        source.resize(vertexCount);
+        for (size_t i = 0; i < vertexCount; ++i)
+        {
+            source[i] = static_cast<uint32_t>(i);
+        }
+    }
+
+    // --- Triangulate (local vertex indices) ---
+    std::vector<uint32_t> triangles;
+    const size_t n = source.size();
+    if (mode == kModeTriangles)
+    {
+        if (n % 3 != 0)
+        {
+            doc.warnings.warn("GltfReader: " + where + " has " + std::to_string(n)
+                              + " indices, not a multiple of 3; the trailing ones are dropped");
+        }
+        triangles.assign(source.begin(), source.begin() + static_cast<ptrdiff_t>(n / 3 * 3));
+    }
+    else if (mode == kModeTriangleStrip)
+    {
+        for (size_t k = 0; k + 2 < n; ++k)
+        {
+            // Every other triangle swaps its first two vertices to keep the winding.
+            const bool odd = (k % 2) != 0;
+            triangles.push_back(source[odd ? k + 1 : k]);
+            triangles.push_back(source[odd ? k : k + 1]);
+            triangles.push_back(source[k + 2]);
+        }
+    }
+    else
+    {
+        for (size_t k = 1; k + 1 < n; ++k)
+        {
+            triangles.push_back(source[0]);
+            triangles.push_back(source[k]);
+            triangles.push_back(source[k + 1]);
+        }
+    }
+    if (triangles.empty())
+    {
+        doc.warnings.warn("GltfReader: " + where
+                          + " has fewer than 3 vertices; it has no triangles");
+        return;
+    }
+
+    const uint64_t triangleCount = triangles.size() / 3;
+    if (static_cast<uint64_t>(scene.indices.size()) / 3 + triangleCount > doc.limits.maxTriangles)
+    {
+        fail(doc.path,
+             "more than maxTriangles (" + std::to_string(doc.limits.maxTriangles)
+                 + ") triangles are used (at " + where + ")");
+    }
+    // Without normals every triangle gets its own three vertices (flat shading).
+    const uint64_t addedVertices = hasNormals ? vertexCount : triangles.size();
+    if (static_cast<uint64_t>(scene.vertices.size()) + addedVertices > doc.limits.maxVertices)
+    {
+        fail(doc.path,
+             "more than maxVertices (" + std::to_string(doc.limits.maxVertices)
+                 + ") vertices are used (at " + where + ")");
+    }
+
+    const uint32_t material = primitive.contains("material")
+                                  ? materialIndex(ctx, primitive.at("material").get<int64_t>())
+                                  : defaultMaterialIndex(ctx);
+
+    MeshPrimitive out{};
+    out.firstIndex = static_cast<uint32_t>(scene.indices.size());
+    out.material = material;
+    out.baseVertex = static_cast<uint32_t>(scene.vertices.size());
+
+    auto uvAt = [&uvs, hasUv](size_t v) -> std::array<float, 2>
+    {
+        return hasUv ? std::array<float, 2>{uvs[v * 2], uvs[v * 2 + 1]}
+                     : std::array<float, 2>{0.0f, 0.0f};
+    };
+    auto positionAt = [&positions](uint32_t v) -> glm::dvec3
+    {
+        return glm::dvec3(positions[v * 3], positions[v * 3 + 1], positions[v * 3 + 2]);
+    };
+
+    if (!hasNormals)
+    {
+        // Flat shading: the face normal is copied to each corner.
+        for (size_t t = 0; t < triangles.size() / 3; ++t)
+        {
+            const uint32_t a = triangles[t * 3];
+            const uint32_t b = triangles[t * 3 + 1];
+            const uint32_t c = triangles[t * 3 + 2];
+            glm::dvec3 face =
+                glm::cross(positionAt(b) - positionAt(a), positionAt(c) - positionAt(a));
+            const double length = glm::length(face);
+            glm::vec3 normal(0.0f, 0.0f, 1.0f); // a degenerate triangle has no face normal
+            if (std::isfinite(length) && length > 0.0)
+            {
+                normal = glm::vec3(face / length);
+            }
+            const uint32_t corners[3] = {a, b, c};
+            for (uint32_t corner : corners)
+            {
+                const std::array<float, 2> uv = uvAt(corner);
+                MeshVertex vertex{};
+                vertex.position[0] = positions[corner * 3];
+                vertex.position[1] = positions[corner * 3 + 1];
+                vertex.position[2] = positions[corner * 3 + 2];
+                vertex.normal[0] = normal.x;
+                vertex.normal[1] = normal.y;
+                vertex.normal[2] = normal.z;
+                vertex.uv0[0] = uv[0];
+                vertex.uv0[1] = uv[1];
+                scene.vertices.push_back(vertex);
+            }
+        }
+        out.indexCount = static_cast<uint32_t>(triangles.size());
+        for (size_t i = 0; i < triangles.size(); ++i)
+        {
+            scene.indices.push_back(static_cast<uint32_t>(i));
+        }
+    }
+    else
+    {
+        // Smooth normals: normalized when valid. A zero-length or non-finite normal is
+        // repaired from the area-weighted face normals of its triangles.
+        std::vector<glm::vec3> repaired(vertexCount);
+        std::vector<uint8_t> bad(vertexCount, 0);
+        bool anyBad = false;
+        for (size_t v = 0; v < vertexCount; ++v)
+        {
+            const glm::vec3 n(normals[v * 3], normals[v * 3 + 1], normals[v * 3 + 2]);
+            const float length2 = glm::dot(n, n);
+            if (std::isfinite(length2) && length2 > 0.0f)
+            {
+                repaired[v] = glm::normalize(n);
+            }
+            else
+            {
+                bad[v] = 1;
+                anyBad = true;
+            }
+        }
+        if (anyBad)
+        {
+            std::vector<glm::dvec3> sums(vertexCount, glm::dvec3(0.0));
+            for (size_t t = 0; t < triangles.size() / 3; ++t)
+            {
+                const uint32_t a = triangles[t * 3];
+                const uint32_t b = triangles[t * 3 + 1];
+                const uint32_t c = triangles[t * 3 + 2];
+                const glm::dvec3 face =
+                    glm::cross(positionAt(b) - positionAt(a), positionAt(c) - positionAt(a));
+                for (uint32_t corner : {a, b, c})
+                {
+                    if (bad[corner])
+                    {
+                        sums[corner] += face;
+                    }
+                }
+            }
+            for (size_t v = 0; v < vertexCount; ++v)
+            {
+                if (!bad[v])
+                {
+                    continue;
+                }
+                const double length = glm::length(sums[v]);
+                repaired[v] = (std::isfinite(length) && length > 0.0)
+                                  ? glm::vec3(sums[v] / length)
+                                  : glm::vec3(0.0f, 0.0f, 1.0f);
+            }
+            doc.warnings.warnOnce("repaired normals " + where,
+                                  "GltfReader: " + where
+                                      + " has zero-length or non-finite NORMAL values; they were "
+                                        "recomputed from the faces");
+        }
+        scene.vertices.reserve(scene.vertices.size() + vertexCount);
+        for (size_t v = 0; v < vertexCount; ++v)
+        {
+            const std::array<float, 2> uv = uvAt(v);
+            MeshVertex vertex{};
+            vertex.position[0] = positions[v * 3];
+            vertex.position[1] = positions[v * 3 + 1];
+            vertex.position[2] = positions[v * 3 + 2];
+            vertex.normal[0] = repaired[v].x;
+            vertex.normal[1] = repaired[v].y;
+            vertex.normal[2] = repaired[v].z;
+            vertex.uv0[0] = uv[0];
+            vertex.uv0[1] = uv[1];
+            scene.vertices.push_back(vertex);
+        }
+        out.indexCount = static_cast<uint32_t>(triangles.size());
+        scene.indices.insert(scene.indices.end(), triangles.begin(), triangles.end());
+    }
+    scene.primitives.push_back(out);
+}
+
+// The MeshScene mesh for a glTF mesh, or -1 when it has no triangle primitives.
+int64_t meshFor(MeshContext & ctx, int64_t meshIndex)
+{
+    const Json & mesh = arrayElement(ctx.doc, "meshes", meshIndex, "a node");
+    int64_t & cached = ctx.meshes[static_cast<size_t>(meshIndex)];
+    if (cached != kNotBuilt)
+    {
+        return cached;
+    }
+    cached = -1;
+    const uint32_t first = static_cast<uint32_t>(ctx.scene.primitives.size());
+    if (mesh.contains("primitives"))
+    {
+        const Json & primitives = mesh.at("primitives");
+        for (size_t p = 0; p < primitives.size(); ++p)
+        {
+            appendTrianglePrimitive(ctx,
+                                    primitives.at(p),
+                                    "mesh " + std::to_string(meshIndex) + " primitive "
+                                        + std::to_string(p));
+        }
+    }
+    const uint32_t count = static_cast<uint32_t>(ctx.scene.primitives.size()) - first;
+    if (count == 0)
+    {
+        return -1;
+    }
+    Mesh out;
+    out.name = mesh.value("name", std::string());
+    out.firstPrimitive = first;
+    out.primitiveCount = count;
+    cached = static_cast<int64_t>(ctx.scene.meshes.size());
+    ctx.scene.meshes.push_back(out);
+    return cached;
+}
+
+// Reads the triangle content of an already-opened document into `scene`.
+void readMeshDocument(Document & doc, const Container & container, const fs::path & baseDir,
+                      MeshScene & scene)
+{
+    checkRequiredExtensions(doc, kMeshRequiredExtensions);
+    loadBuffers(doc, container, baseDir);
+
+    const size_t meshCount = doc.root.contains("meshes") ? doc.root.at("meshes").size() : 0;
+    const size_t materialCount =
+        doc.root.contains("materials") ? doc.root.at("materials").size() : 0;
+    const size_t textureCount = doc.root.contains("textures") ? doc.root.at("textures").size() : 0;
+    MeshContext ctx{doc,
+                    scene,
+                    baseDir,
+                    std::vector<int64_t>(meshCount, kNotBuilt),
+                    std::vector<int64_t>(materialCount, kNotBuilt),
+                    std::vector<int64_t>(textureCount, kNotBuilt)};
+    buildSamplers(ctx);
+
+    for (const Instance & instance : instantiateScene(doc))
+    {
+        const int64_t mesh = meshFor(ctx, instance.mesh);
+        if (mesh < 0)
+        {
+            continue; // splat-only, or no primitives at all
+        }
+        for (int c = 0; c < 4; ++c)
+        {
+            for (int r = 0; r < 4; ++r)
+            {
+                if (!std::isfinite(instance.global[c][r]))
+                {
+                    fail(doc.path,
+                         "node " + std::to_string(instance.node) + " has a non-finite transform");
+                }
+            }
+        }
+        MeshInstance out;
+        out.objectToWorld = glm::mat4(instance.global);
+        out.mesh = static_cast<uint32_t>(mesh);
+        // Shear is allowed; a mirroring transform needs the winding flipped.
+        const bool mirrored = glm::determinant(glm::dmat3(instance.global)) < 0.0;
+        out.flags = kMeshInstanceVisible | (mirrored ? kMeshInstanceFlipWinding : 0u);
+        scene.instances.push_back(out);
+    }
+}
+
 } // namespace
 
 std::shared_ptr<GaussianCloud> GltfReader::read(Device & device, const std::string & path)
 {
     const std::filesystem::path filePath = std::filesystem::u8path(path);
-    const std::vector<uint8_t> file = readWholeFile(filePath, path);
-    if (file.empty())
-    {
-        fail(path, "file is empty");
-    }
-
-    Container container;
-    const bool binary = file.size() >= 4 && readU32(file.data()) == kGlbMagic;
-    if (binary)
-    {
-        container = parseGlb(file, path);
-    }
-    else
-    {
-        container.jsonText.assign(reinterpret_cast<const char *>(file.data()), file.size());
-    }
-
     Document doc;
     doc.path = path;
+    std::vector<uint8_t> file;
+    Container container;
     try
     {
-        doc.root = Json::parse(container.jsonText);
+        openDocument(doc, filePath, file, container);
         return readDocument(device, doc, container, filePath.parent_path());
     }
     catch (const Json::exception & e)
@@ -1835,6 +1874,78 @@ std::shared_ptr<GaussianCloud> GltfReader::read(Device & device, const std::stri
         // file rather than leaking a bare nlohmann message.
         fail(path, std::string("malformed glTF JSON: ") + e.what());
     }
+}
+
+std::shared_ptr<MeshScene> GltfReader::readMeshes(const std::string & path,
+                                                  const MeshReadOptions & options)
+{
+    const std::filesystem::path filePath = std::filesystem::u8path(path);
+    auto scene = std::make_shared<MeshScene>();
+    Document doc;
+    doc.path = path;
+    doc.limits = options;
+    doc.warnings = Warnings(&scene->warnings);
+    std::vector<uint8_t> file;
+    Container container;
+    try
+    {
+        openDocument(doc, filePath, file, container);
+        readMeshDocument(doc, container, filePath.parent_path(), *scene);
+    }
+    catch (const Json::exception & e)
+    {
+        fail(path, std::string("malformed glTF JSON: ") + e.what());
+    }
+    return scene;
+}
+
+SceneContents GltfReader::probeContents(const std::string & path)
+{
+    const std::filesystem::path filePath = std::filesystem::u8path(path);
+    Document doc;
+    doc.path = path;
+    std::vector<uint8_t> file;
+    Container container;
+    SceneContents contents;
+    try
+    {
+        // JSON only: buffers are not loaded, so this stays cheap on large files.
+        openDocument(doc, filePath, file, container);
+        for (const Instance & instance : instantiateScene(doc))
+        {
+            const Json & mesh = arrayElement(doc, "meshes", instance.mesh, "a node");
+            if (!mesh.contains("primitives"))
+            {
+                continue;
+            }
+            for (const Json & primitive : mesh.at("primitives"))
+            {
+                if (primitive.contains("extensions")
+                    && primitive.at("extensions").contains(kExtensionName))
+                {
+                    contents.splats = true;
+                }
+                else
+                {
+                    const int mode = primitive.value("mode", kModeTriangles);
+                    if (mode == kModeTriangles || mode == kModeTriangleStrip
+                        || mode == kModeTriangleFan)
+                    {
+                        contents.meshes = true;
+                    }
+                }
+                if (contents.splats && contents.meshes)
+                {
+                    return contents;
+                }
+            }
+        }
+    }
+    catch (const Json::exception & e)
+    {
+        fail(path, std::string("malformed glTF JSON: ") + e.what());
+    }
+    return contents;
 }
 
 } // namespace sabercat

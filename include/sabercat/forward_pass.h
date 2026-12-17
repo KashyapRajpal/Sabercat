@@ -26,6 +26,8 @@ namespace sabercat
 class Device;
 class Buffer;
 class CommandBuffer;
+class GpuTimestamps;   // internal (src/renderer/gpu_timestamps.h)
+class MeshLayerInputs; // internal (src/renderer/mesh_layer_inputs.h)
 
 // Per-Gaussian output of forward_project, mirrored host-side so
 // examples/forward_test can interpret a raw download() of the buffer.
@@ -131,6 +133,19 @@ struct ForwardRunRecord
     ForwardMode mode = ForwardMode::Viewer;
     CameraUniforms camera{}; // as pushed, i.e. with ForwardPass's own flag bits
     CanonicalGaussianBufferViews views{};
+    // The run took a triangle layer (run() with a MeshLayerInputs). Internal, so
+    // BackwardPass can refuse it (plan 3.8).
+    bool hasMeshLayer = false;
+};
+
+// Transparent-fragment counters of the last mesh run that had a transparent pass. They are
+// read back at the end of that run's submission, and are all zero for a run without one.
+struct ForwardFragmentCounts
+{
+    uint32_t raw = 0;      // fragments the transparent pass produced, stored or not
+    uint32_t stored = 0;   // fragments in the tile lists (min(raw, capacity))
+    uint32_t dropped = 0;  // raw - stored
+    uint32_t capacity = 0; // the record capacity the pass wrote its counter with
 };
 
 // Host orchestration for the forward rasterizer: project -> prefix
@@ -195,6 +210,18 @@ class ForwardPass
     void run(const CanonicalGaussianBufferViews & views, const CameraUniforms & camera,
             ForwardStage stopAfter = ForwardStage::Rasterize,
             ForwardMode mode = ForwardMode::Viewer);
+    // The same run with a triangle layer (plan 3.1.2, 3.1.3). The splat stop becomes
+    // tile_rasterize_mesh for the Default, Stable and TileRayDepth sort modes, and
+    // mesh == nullptr is exactly the overload above. The layer's views must stay valid
+    // for this call. Throws std::runtime_error for a sort mode that has no mesh variant
+    // in 1.2, and when the kernel's shared memory exceeds the device limit.
+    // mesh->keysMonotone() must be true for Default (or Differentiable) and false for
+    // Stable and TileRayDepth, else std::invalid_argument. A layer with transparent
+    // fragments (mesh->hasFragments()) may come with gaussianCount == 0: the chain then
+    // sorts the fragments alone. Fragments are not sorted by PixelWindow or Hybrid, which
+    // throw std::runtime_error.
+    void run(const CanonicalGaussianBufferViews & views, const CameraUniforms & camera,
+            ForwardStage stopAfter, ForwardMode mode, const MeshLayerInputs * mesh);
 
     // The most recent run(), for BackwardPass. Invalidated by resize().
     const ForwardRunRecord & lastRun() const
@@ -235,6 +262,23 @@ class ForwardPass
     const ForwardStageTimings & lastStageTimings() const
     {
         return m_lastTimings;
+    }
+    // Marks the last run's timings invalid. The renderer calls it when it re-runs the chain
+    // because the transparent fragment buffer overflowed (a re-run is never timed).
+    void invalidateStageTimings()
+    {
+        m_lastTimings.valid = false;
+    }
+    // Transparent-fragment counters of the last run() that had a triangle layer with
+    // fragments. Zero for every other run.
+    const ForwardFragmentCounts & lastFragmentCounts() const
+    {
+        return m_lastFragmentCounts;
+    }
+    // Extra submissions the last run() spent on tile-instance capacity growth (0 or 1).
+    uint32_t lastRegrowSubmissions() const
+    {
+        return m_lastRegrowSubmissions;
     }
 
     // Verification and study use. Computes the whitened ray-depth form (12
@@ -395,6 +439,10 @@ class ForwardPass
         std::unique_ptr<Buffer> keysTile;
         std::unique_ptr<Buffer> keysDepth;
         std::unique_ptr<Buffer> values;
+        // The tie word (uint per slot): 0 for the Gaussians, the fragment's tie for the fragments.
+        // Only the tie passes read it, and only Default, Stable and TileRayDepth frames with
+        // transparent fragments run them.
+        std::unique_ptr<Buffer> keysTie;
     };
 
     // A compute stage built on first use instead of in createPipelines(), so
@@ -431,6 +479,26 @@ class ForwardPass
     // Descriptor writes must happen outside command recording, so run() calls
     // this before its submission and again after a capacity growth.
     void bindSortModeDescriptors();
+    // Builds tile_rasterize_mesh on first use and binds its descriptors to the current
+    // buffers and to *m_runMesh. Called by run() before its submission and after a
+    // capacity re-run, as bindSortModeDescriptors() is.
+    void bindMeshRasterDescriptors();
+    // The WeightedOIT variant of the same stage, tile_rasterize_mesh_oit (plan 3.11.4). Built on
+    // the first WeightedOIT run, and bound to the run's layer images in the same way.
+    void bindMeshRasterOitDescriptors();
+    // Builds the fragment sort stages on first use and binds their descriptors to the
+    // current buffers and to the run's layer (m_runMesh, which must have fragments).
+    void bindFragmentStageDescriptors();
+    // Binds the transparent fragment records of the run (or the 16 B dummy when it has none) to
+    // `binding` of `target`. Shared by every splat stop that reads them (tile_rasterize_mesh and
+    // tile_rasterize_stochastic_mesh). Outside command recording; needs m_runMesh.
+    void bindFragmentRecords(DescriptorSet & set, VkDescriptorSet target, uint32_t binding);
+    // Creates the 16 B MeshLayerParams uniform on first use. Shared by the splat-stop stages
+    // that read it (tile_rasterize_mesh and the window mesh variants).
+    void ensureMeshLayerParams();
+    // Writes the run's MeshLayerParams into the uniform (vkCmdUpdateBuffer, recorded in `cmd`)
+    // and orders it before the shader read. Called by the splat stops that read it.
+    void recordMeshLayerParams(CommandBuffer & cmd);
     // Grows m_rayForm to gaussianCount * 12 floats and builds m_rayFormStage.
     void ensureRayForm(uint32_t gaussianCount);
     // Binds the ray-form stage's descriptors to `views` and m_rayForm. Outside
@@ -518,10 +586,9 @@ class ForwardPass
     // -- Sort settings and stage timing. Grouped by size (pointers, then
     // 4-byte fields, then bools) so the layout carries no interior padding. --
     std::string m_shaderDir; // kept so OptionalStage builds can load kernels
-    VkQueryPool m_timingPool = VK_NULL_HANDLE; // kTimestampCount stamps, created on first enable
+    std::unique_ptr<GpuTimestamps> m_timestamps; // kTimestampCount stamps, created on first enable
     SortSettings m_sort;
     ForwardStageTimings m_lastTimings;
-    uint32_t m_timestampValidBits = 0; // of the submit queue; 0 = no timestamps
     SortMode m_runSortMode = SortMode::Default; // effective mode of the run in progress
     uint32_t m_runWindow = 0;     // window size K of the run in progress (8, 16 or 32)
     uint32_t m_stickyGaussianCount = 0; // gaussianCount the sticky keys were built for
@@ -535,10 +602,11 @@ class ForwardPass
     VmaAllocation m_instanceCountReadbackAllocation = VK_NULL_HANDLE;
     const uint32_t * m_instanceCountReadbackMapped = nullptr;
 
-    // -- Dynamic (instance-count-sized) buffers, ping-ponged across the 8
-    // radix passes. Grown geometrically when a frame overflows them; never
-    // shrunk. bufferA is always where tile_binning writes and, because 8
-    // (an even count) passes ping-pong A->B->A->..., always where the
+    // -- Dynamic (instance-count-sized) buffers, ping-ponged across the radix
+    // passes (8 per frame, 12 with the transparent-fragment tie passes, both even
+    // counts). Grown geometrically when a frame overflows them; never
+    // shrunk. bufferA is always where tile_binning writes and, because the pass
+    // count is even and the passes ping-pong A->B->A->..., always where the
     // final sorted result ends up too.
     SortBuffers m_sortA;
     SortBuffers m_sortB;
@@ -581,6 +649,20 @@ class ForwardPass
     VkDescriptorSet m_scatterSetBtoA = VK_NULL_HANDLE; // reads B, writes A
     Pipeline m_scatterPipeline;
 
+    // The tie passes (transparent fragments, Default, Stable and TileRayDepth): the tie word's
+    // histogram and the scatter that moves all four streams (tile, depth, tie, value).
+    DescriptorSet m_tieHistogramDescriptors;
+    VkDescriptorSetLayout m_tieHistogramLayout = VK_NULL_HANDLE;
+    VkDescriptorSet m_tieHistogramSetAtoB = VK_NULL_HANDLE; // reads A's tie word
+    VkDescriptorSet m_tieHistogramSetBtoA = VK_NULL_HANDLE;
+    Pipeline m_tieHistogramPipeline;
+
+    DescriptorSet m_tieScatterDescriptors;
+    VkDescriptorSetLayout m_tieScatterLayout = VK_NULL_HANDLE;
+    VkDescriptorSet m_tieScatterSetAtoB = VK_NULL_HANDLE; // reads A, writes B
+    VkDescriptorSet m_tieScatterSetBtoA = VK_NULL_HANDLE; // reads B, writes A
+    Pipeline m_tieScatterPipeline;
+
     DescriptorSet m_tileRangesDescriptors;
     VkDescriptorSetLayout m_tileRangesLayout = VK_NULL_HANDLE;
     VkDescriptorSet m_tileRangesSet = VK_NULL_HANDLE;
@@ -604,6 +686,9 @@ class ForwardPass
     OptionalStage m_stableKeysStage;
     OptionalStage m_tileRayKeysStage;
     OptionalStage m_windowStage[3];
+    // tile_rasterize_window_mesh_k8/_k16/_k32, the same index as m_windowStage. Used by runs
+    // with a triangle layer (plan 3.1.2). The legacy stages stay built only for splat-only runs.
+    OptionalStage m_windowMeshStage[3];
     // Stable's sticky bucket keys, one uint per Gaussian (4 B each). Persists
     // across runs and is grow-only. Reset (refilled with the sentinel at the
     // start of the next Stable submission) when m_stickyReset is set. Set on
@@ -616,7 +701,26 @@ class ForwardPass
     // built on the first Stochastic run. The history is sized to the framebuffer:
     // resize() drops it, and the next Stochastic run recreates it. --
     OptionalStage m_stochRasterStage[2]; // tile_rasterize_stochastic_s4 / _s8 (index S == 8)
+    // tile_rasterize_stochastic_mesh_s4 / _s8 (same index). The stochastic stage a triangle layer
+    // uses; its opaque layer is folded into the samples, so stochastic_resolve runs unchanged.
+    OptionalStage m_stochMeshRasterStage[2];
     OptionalStage m_stochResolveStage;   // stochastic_resolve
+    // -- Triangle layer (P4). tile_rasterize_mesh replaces tile_rasterize for a run with
+    // a MeshLayerInputs. The stage is built on the first such run, so a 1.1 shader
+    // directory still renders splats. m_runMesh is the caller's layer, valid for the
+    // run in progress only; it is nullptr otherwise. --
+    OptionalStage m_meshRasterStage;
+    OptionalStage m_meshRasterOitStage; // tile_rasterize_mesh_oit, WeightedOIT runs only
+    std::unique_ptr<Buffer> m_meshLayerParams; // 16 B uniform, MeshLayerParams, per run
+    const MeshLayerInputs * m_runMesh = nullptr;
+    // Transparent fragments (plan 3.0 step 4.2-4.3). fragment_dispatch sizes the instance
+    // stages for them, fragment_binning writes their sort keys. The dummy is the 16 B
+    // record buffer tile_rasterize_mesh's binding 11 names when a run has no fragments.
+    OptionalStage m_fragmentDispatchStage;
+    OptionalStage m_fragmentBinningStage;
+    std::unique_ptr<Buffer> m_meshFragmentDummy;
+    ForwardFragmentCounts m_lastFragmentCounts;
+    uint32_t m_lastRegrowSubmissions = 0;
     std::unique_ptr<Buffer> m_stochNoise;   // 4096 uints: blue-noise ranks, uploaded once
     std::unique_ptr<Buffer> m_stochParams;  // 16 B: the frame offset of the current run
     std::unique_ptr<Buffer> m_stochHistory; // width*height float4; null until a Stochastic run

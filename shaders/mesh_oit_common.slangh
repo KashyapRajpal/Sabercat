@@ -1,0 +1,126 @@
+// Copyright 2026 Kashyap Rajpal
+// SPDX-License-Identifier: Apache-2.0
+
+// Weighted blended OIT (plan 3.11), shared by mesh_transparent_oit, tile_rasterize_mesh_oit and
+// mesh_composite_oit. The C++ mirror is src/renderer/mesh_oit_layout.h, which static_asserts the
+// same sizes and offsets. Change both together. These records are internal, not ABI.
+//
+// The kernels reuse the frame, instance, material, vertex, draw, layer and composite records of
+// mesh_common.slangh and the splat records of forward_common.slangh, unchanged. The OIT-only
+// records are below. This header does not change any existing kernel: it is included only by the
+// three *_oit kernels, and it declares no bindings that the legacy kernels use.
+//
+// Descriptor binding table. A kernel uses only the entries it lists. Every image is in GENERAL
+// layout. Storage images that a later kernel samples (Texture2D with Load) need SAMPLED usage as
+// well, see the formats below.
+//
+//   mesh_transparent_oit (graphics, dynamic rendering: color 0 RGBA16F, color 1 R16F, depth LOAD)
+//     set 0, binding 0  uniform buffer          MeshFrameParams        vert
+//     set 0, binding 1  storage buffer          MeshInstanceGpu[]      vert
+//     set 0, binding 2  storage buffer          MeshMaterialGpu[]      frag
+//     set 0, binding 3  storage buffer          MeshVertexGpu[]        vert
+//     set 0, binding 4  uniform buffer          MeshOitParams, 16 B    frag
+//     set 0, binding 5  storage image R32_UINT  zNear (InterlockedMin of asuint(z)) frag
+//     set 0, binding 6  storage buffer RW       OIT counter block, 32 B (kMeshOitCounter*) frag
+//     set 1, binding 0  combined image sampler  base color (RGBA8 sRGB)  frag
+//     push constant     MeshDrawPush, 16 B      vert | frag
+//
+//   tile_rasterize_mesh_oit (compute, 16x16 tiles). Default, Stable and TileRayDepth lists only.
+//     set 0, binding 0  storage buffer          ProjectedGaussian[]
+//     set 0, binding 1  storage buffer          sortedValues (uint)
+//     set 0, binding 2  storage buffer          tileRanges (uint2)
+//     set 0, binding 3  storage image RGBA32F   out0: front (C_f, T_f)
+//     set 0, binding 4  storage image RGBA32F   out1: middle (M, T_m)
+//     set 0, binding 5  storage image R32F      out2: (1 - cov) * T_b
+//     set 0, binding 6  storage buffer RW       batchesFetched (verification only)
+//     set 0, binding 7  storage image R32_UINT  zNear, read with [] (MeshOitParams is not read here)
+//     set 0, binding 8  uniform buffer          MeshLayerParams, 16 B (mesh_common's record)
+//     set 0, binding 9  storage image RG32F     MeshOpaqueDC (mesh_resolve), read with []
+//     push constant     CameraUniforms, 128 B   compute
+//
+//   mesh_composite_oit (compute, 8x8)
+//     set 0, binding 0  sampled image RGBA16F   accum, resolved with AVERAGE
+//     set 0, binding 1  sampled image R16F      revealage, resolved with AVERAGE
+//     set 0, binding 2  sampled image RGBA32F   out0 (from tile_rasterize_mesh_oit)
+//     set 0, binding 3  sampled image RGBA32F   out1
+//     set 0, binding 4  sampled image R32F      out2
+//     set 0, binding 5  sampled image RGBA16F   T0, the resolved opaque color (alpha = cov)
+//     set 0, binding 6  storage buffer          float4 output, row-major width*height (readImage)
+//     set 0, binding 7  storage image RGBA32F   outputImage (written; read by present and the debug views)
+//     set 0, binding 8  storage buffer RW       OIT counter block, 32 B (kMeshOitCounter*)
+//     push constant     MeshCompositePush, 12 B compute
+//
+// Format of the OIT attachments, and why (plan 3.11.2):
+//   accum      RGBA16F  blend ONE, ONE; clear (0, 0, 0, 0)
+//   revealage  R16F     blend ZERO, ONE_MINUS_SRC_COLOR; clear 1 (a running product needs more than R8)
+//   zNear      R32_UINT storage image, atomicMin; clear 0x7F800000 (asuint(+inf))
+//   out0, out1 RGBA32F, out2 R32F, written as storage images and read back as sampled images
+//
+// MeshOitParams is written per frame from the visible BLEND instances (plan 3.11.2 host step).
+
+#ifndef SABERCAT_MESH_OIT_COMMON_SLANGH
+#define SABERCAT_MESH_OIT_COMMON_SLANGH
+
+#include "mesh_common.slangh"
+
+// mesh_transparent_oit bindings (set 0).
+#define SABERCAT_MESH_OIT_PARAMS_BINDING 4
+#define SABERCAT_MESH_OIT_TRANSPARENT_ZNEAR_BINDING 5
+#define SABERCAT_MESH_OIT_TRANSPARENT_COUNTER_BINDING 6
+
+// tile_rasterize_mesh_oit bindings (set 0). 0-2 are the tile_rasterize numbers.
+#define SABERCAT_MESH_OIT_RASTER_FRONT_BINDING 3
+#define SABERCAT_MESH_OIT_RASTER_MIDDLE_BINDING 4
+#define SABERCAT_MESH_OIT_RASTER_BEHIND_BINDING 5
+#define SABERCAT_MESH_OIT_RASTER_BATCHES_BINDING 6
+#define SABERCAT_MESH_OIT_RASTER_ZNEAR_BINDING 7
+#define SABERCAT_MESH_OIT_RASTER_LAYER_BINDING 8
+#define SABERCAT_MESH_OIT_RASTER_OPAQUE_BINDING 9
+
+// mesh_composite_oit bindings (set 0).
+#define SABERCAT_MESH_OIT_COMPOSITE_ACCUM_BINDING 0
+#define SABERCAT_MESH_OIT_COMPOSITE_REVEALAGE_BINDING 1
+#define SABERCAT_MESH_OIT_COMPOSITE_FRONT_BINDING 2
+#define SABERCAT_MESH_OIT_COMPOSITE_MIDDLE_BINDING 3
+#define SABERCAT_MESH_OIT_COMPOSITE_BEHIND_BINDING 4
+#define SABERCAT_MESH_OIT_COMPOSITE_COLOR_BINDING 5
+#define SABERCAT_MESH_OIT_COMPOSITE_OUTPUT_BINDING 6
+#define SABERCAT_MESH_OIT_COMPOSITE_IMAGE_BINDING 7
+#define SABERCAT_MESH_OIT_COMPOSITE_COUNTER_BINDING 8
+
+// Per-frame OIT parameters of mesh_transparent_oit (binding 4), a uniform buffer. 16 B.
+//   zLo        lower end of the linear depth range, max(nearDepth, smallest camera depth of the
+//              visible BLEND AABB corners in front of the camera)
+//   invRange   1 / (zHi - zLo), after the host's zHi <= zLo * (1 + 1e-3) adjustment (plan 3.11.2)
+//   nearDepth  MeshRenderSettings::nearDepth; the linear depth of a fragment is nearDepth / z_ndc
+//   reserved   zero
+struct MeshOitParams
+{
+    float zLo;                  // 0
+    float invRange;             // 4
+    float nearDepth;            // 8
+    uint reserved;              // 12
+};
+
+// The OIT counter block (storage buffer, binding 6 of mesh_transparent_oit and 8 of
+// mesh_composite_oit). 32 B, eight uints, zeroed by the host before each frame and read back
+// after it.
+static const uint kMeshOitCounterRejectedFragments = 0u; // mesh_transparent_oit: NaN or inf fragments
+static const uint kMeshOitCounterOverflowPixels = 1u;    // mesh_composite_oit: accum overflowed fp16
+static const uint kMeshOitCounterWords = 8u;             // words 2-7 are reserved and stay zero
+
+// +infinity as a float, without a built-in, so the value is exact in every compiler. It is the
+// zNear clear value and the dO of a pixel with no coverage.
+static const float kMeshOitInfinity = asfloat(0x7F800000u);
+
+// The fp16 limit that the composite's overflow guard uses (plan 3.11.2, 3.11.3).
+static const float kMeshOitHalfMax = 65504.0f;
+
+// True when x is neither infinite nor NaN. The exponent bits are tested directly. Slang's
+// isfinite may lower to OpIsFinite, which needs the Kernel capability that Vulkan does not provide.
+bool meshOitIsFinite(float x)
+{
+    return (asuint(x) & 0x7F800000u) != 0x7F800000u;
+}
+
+#endif

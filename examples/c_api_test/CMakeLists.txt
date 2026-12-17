@@ -11,6 +11,7 @@ target_link_libraries(sabercat_c_api_test PRIVATE sabercat_c)
 
 target_compile_definitions(sabercat_c_api_test PRIVATE
     SHADER_DIR="${SABERCAT_SHADER_DIR}"
+    SABERCAT_TEST_ASSET_DIR="${PROJECT_SOURCE_DIR}/assets"
 )
 
 # The DLL must sit beside the executable (Windows has no rpath).

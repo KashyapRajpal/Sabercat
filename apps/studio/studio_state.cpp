@@ -3,9 +3,11 @@
 
 #include "studio_state.h"
 
+#include "app_state.h"
 #include "app_util.h"
 #include "studio_edits.h"
 
+#include "sabercat/device.h"
 #include "sabercat/gaussian_cloud.h"
 #include "sabercat/gltf_writer.h"
 #include "sabercat/logger.h"
@@ -36,21 +38,6 @@ namespace
 
 namespace fs = std::filesystem;
 using json = nlohmann::json;
-
-// The app-state block's own version (the "version" key). Files from a newer
-// build still load their known keys; they are logged once.
-constexpr int kAppStateVersion = 1;
-
-// The ranges the panels offer (apps/common/relight_panel.cpp): what the app-state
-// block may hold. Values outside them are clamped on load.
-constexpr int kLightingOutputCount = 8; // the "Show" list
-constexpr float kExposureMin = 0.05f;   // "Exposure" slider
-constexpr float kExposureMax = 8.0f;
-constexpr float kEnvironmentIntensityMax = 4.0f;
-constexpr int kShadowMapMin = 256;
-constexpr int kShadowMapMax = 4096;
-constexpr int kRaySamplesMin = 1;
-constexpr int kRaySamplesMax = 16;
 
 // Layer names are UTF-8 (ProjectLayer::name); fs::path::stem() gives the
 // native encoding, so convert back explicitly.
@@ -102,140 +89,145 @@ bool sameTransform(const LayerTransform & a, const LayerTransform & b)
     return std::memcmp(fa, fb, sizeof fa) == 0;
 }
 
-// --- App-state reads ------------------------------------------------------
-//
-// A key that is absent takes its default silently (older files lack newer
-// keys). A value of the wrong type takes the default, and a value outside the
-// range the panel offers is clamped; each such case is one log line. Keys the
-// build does not know are ignored.
-
-void reportAppField(const char * key, const std::string & problem)
+// A UTF-8 string as a path (the names and paths of the layers are UTF-8).
+fs::path utf8Path(const std::string & text)
 {
-    Logger::warning(std::string("Studio: app state \"") + key + "\" " + problem);
+    return fs::path(std::u8string(reinterpret_cast<const char8_t *>(text.data()), text.size()));
 }
 
-// The value at obj[key], or nullptr when obj is not an object or lacks the key.
-const json * findField(const json & obj, const char * key)
+// The absolute form of `path`, as UTF-8 (a mesh record's sourcePath is absolute).
+std::string absoluteUtf8(const std::string & path)
 {
-    if (!obj.is_object())
-    {
-        return nullptr;
-    }
-    const auto it = obj.find(key);
-    return it == obj.end() ? nullptr : &(*it);
+    std::error_code ec;
+    const fs::path absolute = fs::absolute(utf8Path(path), ec);
+    return utf8(ec ? utf8Path(path) : absolute);
 }
 
-// obj[key] as an object, or an empty object when it is absent or not an object.
-json objectField(const json & obj, const char * key)
+// Why the device cannot render meshes (Device::requireMeshRendering names the unmet
+// requirement), or empty when it can.
+std::string meshProblem(Device & device)
 {
-    const json * value = findField(obj, key);
-    if (value == nullptr)
+    if (device.meshRenderingSupported())
     {
-        return json::object();
+        return {};
     }
-    if (!value->is_object())
+    try
     {
-        reportAppField(key, "is not an object; using the defaults");
-        return json::object();
+        device.requireMeshRendering();
     }
-    return *value;
+    catch (const std::exception & e)
+    {
+        return e.what();
+    }
+    return "Meshes are not supported on this device.";
 }
 
-bool readBool(const json & obj, const char * key, bool fallback)
+// Appends a layer to the list and returns its index. Selects nothing.
+int appendLayer(StudioState & state, ProjectLayer layer)
 {
-    const json * value = findField(obj, key);
-    if (value == nullptr)
-    {
-        return fallback;
-    }
-    if (!value->is_boolean())
-    {
-        reportAppField(key, "is not true or false; using the default");
-        return fallback;
-    }
-    return value->get<bool>();
+    state.project.layers.push_back(std::move(layer));
+    state.selectedInstance = -1;
+    return static_cast<int>(state.project.layers.size()) - 1;
 }
 
-// An integer in [lo, hi]: out-of-range values are clamped to the nearest end.
-int readInt(const json & obj, const char * key, int fallback, int lo, int hi)
+// Records an add command for the layer at `index` (pushed after the add ran).
+void recordAdd(StudioState & state, int index, int selectedBefore, int selectedAfter)
 {
-    const json * value = findField(obj, key);
-    if (value == nullptr)
-    {
-        return fallback;
-    }
-    if (!value->is_number_integer())
-    {
-        reportAppField(key, "is not an integer; using the default");
-        return fallback;
-    }
-    const double number = value->get<double>();
-    if (number < lo || number > hi)
-    {
-        const int clamped = number < lo ? lo : hi;
-        reportAppField(key, "is out of range; clamped to " + std::to_string(clamped));
-        return clamped;
-    }
-    return static_cast<int>(number);
+    state.edit.history.push(std::make_unique<AddLayerCommand>(state, state.project.layers[static_cast<size_t>(index)],
+                                                              index, selectedBefore, selectedAfter));
 }
 
-// A finite number in [lo, hi]: out-of-range values are clamped to the nearest end.
-float readFloat(const json & obj, const char * key, float fallback, float lo, float hi)
+// Logs once that the splat exports leave the mesh layers out, when the project has any.
+void noteMeshesNotExported(const StudioState & state)
 {
-    const json * value = findField(obj, key);
-    if (value == nullptr)
+    for (const ProjectLayer & layer : state.project.layers)
     {
-        return fallback;
-    }
-    if (!value->is_number())
-    {
-        reportAppField(key, "is not a number; using the default");
-        return fallback;
-    }
-    const double number = value->get<double>();
-    if (!std::isfinite(number))
-    {
-        reportAppField(key, "is not finite; using the default");
-        return fallback;
-    }
-    if (number < lo || number > hi)
-    {
-        const float clamped = number < lo ? lo : hi;
-        reportAppField(key, "is out of range; clamped to " + std::to_string(clamped));
-        return clamped;
-    }
-    return static_cast<float>(number);
-}
-
-// Reads obj[key] as N finite numbers into `out`. Returns false, leaving `out`
-// untouched, when the key is absent or the value is malformed (logged).
-template <size_t N>
-bool readFloats(const json & obj, const char * key, float (&out)[N])
-{
-    const json * value = findField(obj, key);
-    if (value == nullptr)
-    {
-        return false;
-    }
-    if (!value->is_array() || value->size() != N)
-    {
-        reportAppField(key, "is not an array of " + std::to_string(N) + " numbers; using the default");
-        return false;
-    }
-    float values[N];
-    for (size_t i = 0; i < N; ++i)
-    {
-        const json & element = (*value)[i];
-        if (!element.is_number() || !std::isfinite(element.get<double>()))
+        if (layer.isMesh())
         {
-            reportAppField(key, "holds a value that is not a finite number; using the default");
-            return false;
+            Logger::warning("Studio: mesh layers are not exported");
+            return;
         }
-        values[i] = element.get<float>();
     }
-    std::copy(values, values + N, out);
+}
+
+// The source of a mesh layer that references `path`, read now. Throws, changing nothing,
+// when the file cannot be read.
+MeshSourceState readSource(const std::string & path)
+{
+    MeshSourceState source;
+    source.scene = readMeshes(path);
+    source.sourcePath = absoluteUtf8(path);
+    source.warnings = source.scene->warnings;
+    source.instanceCount = static_cast<uint32_t>(source.scene->instances.size());
+    std::error_code ec;
+    const auto size = fs::file_size(utf8Path(path), ec);
+    source.sourceBytes = ec ? 0 : static_cast<uint64_t>(size);
+    return source;
+}
+
+// A mesh layer that references `path`, with the scene read by readSource().
+ProjectLayer makeMeshLayer(const std::string & id, const std::string & name, MeshSourceState source)
+{
+    ProjectLayer layer;
+    layer.id = id;
+    layer.name = name;
+    ProjectMeshLayer & mesh = layer.mesh.emplace();
+    mesh.scene = std::move(source.scene);
+    mesh.sourcePath = std::move(source.sourcePath);
+    mesh.warnings = std::move(source.warnings);
+    mesh.sourceBytes = source.sourceBytes;
+    mesh.instanceCount = source.instanceCount;
+    return layer;
+}
+
+// Puts a source into a mesh record (the same fields as the layer's record).
+void applySource(ProjectMeshLayer & mesh, const MeshSourceState & source)
+{
+    mesh.scene = source.scene;
+    mesh.sourcePath = source.sourcePath;
+    mesh.problem = source.problem;
+    mesh.warnings = source.warnings;
+    mesh.sourceBytes = source.sourceBytes;
+    mesh.instanceCount = source.instanceCount;
+}
+
+// Throws std::invalid_argument for a placement the project cannot hold: a non-finite value,
+// a scale that is not positive, or a rotation that is not unit length.
+void requirePlacement(const MeshLayerPlacement & placement)
+{
+    for (int axis = 0; axis < 3; ++axis)
+    {
+        if (!std::isfinite(placement.translation[axis]) || !std::isfinite(placement.scale[axis])
+            || !(placement.scale[axis] > 0.0f))
+        {
+            throw std::invalid_argument("Studio: a mesh placement needs finite translation and positive scales");
+        }
+    }
+    const glm::quat & q = placement.rotation;
+    const float length = std::sqrt(q.w * q.w + q.x * q.x + q.y * q.y + q.z * q.z);
+    if (!std::isfinite(length) || std::fabs(length - 1.0f) > 1e-5f)
+    {
+        throw std::invalid_argument("Studio: a mesh placement needs a unit rotation");
+    }
+}
+
+#if SABERCAT_STUDIO_INSTANCE_EDITING
+// True when every element of the matrix is finite.
+bool allFinite(const glm::mat4 & m)
+{
+    for (int column = 0; column < 4; ++column)
+    {
+        for (int row = 0; row < 4; ++row)
+        {
+            if (!std::isfinite(m[column][row]))
+            {
+                return false;
+            }
+        }
+    }
     return true;
 }
+#endif
 
 } // namespace
 
@@ -289,24 +281,86 @@ std::string nextLayerId(const Project & project)
 
 void addLayerFromFile(StudioState & state, Device & device, const std::string & path)
 {
+    // Everything that can fail is done before the project changes: the probe, the mesh read
+    // and the splat load. Then the layers are appended and recorded.
+    const SceneContents contents = probeSceneContents(path);
+    const std::string stem = utf8(utf8Path(path).stem());
+    const int selectedBefore = state.selectedLayer;
+
+    if (contents.meshes && !contents.splats)
+    {
+        // A mesh-only file: one mesh layer that references the file.
+        const std::string problem = meshProblem(device);
+        if (!problem.empty())
+        {
+            throw std::runtime_error(problem);
+        }
+        ProjectLayer layer = makeMeshLayer(nextLayerId(state.project), stem, readSource(path));
+        const int index = appendLayer(state, std::move(layer));
+        state.selectedLayer = index;
+        state.dirty = true;
+        state.meshesDirty = true;
+        if (!state.edit.replaying)
+        {
+            recordAdd(state, index, selectedBefore, index);
+        }
+        Logger::info("Studio: added mesh layer " + state.project.layers.back().id + " from " + path + " ("
+                     + std::to_string(state.project.layers.back().mesh->instanceCount) + " instances)");
+        return;
+    }
+
+    // Splats (and, for a mixed glTF, the triangles when the device can render them).
+    std::optional<MeshSourceState> meshSource;
+    if (contents.meshes)
+    {
+        const std::string problem = meshProblem(device);
+        if (problem.empty())
+        {
+            meshSource = readSource(path);
+        }
+        else
+        {
+            Logger::warning("Studio: " + utf8(utf8Path(path).filename()) + " has meshes; they are not added: "
+                            + problem);
+        }
+    }
     std::shared_ptr<GaussianCloud> cloud = sabercat::loadScene(device, path);
 
-    ProjectLayer layer;
-    layer.cloud = std::move(cloud);
-    layer.id = nextLayerId(state.project);
-    layer.name = utf8(fs::u8path(path).stem());
-    const int selectedBefore = state.selectedLayer;
-    state.project.layers.push_back(std::move(layer));
-    const int index = static_cast<int>(state.project.layers.size()) - 1;
-    state.selectedLayer = index;
+    ProjectLayer splat;
+    splat.cloud = std::move(cloud);
+    splat.id = nextLayerId(state.project);
+    splat.name = stem;
+    const int first = appendLayer(state, std::move(splat));
+    state.selectedLayer = first;
     state.dirty = true;
     state.sceneDirty = true;
+
+    if (!meshSource)
+    {
+        if (!state.edit.replaying)
+        {
+            recordAdd(state, first, selectedBefore, first);
+        }
+        Logger::info("Studio: added layer " + state.project.layers.back().id + " from " + path);
+        return;
+    }
+
+    // A mixed glTF: the mesh layer follows the splat layer, and the two are one undo step.
+    ProjectLayer meshes = makeMeshLayer(nextLayerId(state.project), stem + " (meshes)", std::move(*meshSource));
+    const int second = appendLayer(state, std::move(meshes));
+    state.meshesDirty = true;
     if (!state.edit.replaying)
     {
-        state.edit.history.push(std::make_unique<AddLayerCommand>(state, state.project.layers.back(), index,
-                                                                  selectedBefore, index));
+        std::vector<std::unique_ptr<EditCommand>> children;
+        children.push_back(std::make_unique<AddLayerCommand>(state, state.project.layers[static_cast<size_t>(first)],
+                                                             first, selectedBefore, first));
+        children.push_back(std::make_unique<AddLayerCommand>(state, state.project.layers[static_cast<size_t>(second)],
+                                                             second, first, first));
+        state.edit.history.push(std::make_unique<CompoundCommand>("Add " + stem + " (splats and meshes)",
+                                                                  std::move(children)));
     }
-    Logger::info("Studio: added layer " + state.project.layers.back().id + " from " + path);
+    Logger::info("Studio: added layers " + state.project.layers[static_cast<size_t>(first)].id + " (splats) and "
+                 + state.project.layers[static_cast<size_t>(second)].id + " (meshes) from " + path);
 }
 
 bool removeSelectedLayer(StudioState & state)
@@ -321,6 +375,7 @@ bool removeSelectedLayer(StudioState & state)
     }
     const int index = state.selectedLayer;
     const std::string removedId = state.project.layers[index].id;
+    const bool removedIsMesh = state.project.layers[index].isMesh();
     // A preview on this layer is restored before the layer leaves. Its data (the GPU copy)
     // goes with the layer, and the removal's undo brings the layer back: it must hold the
     // committed values, not the previewed ones.
@@ -334,8 +389,16 @@ bool removeSelectedLayer(StudioState & state)
     state.project.layers.erase(state.project.layers.begin() + index);
     const int remaining = static_cast<int>(state.project.layers.size());
     state.selectedLayer = std::min(index, remaining - 1);
+    state.selectedInstance = -1;
     state.dirty = true;
-    state.sceneDirty = true;
+    if (removedIsMesh)
+    {
+        state.meshesDirty = true;
+    }
+    else
+    {
+        state.sceneDirty = true;
+    }
     if (!state.edit.replaying)
     {
         state.edit.history.push(std::make_unique<RemoveLayerCommand>(state, std::move(removed), std::move(node),
@@ -363,10 +426,21 @@ bool moveSelectedLayer(StudioState & state, int delta)
         return false;
     }
     const std::string movedId = state.project.layers[from].id;
+    const bool movedIsMesh = state.project.layers[from].isMesh();
     std::swap(state.project.layers[from], state.project.layers[to]);
     state.selectedLayer = to;
+    state.selectedInstance = -1;
     state.dirty = true;
-    state.sceneDirty = true;
+    // The moved layer's kind decides the flags: a mesh moves the mesh draw order, a splat the
+    // splat merge order (the swap partner's order is unchanged by one adjacent swap).
+    if (movedIsMesh)
+    {
+        state.meshesDirty = true;
+    }
+    else
+    {
+        state.sceneDirty = true;
+    }
     // Edit state is keyed by id, so the swap leaves it as it is.
     if (!state.edit.replaying)
     {
@@ -390,6 +464,30 @@ ProjectLayer * layerAt(StudioState & state, int index)
 
 } // namespace
 
+ProjectLayer * findLayerById(StudioState & state, const std::string & id)
+{
+    for (ProjectLayer & layer : state.project.layers)
+    {
+        if (layer.id == id)
+        {
+            return &layer;
+        }
+    }
+    return nullptr;
+}
+
+const ProjectLayer * findLayerById(const StudioState & state, const std::string & id)
+{
+    for (const ProjectLayer & layer : state.project.layers)
+    {
+        if (layer.id == id)
+        {
+            return &layer;
+        }
+    }
+    return nullptr;
+}
+
 bool setLayerVisible(StudioState & state, int index, bool visible)
 {
     ProjectLayer * layer = layerAt(state, index);
@@ -402,7 +500,15 @@ bool setLayerVisible(StudioState & state, int index, bool visible)
         const bool before = layer->visible;
         layer->visible = visible;
         state.dirty = true;
-        state.sceneDirty = true;
+        // A mesh layer's visibility is an instance visibility (the placement sync), not a splat merge.
+        if (layer->isMesh())
+        {
+            state.meshPlacementDirty = true;
+        }
+        else
+        {
+            state.sceneDirty = true;
+        }
         if (!state.edit.replaying)
         {
             state.edit.history.push(std::make_unique<LayerVisibilityCommand>(state, layer->id, before, visible));
@@ -452,7 +558,8 @@ bool setLayerTransform(StudioState & state, int index, const LayerTransform & tr
     // Not recorded: the Inspector calls this every frame of a drag. commitLayerTransformEdit()
     // records the finished drag.
     ProjectLayer * layer = layerAt(state, index);
-    if (layer == nullptr || layer->locked)
+    // A mesh layer's placement is edited with setMeshPlacement; its transform field is unused.
+    if (layer == nullptr || layer->locked || layer->isMesh())
     {
         return false;
     }
@@ -465,7 +572,7 @@ bool setLayerTransform(StudioState & state, int index, const LayerTransform & tr
 bool commitLayerTransformEdit(StudioState & state, int index, const LayerTransform & before)
 {
     const ProjectLayer * layer = layerAt(state, index);
-    if (layer == nullptr || state.edit.replaying || sameTransform(layer->transform, before))
+    if (layer == nullptr || layer->isMesh() || state.edit.replaying || sameTransform(layer->transform, before))
     {
         return false;
     }
@@ -557,6 +664,8 @@ void newProject(StudioState & state)
     state.selectedLayer = -1;
     state.dirty = false;
     state.sceneDirty = true;
+    state.meshesDirty = true; // the renderer's meshes belong to the old project
+    state.selectedInstance = -1;
     state.camera = app::OrbitCamera{};
     state.shDegree = 3;
     state.debugViewIndex = 0;
@@ -575,6 +684,9 @@ void openProject(StudioState & state, Renderer & renderer, const std::string & p
     state.selectedLayer = state.project.layers.empty() ? -1 : 0;
     state.dirty = false;
     state.sceneDirty = true;
+    state.meshesDirty = true;
+    state.meshPlacementDirty = false;
+    state.selectedInstance = -1;
     applyAppStateJson(state, state.project.appStateJson);
     resetRelightForNewScene(state);
     Logger::info("Studio: opened " + path + " (" + std::to_string(state.project.layers.size())
@@ -600,8 +712,9 @@ void exportPly(StudioState & state, Device & device, const std::string & path)
     const auto visible = visibleLayers(state);
     if (visible.empty())
     {
-        throw std::runtime_error("No visible layers to export");
+        throw std::runtime_error("No visible splat layers to export");
     }
+    noteMeshesNotExported(state);
     // The layers' pointers and transforms stay valid across the sync.
     syncAllToHost(state);
     const std::shared_ptr<GaussianCloud> merged = mergeLayers(device, visible);
@@ -616,8 +729,9 @@ void exportSpz(StudioState & state, Device & device, const std::string & path)
     const auto visible = visibleLayers(state);
     if (visible.empty())
     {
-        throw std::runtime_error("No visible layers to export");
+        throw std::runtime_error("No visible splat layers to export");
     }
+    noteMeshesNotExported(state);
     syncAllToHost(state);
     const std::shared_ptr<GaussianCloud> merged = mergeLayers(device, visible);
     SPZWriter::write(*merged, path);
@@ -638,8 +752,9 @@ void exportGlb(StudioState & state, const std::string & path)
     }
     if (layers.empty())
     {
-        throw std::runtime_error("No visible layers to export");
+        throw std::runtime_error("No visible splat layers to export");
     }
+    noteMeshesNotExported(state);
     syncAllToHost(state);
     GLTFWriter::writeGLB(layers, path);
     Logger::info("Studio: exported GLB " + path);
@@ -669,7 +784,7 @@ std::string buildAppStateJson(const StudioState & state)
     relight["progressiveShadows"] = rl.progressiveShadows;
 
     json root;
-    root["version"] = kAppStateVersion;
+    root["version"] = app::kAppStateVersion;
     root["camera"] = camera;
     root["shDegree"] = state.shDegree;
     root["debugView"] = state.debugViewIndex;
@@ -679,79 +794,23 @@ std::string buildAppStateJson(const StudioState & state)
 
 void applyAppStateJson(StudioState & state, const std::string & text)
 {
-    json root = json::object();
-    try
-    {
-        root = json::parse(text);
-    }
-    catch (const json::exception & e)
-    {
-        Logger::warning(std::string("Studio: app state is not JSON, using defaults: ") + e.what());
-        root = json::object();
-    }
-    if (!root.is_object())
-    {
-        Logger::warning("Studio: app state is not a JSON object, using defaults");
-        root = json::object();
-    }
+    // Parsing is shared with the Viewer (apps/common/app_state); this applies the result.
+    const app::AppStateResult result = app::parseAppState(text, "Studio");
+    state.camera = result.camera;
+    state.shDegree = result.shDegree;
+    state.debugViewIndex = result.debugViewIndex;
 
-    const int version = readInt(root, "version", kAppStateVersion, 1, std::numeric_limits<int>::max());
-    if (version > kAppStateVersion)
-    {
-        Logger::warning("Studio: app state version " + std::to_string(version) + " is newer than "
-                        + std::to_string(kAppStateVersion) + "; reading the keys this build knows");
-    }
-
-    // Every field is assigned, so state from a previous project never leaks in.
-    const app::OrbitCamera defaultCamera;
-    app::OrbitCamera cam;
-    const json camera = objectField(root, "camera");
-    float pivot[3] = {defaultCamera.pivot.x, defaultCamera.pivot.y, defaultCamera.pivot.z};
-    if (readFloats(camera, "pivot", pivot))
-    {
-        cam.pivot = glm::vec3(pivot[0], pivot[1], pivot[2]);
-    }
-    cam.distance = readFloat(camera, "distance", defaultCamera.distance, app::OrbitCamera::kMinDistance,
-                             std::numeric_limits<float>::max());
-    float quat[4] = {1.0f, 0.0f, 0.0f, 0.0f};
-    if (readFloats(camera, "orientation", quat))
-    {
-        // Kept bit for bit when already unit length (renormalizing would
-        // perturb the last bits and break the save/open round trip).
-        const glm::quat q(quat[0], quat[1], quat[2], quat[3]);
-        const float length = glm::length(q);
-        if (length <= 1e-6f)
-        {
-            reportAppField("camera.orientation", "is the zero quaternion; using the default");
-        }
-        else
-        {
-            if (std::fabs(length - 1.0f) >= 1e-4f)
-            {
-                reportAppField("camera.orientation", "is not unit length; normalized");
-            }
-            cam.orientation = std::fabs(length - 1.0f) < 1e-4f ? q : glm::normalize(q);
-        }
-    }
-    state.camera = cam;
-
-    state.shDegree = readInt(root, "shDegree", 3, 0, 3);
-    state.debugViewIndex = readInt(root, "debugView", 0, 0, static_cast<int>(app::kDebugViewCycle.size()) - 1);
-
-    const app::RelightPanelState defaults(false);
-    const json relight = objectField(root, "relight");
-    state.relight.enabled = readBool(relight, "enabled", defaults.enabled);
-    state.relight.output = readInt(relight, "output", defaults.output, 0, kLightingOutputCount - 1);
-    state.relight.exposure = readFloat(relight, "exposure", defaults.exposure, kExposureMin, kExposureMax);
-    state.relight.environmentPreset = readInt(relight, "environmentPreset", defaults.environmentPreset, 0, 2);
-    state.relight.environmentIntensity = readFloat(relight, "environmentIntensity", defaults.environmentIntensity,
-                                                   0.0f, kEnvironmentIntensityMax);
-    state.relight.shadowMode = readInt(relight, "shadowMode", defaults.shadowMode, 0, 3);
-    state.relight.shadowMapResolution = readInt(relight, "shadowMapResolution", defaults.shadowMapResolution,
-                                                kShadowMapMin, kShadowMapMax);
-    state.relight.raySamples = readInt(relight, "raySamples", defaults.raySamples, kRaySamplesMin, kRaySamplesMax);
-    state.relight.rtQuality = readInt(relight, "rtQuality", defaults.rtQuality, 0, 2);
-    state.relight.progressiveShadows = readBool(relight, "progressiveShadows", defaults.progressiveShadows);
+    const app::AppRelightSettings & rl = result.relight;
+    state.relight.enabled = rl.enabled;
+    state.relight.output = rl.output;
+    state.relight.exposure = rl.exposure;
+    state.relight.environmentPreset = rl.environmentPreset;
+    state.relight.environmentIntensity = rl.environmentIntensity;
+    state.relight.shadowMode = rl.shadowMode;
+    state.relight.shadowMapResolution = rl.shadowMapResolution;
+    state.relight.raySamples = rl.raySamples;
+    state.relight.rtQuality = rl.rtQuality;
+    state.relight.progressiveShadows = rl.progressiveShadows;
 }
 
 void resetRelightForNewScene(StudioState & state)
@@ -760,6 +819,131 @@ void resetRelightForNewScene(StudioState & state)
     state.relight.placed = false;
     state.relight.bakedGeneration = UINT64_MAX;
     state.relight.bakeStatus.clear();
+}
+
+// --- Mesh layers -------------------------------------------------------------
+
+namespace
+{
+
+// Points the mesh layer at the file `path`. The file is read first, so a file that cannot be
+// read throws with nothing changed. The old source is kept in the step, so undo restores it
+// without reading the file again. `reload` picks the label only.
+void replaceMeshSource(StudioState & state, ProjectLayer & layer, const std::string & path, bool reload)
+{
+    const MeshSourceState after = readSource(path);
+    MeshSourceState before = sourceOf(*layer.mesh);
+    applySource(*layer.mesh, after);
+    state.dirty = true;
+    state.meshesDirty = true;
+    if (!state.edit.replaying)
+    {
+        state.edit.history.push(std::make_unique<RelinkMeshLayerCommand>(
+            state, layer.id, (reload ? "Reload " : "Relink ") + layer.name, std::move(before), after));
+    }
+    Logger::info(std::string("Studio: ") + (reload ? "reloaded" : "relinked") + " mesh layer " + layer.id + " from "
+                 + layer.mesh->sourcePath);
+}
+
+} // namespace
+
+bool setMeshPlacement(StudioState & state, const std::string & id, const MeshLayerPlacement & placement)
+{
+    ProjectLayer * layer = findLayerById(state, id);
+    if (layer == nullptr || !layer->isMesh() || layer->locked)
+    {
+        return false;
+    }
+    requirePlacement(placement);
+    // Not recorded: the Inspector and the gizmo call this on every frame of a drag.
+    layer->mesh->placement = placement;
+    state.dirty = true;
+    state.meshPlacementDirty = true;
+    return true;
+}
+
+bool commitMeshPlacementEdit(StudioState & state, const std::string & id, const MeshLayerPlacement & before)
+{
+    const ProjectLayer * layer = findLayerById(state, id);
+    if (layer == nullptr || !layer->isMesh() || state.edit.replaying
+        || sameMeshPlacement(layer->mesh->placement, before))
+    {
+        return false;
+    }
+    state.edit.history.push(std::make_unique<MeshPlacementCommand>(state, id, before, layer->mesh->placement));
+    return true;
+}
+
+bool relinkMeshLayer(StudioState & state, const std::string & id, const std::string & path)
+{
+    ProjectLayer * layer = findLayerById(state, id);
+    if (layer == nullptr || !layer->isMesh() || layer->locked)
+    {
+        return false;
+    }
+    replaceMeshSource(state, *layer, path, false);
+    return true;
+}
+
+bool reloadMeshLayer(StudioState & state, const std::string & id)
+{
+    ProjectLayer * layer = findLayerById(state, id);
+    if (layer == nullptr || !layer->isMesh() || layer->locked)
+    {
+        return false;
+    }
+    replaceMeshSource(state, *layer, layer->mesh->sourcePath, true);
+    return true;
+}
+
+#if SABERCAT_STUDIO_INSTANCE_EDITING
+bool setMeshInstanceOverride(StudioState & state, const std::string & id, uint32_t instance,
+                             const std::optional<MeshInstanceOverride> & override)
+{
+    ProjectLayer * layer = findLayerById(state, id);
+    if (layer == nullptr || !layer->isMesh() || layer->locked)
+    {
+        return false;
+    }
+    ProjectMeshLayer & mesh = *layer->mesh;
+    if (mesh.scene && instance >= mesh.scene->instances.size())
+    {
+        throw std::out_of_range("Studio: mesh layer " + id + " has no instance " + std::to_string(instance));
+    }
+    if (override && !allFinite(override->objectToLayer))
+    {
+        throw std::invalid_argument("Studio: an instance transform must be finite");
+    }
+    // Not recorded: the gizmo and the fields call this on every frame of a drag.
+    setMeshOverrideOf(mesh.overrides, instance, override);
+    state.dirty = true;
+    state.meshPlacementDirty = true;
+    return true;
+}
+
+bool commitMeshInstanceEdit(StudioState & state, const std::string & id, uint32_t instance,
+                            const std::optional<MeshInstanceOverride> & before)
+{
+    const ProjectLayer * layer = findLayerById(state, id);
+    if (layer == nullptr || !layer->isMesh() || state.edit.replaying)
+    {
+        return false;
+    }
+    const std::optional<MeshInstanceOverride> after = meshOverrideOf(layer->mesh->overrides, instance);
+    if (sameMeshOverride(after, before))
+    {
+        return false;
+    }
+    state.edit.history.push(std::make_unique<MeshInstanceCommand>(state, id, instance, before, after));
+    return true;
+}
+#endif
+
+SceneBounds currentUnionBounds(StudioState & state, const Renderer & renderer)
+{
+    // The splat part is currentSceneBounds (world space); the mesh part is the renderer's
+    // meshBounds (cached by its mesh generation, world space).
+    return app::unionBounds(currentSceneBounds(state), renderer.meshBounds());
 }
 
 } // namespace sabercat::studio

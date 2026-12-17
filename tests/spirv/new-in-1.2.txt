@@ -1,0 +1,51 @@
+# Copyright 2026 Kashyap Rajpal
+# SPDX-License-Identifier: Apache-2.0
+#
+# Allow-list for SPIR-V kernels that are new in 1.2 (CTest: spirv_manifest_test).
+#
+# A .spv (.comp.spv, .vert.spv or .frag.spv) that is in the shader dir but not in
+# manifest-sdk-<ver>.txt fails the test unless it is named here. Add each new kernel
+# as one line: the file name, its SHA-256, then a one-line reason, with two spaces
+# between the fields. The hash is optional: a recorded hash must match the built
+# kernel, and a line with only the name and reason requires just that the kernel
+# exists. Kernels that exist in 1.1.0 are never listed here, they must match the
+# manifest byte for byte.
+mesh_opaque.vert.spv  5d53c5508a867bc71c7c16c1bfaa443d5fe36cf197931dced0eadce8684dcd3a  P3 opaque and MASK triangle vertex stage (plan 3.1.1 projection)
+mesh_opaque.frag.spv  f738e20e6e77efbc6b7540f71fcd77e8ac467b28dae9f9668d8332f0a91c945e  P3 opaque and MASK triangle fragment stage (unlit display color)
+mesh_resolve.comp.spv  75bfa88e3746e3ce712ed485163c4bde72e5067526f73fa513638754587eda35  P3 opaque resolve to MeshOpaqueDC, every sample count (plan 3.0 step 2, plan 5)
+mesh_composite.comp.spv  bd0bb4e0e0d41205d4c1a6679acb1daf2a0020feeaf40531bb04eae3e46573e4  P3 final splat plus opaque composite (plan 3.1.3)
+tile_rasterize_mesh.comp.spv  4e24a92917d5c48ca0af502faec26d94fdf4299d93fcfde6b11b46b53590a71f  P4 splat stop: front and behind walks, opaque layer, Tf output (plan 3.1.2, 3.1.3)
+mesh_transparent.vert.spv  4185a687e87d41cac901498ba98db4045900b12753693c223dc315e1305102f2  P5 transparent (BLEND) triangle vertex stage (plan 3.0 step 3, same projection as mesh_opaque)
+mesh_transparent.frag.spv  35ae83c997cd3fac2b47603dc8ce4e2940949626f2ca3248765fc1e27f526018  P5 transparent fragment stage: appends one 16 B unlit record per fragment (plan 3.2, 5). P8-C writes the tie word (meshFragmentTie) at the record index
+fragment_dispatch.comp.spv  bfeafa118ab94beb03e434af38bb416735639a407aa3ce062bc7438ae6bbe17f  P5 one-thread instance sizing with fragments: fragmentBase, counts, dispatch groups (plan 3.0 step 4.2)
+fragment_binning.comp.spv  377c8b9bae638814c68c1b897bd519e48127943a0d5698d18b78e47346b67d93  P5 one thread per fragment: tile and depth keys, value 0x80000000|i (plan 3.2). P8-C adds the tie key (keysTie from fragTie)
+radix_sort_tie_histogram.comp.spv  6eb909d89806604a1f14e1f2d9dde5a1c0db72203eda2fb9fcc17f4e5231f2d1  P8-C tie-word digit histogram of the transparent fragment sort (the least significant key, 4 passes)
+radix_sort_tie_scatter.comp.spv  4fce5c79f4cdefe274151f3c1f1c3e21356be83f157ed527e9c9ac7affb98c22  P8-C tie-word scatter that moves tile, depth, tie and value (stable, the legacy rank rule)
+mesh_transparent_oit.vert.spv  3f011433a5a74ed516290056555d9580c7f74a35304ebc7b7d40b259ba561af0  P5b WeightedOIT transparent triangle vertex stage, the mesh_transparent projection (plan 3.11.2)
+mesh_transparent_oit.frag.spv  ede61207340229d8ed5b916e469b6022256318767cf4b631addb197def4d39c3  P5b WeightedOIT accumulation: accum, revealage and an atomic zNear minimum per fragment, with a NaN guard on the material factors (plan 3.11.2)
+tile_rasterize_mesh_oit.comp.spv  5e94f0d428d0299ba47be87ed5f15258bd0a2c2ec8c15c31260c6e9cff291612  P5b WeightedOIT three-segment splat stop: front, middle and behind walks (plan 3.11.4)
+mesh_composite_oit.comp.spv  e3a936c58004d775e17c282d32a08cc11c7b4060c7004e936931b1517f87f40d  P5b WeightedOIT final composite from accum, revealage and the rasterizer segments (plan 3.11.2, 3.11.4)
+tile_rasterize_window_mesh_k8.comp.spv  68930e093836252261e7fc1fe21f4d103c85ef0c9afd0d0584fd2ae5772366c2  P6 window splat stop with an opaque stop, K8 for Hybrid: front window, behind walk, Tf output (plan 3.1.2, 3.1.3)
+tile_rasterize_window_mesh_k16.comp.spv  c0b1642de9fbd042b10419bf53a714058364323bd61bdd4ee45e5f23ba827276  P6 window splat stop with an opaque stop, K16 for PixelWindow (plan 3.1.2, 3.1.3)
+tile_rasterize_window_mesh_k32.comp.spv  84916f17cd26084b38757519ad64f42cdcf55c96aa3f70c7acccb42068f68f16  P6 window splat stop with an opaque stop, K32 for PixelWindow (plan 3.1.2, 3.1.3)
+tile_rasterize_stochastic_mesh_s4.comp.spv  12c37dc79714e1837a37a780fe050189a894fea1503f7eb2d7a77bc5a4a2e68e  P6 stochastic S4 with opaque seeds from the CPU stream, fragment candidates, Tf written as 0 (plan 3.1.2, 3.2)
+tile_rasterize_stochastic_mesh_s8.comp.spv  ed4bb2643050922f0904eaa1ab39e7141f1f1ac9fdd5764d87d8ea504495cab9  P6 stochastic S8 with opaque seeds from the CPU stream, fragment candidates, Tf written as 0 (plan 3.1.2, 3.2)
+mesh_opaque_lit.vert.spv  P7 lit opaque vertex stage, the mesh_opaque projection with the world position and normal out (plan 3.0 step 1, 3.3)
+mesh_opaque_lit.frag.spv  P7 lit opaque fragment stage: T1 normal and roughness, T2 base and metallic, T3 emission and coverage (plan 3.0 step 1, 3.3)
+mesh_resolve_lit.comp.spv  P7 lit resolve: opaqueDC, and layer B0 to B2 as the resolved T1 to T3 divided by cov (plan 3.3)
+mesh_transparent_lit.vert.spv  P7 lit transparent vertex stage, the mesh_transparent projection with the world position and normal out (plan 3.2, 3.3)
+mesh_transparent_lit.frag.spv  P7 lit transparent fragment stage: the unlit 16 B record and the 20 B lit payload at the same index (plan 3.2, 3.3)
+gbuffer_rasterize_mesh.comp.spv  P7 layer A splat and fragment G-buffer with the front and behind walks, covA and Tf (plan 3.1.2, 3.1.3, 3.3)
+deferred_lighting_mesh.comp.spv  P7 two-layer deferred lighting: layer A and layer B shading, the composite, and the debug outputs (plan 3.3)
+shadow_rt_mesh.comp.spv  P7 ray-traced shadows through the scene TLAS: opaque triangle query, then Gaussian and non-opaque triangle transmittance, factor alpha (plan 3.3, 8.9)
+shadow_rt_mesh_tex.comp.spv  P7 ray-traced shadows, textured variant: triangle alpha is factor times the base texture through a descriptor array (plan 3.3, Q11)
+shadow_pcss_mesh.comp.spv  P7 PCSS over the merged light map with triangle blockers, receivers of layer A or B (plan 3.3, 8.9)
+shadow_map_mesh.comp.spv  P7 merge of the splat median-depth map with the opaque triangle depth image, T = 0 blockers (plan 3.3)
+shadow_upsample_mesh.comp.spv  P7 edge-aware upsample of the traced receivers with the planes of layer A or B (plan 3.3)
+visibility_splat_mesh.comp.spv  P7 baked-visibility splat of layer A with the front rule and fragment entries skipped (plan 3.3)
+mesh_depth.vert.spv  P7 light-view depth vertex stage of the opaque and MASK triangles, the mesh_common projection with the light camera (plan 3.3)
+mesh_depth.frag.spv  P7 light-view depth fragment stage: discards MASK fragments below their cutoff, otherwise depth only (plan 3.3)
+mesh_prepass.vert.spv  f7680327225d44584d393a9809d23c5c3b45a4bfb1b4786e900fdf21e37ae690  P8 adaptive prepass vertex stage: the mesh_opaque clip expressions verbatim, so the depth matches the shaded pass (plan 6 step 1)
+mesh_prepass.frag.spv  628e080b6e3ba64e55b98f569cb8826eb526411e5ef417170416817573914b86  P8 adaptive prepass fragment stage: the MASK discard of mesh_opaque, output (0, 0, 0, 1) as the coverage source (plan 6 step 1)
+shading_rate_build.comp.spv  5701e78fca0ec9c90c7297f87723ae04dfd78242209185cb64e03e475ee5786e  P8 shading-rate image build: one thread per rate texel, max of T cov, 1x1 / 2x2 / 4x4 with the attachment encoding (plan 6 step 5)
+shading_rate_build_oit.comp.spv  6de85051b6a164b71c1194913b2728b01627b1622b396f3e4f735b08532d2da2  P8 WeightedOIT shading-rate image build: w = Tf R Tm cov from the OIT segments and revealage, the composite revealage rule, same classes as shading_rate_build (plan 3.11.4, 6 step 5)

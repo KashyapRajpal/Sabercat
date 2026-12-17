@@ -102,13 +102,37 @@ void testFilterSpecs(Context & ctx)
     const std::vector<app::FilterSpec> specs = app::buildFilterSpecs(scene);
     UNIT_CHECK(ctx, specs.size() == scene.size());
     UNIT_CHECK(ctx, specs.size() == 2);
-    UNIT_CHECK(ctx, specs[0].name == L"Gaussian splat scenes");
-    // A cloud-v1 folder is opened by its manifest.json.
-    UNIT_CHECK(ctx, specs[0].spec == L"*.ply;*.splat;*.spz;*.ksplat;*.sog;*.gltf;*.glb;meta.json;manifest.json");
+    UNIT_CHECK(ctx, specs[0].name == L"Scenes and meshes");
+    // A cloud-v1 folder is opened by its manifest.json. OBJ holds meshes (loaded by loadMeshes).
+    UNIT_CHECK(ctx, specs[0].spec == L"*.ply;*.splat;*.spz;*.ksplat;*.sog;*.gltf;*.glb;*.obj;meta.json;manifest.json");
     UNIT_CHECK(ctx, specs[1].name == L"All files");
     UNIT_CHECK(ctx, specs[1].spec == L"*.*");
 
     UNIT_CHECK(ctx, app::buildFilterSpecs(app::projectFileFilters())[0].spec == L"*.sabercat");
+
+    // The Viewer's Open dialog: projects are added to the scene patterns, and nothing else changes.
+    UNIT_CHECK(ctx, scene[0].patterns.find("*.sabercat") == std::string::npos);
+    const std::vector<FileFilter> viewerOpen = app::viewerOpenFilters();
+    const std::vector<app::FilterSpec> viewerSpecs = app::buildFilterSpecs(viewerOpen);
+    UNIT_CHECK(ctx, viewerSpecs.size() == scene.size());
+    UNIT_CHECK(ctx, viewerSpecs[1].name == L"All files");
+    UNIT_CHECK(ctx, viewerSpecs[1].spec == L"*.*");
+    UNIT_CHECK(ctx, viewerSpecs[0].spec.find(L"*.sabercat") != std::wstring::npos);
+    // Every pattern of sceneFileFilters() is also in the Viewer's list.
+    const std::string scenePatterns = scene[0].patterns;
+    size_t patternStart = 0;
+    while (patternStart <= scenePatterns.size())
+    {
+        size_t patternEnd = scenePatterns.find(';', patternStart);
+        if (patternEnd == std::string::npos)
+        {
+            patternEnd = scenePatterns.size();
+        }
+        const std::string pattern = scenePatterns.substr(patternStart, patternEnd - patternStart);
+        UNIT_CHECK(ctx, !pattern.empty());
+        UNIT_CHECK(ctx, viewerSpecs[0].spec.find(app::utf8ToWide(pattern)) != std::wstring::npos);
+        patternStart = patternEnd + 1;
+    }
     UNIT_CHECK(ctx, app::buildFilterSpecs(app::plyFileFilters())[0].spec == L"*.ply");
     UNIT_CHECK(ctx, app::buildFilterSpecs(app::glbFileFilters())[0].spec == L"*.glb");
     UNIT_CHECK(ctx, app::buildFilterSpecs(app::spzFileFilters())[0].spec == L"*.spz");

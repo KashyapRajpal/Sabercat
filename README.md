@@ -36,9 +36,10 @@ You need Windows 10 or 11 (x64) and a GPU driver with Vulkan 1.3. Unzip the apps
 | Area | What is included |
 | --- | --- |
 | Rendering | Forward splat rendering on Vulkan compute, antialiasing, spherical harmonics up to the scene's degree, level-of-detail parameters, optional per-pixel depth output (depth, coverage, front depth), opt-in sort modes (stable, per-tile ray depth, per-pixel window, hybrid, stochastic transparency) measured in [docs/sorting-study.md](docs/sorting-study.md) |
+| Hybrid rendering | Triangle meshes from glTF / GLB and Wavefront OBJ (with MTL) drawn with the splats. Opaque and alpha-tested triangles occlude the splats in every sort mode, and transparent triangles blend as sorted fragments. Weighted blended OIT is opt-in. Lit shading with shadows through triangles, MSAA on triangle edges, and opt-in variable rate shading. See [docs/architecture.md](docs/architecture.md#19-hybrid-rendering) |
 | Training support | Backward pass that returns gradients for the Gaussian parameters (fp32 atomics), including gradients from a depth loss, with a small trainer example (`examples/trainer_example`) that uses only the C ABI |
 | Lighting | Relighting with directional, point and rectangle lights and an environment light, ray-traced shadows (needs ray query), visibility bake |
-| Scene formats (read) | PLY, `.splat`, SPZ, `.ksplat`, SOG (`.sog` bundle or `meta.json`), glTF / GLB with `KHR_gaussian_splatting`, cloud-v1 directory |
+| Scene formats (read) | PLY, `.splat`, SPZ, `.ksplat`, SOG (`.sog` bundle or `meta.json`), glTF / GLB with `KHR_gaussian_splatting`, glTF / GLB triangle meshes, Wavefront OBJ with its MTL file (triangle meshes), cloud-v1 directory |
 | Scene formats (write) | PLY, GLB (glTF with `KHR_gaussian_splatting`), SPZ, cloud-v1 directory |
 | Projects | `.sabercat` project files with layers and layer transforms |
 | Integration | Owned or borrowed Vulkan device, stable C ABI with `struct_size` versioning, CMake package |
@@ -60,7 +61,7 @@ The design decisions that shape the engine, with measured results. Timings are o
   - GLB export reloads untransformed layers bit for bit.
   - Layer transforms are restricted to translation, rotation and uniform scale. Under those, means, rotations, scales and spherical-harmonic bands transform without approximation.
   - Saves write a temporary file and rename it, so a failed save never corrupts a project.
-- **Verified with numbers, not screenshots.** Every kernel has a C++ reference. The forward pass matches it to a worst color error of 1.2e-7 and a depth error of 0. Gradients agree to within fp32-atomic rounding. The 36 GPU tests fail on any Vulkan validation message.
+- **Verified with numbers, not screenshots.** Every kernel has a C++ reference. The forward pass matches it to a worst color error of 1.2e-7 and a depth error of 0. Gradients agree to within fp32-atomic rounding. The 46 GPU tests fail on any Vulkan validation message.
 - **Long GPU work stays responsive.** The visibility bake sizes its submissions to a time budget, so a dense scene never trips the Windows GPU timeout. The batches never drop below a floor, since a smaller batch would only add submissions without finishing sooner.
 
 ## Requirements
@@ -185,7 +186,7 @@ The prebuilt release zip and the `add_subdirectory` alternative are described in
 
 ## Tests
 
-The 36 GPU tests are the 34 example programs (`examples/*_test` and `examples/trainer_example`) plus `studio_selftest` and `compare_selftest`. They are registered with CTest in `tests/integration`. They need a Vulkan 1.3 GPU, so run them on a local machine:
+The 46 GPU tests are the 44 example programs (`examples/*_test` and `examples/trainer_example`) plus `studio_selftest` and `compare_selftest`. `scene_suite_test` skips unless a scene suite is supplied (see [docs/testing.md](docs/testing.md)). They are registered with CTest in `tests/integration`. They need a Vulkan 1.3 GPU, so run them on a local machine:
 
 ```powershell
 ctest --test-dir build -C Release --output-on-failure
@@ -193,7 +194,7 @@ ctest --test-dir build -C Release --output-on-failure
 
 A test fails when its output contains a `[validation]` line. Continuous integration builds the project but does not run these tests, because hosted runners have no GPU.
 
-The 5 CPU tests (label `cpu`) need no GPU: `command_buffer_test`, `unit_test`, `compare_flip_reference`, `test_cli_golden` and `test_cli_hdr`. Run them with `ctest --test-dir build -C Release -L cpu`. Continuous integration runs them.
+The 9 CPU tests (label `cpu`) need no GPU: `command_buffer_test`, `mesh_io_test`, `c_abi_layout_test`, `spirv_manifest_test`, `unit_test`, `compare_flip_reference`, `test_cli_golden`, `test_cli_hdr` and `viewer_readonly_scan`. Run them with `ctest --test-dir build -C Release -L cpu`. Continuous integration runs them.
 
 ## Documentation
 
@@ -211,6 +212,7 @@ The 5 CPU tests (label `cpu`) need no GPU: `command_buffer_test`, `unit_test`, `
 | [docs/compare.md](docs/compare.md) | `sabercat_compare`: metrics, window and project files |
 | [docs/sorting-study.md](docs/sorting-study.md) | Sort-mode study: quality and cost of the alternatives to the default sort |
 | [docs/studio-design.md](docs/studio-design.md) | Studio design and plugin interface (proposed) |
+| [docs/testing.md](docs/testing.md) | The scene suite: local scenes, recorded baselines and how to run it |
 | [docs/releasing.md](docs/releasing.md) | Maintainer guide for releases |
 | [ROADMAP.md](ROADMAP.md) | Planned work |
 | [PERFORMANCE.md](PERFORMANCE.md) | Measurements |

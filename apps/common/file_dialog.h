@@ -42,6 +42,9 @@ struct FilterSpec
 // (a SOG meta.json, and a cloud-v1 manifest.json, which opens its folder); the
 // export and project lists each name one format.
 std::vector<FileFilter> sceneFileFilters();
+// The Viewer's Open dialog: sceneFileFilters() with Sabercat projects (`*.sabercat`) added, so a
+// project can be opened read only. sceneFileFilters() itself does not change.
+std::vector<FileFilter> viewerOpenFilters();
 std::vector<FileFilter> projectFileFilters();
 std::vector<FileFilter> plyFileFilters();
 std::vector<FileFilter> glbFileFilters();

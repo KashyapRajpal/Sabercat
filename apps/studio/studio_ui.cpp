@@ -8,7 +8,9 @@
 #include "about_panel.h"
 #include "app_util.h"
 #include "file_dialog.h"
+#include "gizmo_draw.h"
 #include "relight_panel.h"
+#include "transform_fields.h"
 
 #include "sabercat/edit_math.h"
 #include "sabercat/edit_pass.h"
@@ -25,11 +27,15 @@
 #include <cfloat>
 #include <cmath>
 #include <cstddef>
+#include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <exception>
 #include <filesystem>
 #include <functional>
 #include <limits>
+#include <optional>
+#include <string>
 
 namespace sabercat::studio
 {
@@ -66,6 +72,121 @@ void runAction(UiState & ui, const std::function<void()> & action)
     }
 }
 
+// --- Transform gizmo targets ------------------------------------------------------------
+//
+// The gizmo acts on one target: the layer picked last, its instance, or the active layer's
+// selection once a selection action leaves Gaussians selected. Picks set it at once; the
+// Inspector's selection, which an add, move or undo can also change, sets it on the next frame.
+
+// Targets the layer at `index`, as a mesh layer or a splat layer by its kind.
+void setGizmoTargetFromLayer(const StudioState & state, UiState & ui, int index)
+{
+    if (index < 0 || index >= static_cast<int>(state.project.layers.size()))
+    {
+        return;
+    }
+    const ProjectLayer & layer = state.project.layers[static_cast<std::size_t>(index)];
+    ui.gizmo.target = GizmoTarget{};
+    ui.gizmo.target.kind = layer.isMesh() ? GizmoTargetKind::MeshLayer : GizmoTargetKind::SplatLayer;
+    ui.gizmo.target.layerId = layer.id;
+}
+
+#if SABERCAT_STUDIO_INSTANCE_EDITING
+// Targets instance `row` of the selected mesh layer.
+void setGizmoTargetFromInstance(const StudioState & state, UiState & ui, int row)
+{
+    const int index = state.selectedLayer;
+    if (index < 0 || index >= static_cast<int>(state.project.layers.size()))
+    {
+        return;
+    }
+    const ProjectLayer & layer = state.project.layers[static_cast<std::size_t>(index)];
+    if (!layer.isMesh())
+    {
+        return;
+    }
+    ui.gizmo.target = GizmoTarget{};
+    ui.gizmo.target.kind = GizmoTargetKind::MeshInstance;
+    ui.gizmo.target.layerId = layer.id;
+    ui.gizmo.target.instance = row;
+}
+#endif
+
+// Targets the active layer's selection, when that layer has Gaussians selected.
+void setGizmoTargetFromSelection(const StudioState & state, UiState & ui)
+{
+    const int index = state.selectedLayer;
+    if (index < 0 || index >= static_cast<int>(state.project.layers.size())
+        || selectedCountOfActiveLayer(state) == 0)
+    {
+        return;
+    }
+    ui.gizmo.target = GizmoTarget{};
+    ui.gizmo.target.kind = GizmoTargetKind::Selection;
+    ui.gizmo.target.layerId = state.project.layers[static_cast<std::size_t>(index)].id;
+}
+
+// Follows the Inspector's selection when it changed since the last frame.
+void retargetFromInspector(const StudioState & state, UiState & ui)
+{
+    if (state.selectedLayer == ui.gizmo.seenLayer && state.selectedInstance == ui.gizmo.seenInstance)
+    {
+        return;
+    }
+    ui.gizmo.seenLayer = state.selectedLayer;
+    ui.gizmo.seenInstance = state.selectedInstance;
+#if SABERCAT_STUDIO_INSTANCE_EDITING
+    if (state.selectedInstance >= 0)
+    {
+        setGizmoTargetFromInstance(state, ui, state.selectedInstance);
+        return;
+    }
+#endif
+    setGizmoTargetFromLayer(state, ui, state.selectedLayer);
+}
+
+// Targets light `index` of the Relight panel.
+void setGizmoTargetFromLight(UiState & ui, int index)
+{
+    ui.gizmo.target = GizmoTarget{};
+    ui.gizmo.target.kind = GizmoTargetKind::Light;
+    ui.gizmo.target.instance = index;
+}
+
+// Follows the Relight panel's light selection. Picking a light row targets that light. Any layer or
+// selection target ends the light selection (the latest pick decides), so picking the same light row
+// again targets it again.
+void retargetFromLightPanel(StudioState & state, UiState & ui)
+{
+    GizmoUi & g = ui.gizmo;
+    const int selected = state.relight.selectedLight;
+    if (selected != g.seenLight)
+    {
+        g.seenLight = selected;
+        if (selected >= 0)
+        {
+            setGizmoTargetFromLight(ui, selected);
+        }
+        else if (g.target.kind == GizmoTargetKind::Light)
+        {
+            g.target = GizmoTarget{}; // the light went (removed, or the lights were placed again)
+        }
+    }
+    if (g.target.kind != GizmoTargetKind::Light)
+    {
+        state.relight.selectedLight = -1;
+        g.seenLight = -1;
+    }
+}
+
+// A selection action (the Select window, the Edit menu, the shortcuts): it runs, then the gizmo
+// targets the active layer's selection when that is not empty.
+void runSelectionAction(const StudioState & state, UiState & ui, const std::function<void()> & action)
+{
+    runAction(ui, action);
+    setGizmoTargetFromSelection(state, ui);
+}
+
 void openPathDialog(UiState & ui, PathPurpose purpose, const std::string & initial)
 {
     ui.pathPurpose = purpose;
@@ -99,6 +220,14 @@ std::string exportBaseName(const StudioState & state)
     return pathUtf8(std::filesystem::u8path(state.projectPath).stem());
 }
 
+// The filter of Add layer and Locate: the scene files and the mesh files (OBJ, glTF, GLB).
+std::vector<app::FileFilter> addLayerFileFilters()
+{
+    return {{"Scene and mesh files",
+             "*.ply;*.splat;*.spz;*.ksplat;*.sog;*.gltf;*.glb;*.obj;meta.json;manifest.json"},
+            {"All files", "*.*"}};
+}
+
 // Starts the native dialog a purpose needs: a save for the project and the
 // exports, an open for the rest. The dialog runs on a worker thread, so the
 // window keeps drawing; pollDialog() takes the result. Refused while another
@@ -117,8 +246,12 @@ void startDialogFor(StudioState & state, UiState & ui, PathPurpose purpose, Dial
                                       "sabercat", "studio.saveProject");
         break;
     case PathPurpose::AddLayer:
-        started = ui.dialog.startOpen(ui.window, app::sceneFileFilters(), "Add scene layer",
+        started = ui.dialog.startOpen(ui.window, addLayerFileFilters(), "Add scene layer",
                                       "studio.addLayer");
+        break;
+    case PathPurpose::LocateMesh:
+        started = ui.dialog.startOpen(ui.window, addLayerFileFilters(), "Locate mesh file",
+                                      "studio.locateMesh");
         break;
     case PathPurpose::ExportPly:
         started = ui.dialog.startSave(ui.window, app::plyFileFilters(), exportBaseName(state) + ".ply",
@@ -186,6 +319,12 @@ void confirmPath(StudioState & state, Renderer & renderer, UiState & ui, PathPur
     case PathPurpose::AddLayer:
         requestAddLayer(state, renderer, ui, path);
         break;
+    case PathPurpose::LocateMesh:
+    {
+        const std::string id = ui.relocateLayerId;
+        runAction(ui, [&]() { relinkMeshLayer(state, id, path); });
+        break;
+    }
     case PathPurpose::ExportPly:
         runAction(ui, [&]() { exportPly(state, renderer.sabercatDevice(), path); });
         break;
@@ -234,7 +373,9 @@ const char * purposeText(PathPurpose purpose)
     case PathPurpose::SaveAs:
         return "Save the project as (.sabercat):";
     case PathPurpose::AddLayer:
-        return "Scene file to add as a layer:";
+        return "Scene or mesh file to add as a layer:";
+    case PathPurpose::LocateMesh:
+        return "Mesh file that the layer's source is now at:";
     case PathPurpose::ExportPly:
         return "PLY file to write (visible layers, world space):";
     case PathPurpose::ExportGlb:
@@ -252,7 +393,7 @@ void frameAll(StudioState & state, Renderer & renderer, UiState & ui)
     runAction(ui, [&]()
               {
                   refreshExactBounds(state, renderer);
-                  const SceneBounds bounds = renderer.sceneBounds();
+                  const SceneBounds bounds = currentUnionBounds(state, renderer); // splats and visible meshes
                   if (bounds.valid)
                   {
                       state.camera.frame(bounds, renderer.height(), static_cast<float>(renderer.height()));
@@ -342,6 +483,8 @@ void drawAssociationItems(UiState & ui)
 // Drops a live transform preview, restoring the layer's values. A no-op without one.
 void dropPreview(StudioState & state, Renderer & renderer, UiState & ui)
 {
+    // Every structural change comes through here (new, open, add, remove, move): a gizmo drag ends first.
+    cancelGizmoDrag(state, renderer, ui);
     runAction(ui, [&]() { cancelTransformPreview(state, renderer); });
 }
 
@@ -446,6 +589,10 @@ SceneBounds layerLocalBounds(const StudioState & state, const ProjectLayer & lay
     {
         return it->second.localBounds;
     }
+    if (!layer.cloud)
+    {
+        return SceneBounds{}; // a mesh layer has no Gaussian bounds
+    }
     return layer.cloud->bounds();
 }
 
@@ -516,26 +663,28 @@ void handleEditShortcuts(StudioState & state, Renderer & renderer, UiState & ui)
     const bool canEdit = layer != nullptr;
     const bool canSelection = canEdit && selectedCountOfActiveLayer(state) > 0;
 
-    if (ImGui::IsKeyChordPressed(ImGuiMod_Ctrl | ImGuiKey_Z))
+    // A Ctrl+Z or Ctrl+Y that ended a gizmo drag this frame is consumed (gizmoBeginFrame).
+    if (!ui.gizmo.consumeUndoKeys && ImGui::IsKeyChordPressed(ImGuiMod_Ctrl | ImGuiKey_Z))
     {
         runAction(ui, [&]() { undo(state, renderer); });
     }
-    if (ImGui::IsKeyChordPressed(ImGuiMod_Ctrl | ImGuiKey_Y)
-        || ImGui::IsKeyChordPressed(ImGuiMod_Ctrl | ImGuiMod_Shift | ImGuiKey_Z))
+    if (!ui.gizmo.consumeUndoKeys
+        && (ImGui::IsKeyChordPressed(ImGuiMod_Ctrl | ImGuiKey_Y)
+            || ImGui::IsKeyChordPressed(ImGuiMod_Ctrl | ImGuiMod_Shift | ImGuiKey_Z)))
     {
         runAction(ui, [&]() { redo(state, renderer); });
     }
     if (canEdit && ImGui::IsKeyChordPressed(ImGuiMod_Ctrl | ImGuiKey_A))
     {
-        runAction(ui, [&]() { selectAllGaussians(state, renderer); });
+        runSelectionAction(state, ui, [&]() { selectAllGaussians(state, renderer); });
     }
     if (canEdit && ImGui::IsKeyChordPressed(ImGuiMod_Ctrl | ImGuiMod_Shift | ImGuiKey_A))
     {
-        runAction(ui, [&]() { selectNone(state, renderer); });
+        runSelectionAction(state, ui, [&]() { selectNone(state, renderer); });
     }
     if (canEdit && ImGui::IsKeyChordPressed(ImGuiMod_Ctrl | ImGuiKey_I))
     {
-        runAction(ui, [&]() { invertSelection(state, renderer); });
+        runSelectionAction(state, ui, [&]() { invertSelection(state, renderer); });
     }
     if (canSelection && ImGui::IsKeyChordPressed(ImGuiKey_Delete))
     {
@@ -584,15 +733,15 @@ void drawEditMenu(StudioState & state, Renderer & renderer, UiState & ui)
     ImGui::Separator();
     if (ImGui::MenuItem("Select All", "Ctrl+A", false, canEdit))
     {
-        runAction(ui, [&]() { selectAllGaussians(state, renderer); });
+        runSelectionAction(state, ui, [&]() { selectAllGaussians(state, renderer); });
     }
     if (ImGui::MenuItem("Select None", "Ctrl+Shift+A", false, canEdit))
     {
-        runAction(ui, [&]() { selectNone(state, renderer); });
+        runSelectionAction(state, ui, [&]() { selectNone(state, renderer); });
     }
     if (ImGui::MenuItem("Invert Selection", "Ctrl+I", false, canEdit))
     {
-        runAction(ui, [&]() { invertSelection(state, renderer); });
+        runSelectionAction(state, ui, [&]() { invertSelection(state, renderer); });
     }
     ImGui::Separator();
     if (ImGui::MenuItem("Delete Selected", "Delete", false, canSelection))
@@ -618,11 +767,37 @@ void drawWindowMenu(UiState & ui)
         {
             ui.transform.open = !ui.transform.open;
         }
+        if (ImGui::MenuItem("Gizmo", nullptr, ui.gizmo.open))
+        {
+            ui.gizmo.open = !ui.gizmo.open;
+        }
         if (ImGui::MenuItem("History", nullptr, ui.historyOpen))
         {
             ui.historyOpen = !ui.historyOpen;
         }
         ImGui::EndMenu();
+    }
+}
+
+// True when the project holds a mesh layer. The exports write splat layers only.
+bool hasMeshLayer(const StudioState & state)
+{
+    for (const ProjectLayer & layer : state.project.layers)
+    {
+        if (layer.isMesh())
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+// The tooltip of the last export item hovered: the exports leave mesh layers out.
+void exportTooltip(const StudioState & state)
+{
+    if (hasMeshLayer(state) && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+    {
+        ImGui::SetTooltip("Mesh layers are not exported: the export writes the visible splat layers.");
     }
 }
 
@@ -677,14 +852,17 @@ void drawMenuBar(StudioState & state, Renderer & renderer, UiState & ui)
         {
             chooseExport(state, ui, PathPurpose::ExportPly);
         }
+        exportTooltip(state);
         if (ImGui::MenuItem("Export GLB..."))
         {
             chooseExport(state, ui, PathPurpose::ExportGlb);
         }
+        exportTooltip(state);
         if (ImGui::MenuItem("Export SPZ..."))
         {
             chooseExport(state, ui, PathPurpose::ExportSpz);
         }
+        exportTooltip(state);
         ImGui::EndDisabled();
         ImGui::Separator();
         // The typed-path fallback, for when a native dialog cannot be shown.
@@ -752,6 +930,46 @@ void drawMenuBar(StudioState & state, Renderer & renderer, UiState & ui)
     ImGui::EndMainMenuBar();
 }
 
+// --- Mesh layers: the shared texts and counts ------------------------------------
+
+// The color of the warnings the Layers and Inspector panels show (an unavailable source).
+ImVec4 warningColor()
+{
+    return ImVec4(1.0f, 0.75f, 0.3f, 1.0f);
+}
+
+// The text an unavailable mesh layer shows: "(missing)" when its file does not exist.
+const char * unavailableText(const ProjectMeshLayer & mesh)
+{
+    return mesh.problem.rfind("file not found", 0) == 0 ? "(missing)" : "(unreadable)";
+}
+
+// Triangles in a mesh source: the index count of its primitives, divided by three.
+uint64_t triangleCount(const MeshScene & scene)
+{
+    uint64_t indices = 0;
+    for (const MeshPrimitive & primitive : scene.primitives)
+    {
+        indices += primitive.indexCount;
+    }
+    return indices / 3u;
+}
+
+// A byte count in binary units, for the source panel.
+std::string byteText(uint64_t bytes)
+{
+    char text[64];
+    if (bytes >= 1024u * 1024u)
+    {
+        std::snprintf(text, sizeof(text), "%.1f MB", static_cast<double>(bytes) / kMegabyte);
+    }
+    else
+    {
+        std::snprintf(text, sizeof(text), "%.1f KB", static_cast<double>(bytes) / kKilobyte);
+    }
+    return text;
+}
+
 void drawLayersWindow(StudioState & state, Renderer & renderer, UiState & ui)
 {
     ImGui::SetNextWindowPos(ImVec2(12.0f, 32.0f), ImGuiCond_FirstUseEver);
@@ -759,13 +977,14 @@ void drawLayersWindow(StudioState & state, Renderer & renderer, UiState & ui)
     ImGui::Begin("Layers");
 
     const int count = static_cast<int>(state.project.layers.size());
-    if (ImGui::BeginTable("##layers", 6,
+    if (ImGui::BeginTable("##layers", 7,
                           ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg
                               | ImGuiTableFlags_SizingStretchProp))
     {
         ImGui::TableSetupColumn("Vis", ImGuiTableColumnFlags_WidthFixed);
         ImGui::TableSetupColumn("Lock", ImGuiTableColumnFlags_WidthFixed);
         ImGui::TableSetupColumn("Name");
+        ImGui::TableSetupColumn("Kind", ImGuiTableColumnFlags_WidthFixed);
         ImGui::TableSetupColumn("Gaussians", ImGuiTableColumnFlags_WidthFixed);
         ImGui::TableSetupColumn("SH", ImGuiTableColumnFlags_WidthFixed);
         ImGui::TableSetupColumn("Relight", ImGuiTableColumnFlags_WidthFixed);
@@ -800,12 +1019,37 @@ void drawLayersWindow(StudioState & state, Renderer & renderer, UiState & ui)
             if (ImGui::Selectable(label, state.selectedLayer == i,
                                   ImGuiSelectableFlags_SpanAllColumns))
             {
+                if (state.selectedLayer != i)
+                {
+                    state.selectedInstance = -1;
+                }
                 state.selectedLayer = i;
+                setGizmoTargetFromLayer(state, ui, i);
             }
 
-            const GaussianCloud * cloud = layer.cloud.get();
             ImGui::TableSetColumnIndex(3);
-            if (cloud)
+            ImGui::TextUnformatted(layer.isMesh() ? "Mesh" : "Splats");
+
+            const GaussianCloud * cloud = layer.cloud.get();
+            ImGui::TableSetColumnIndex(4);
+            if (layer.isMesh())
+            {
+                // A mesh layer counts triangles; a missing or unreadable source says so.
+                const ProjectMeshLayer & mesh = *layer.mesh;
+                if (mesh.scene)
+                {
+                    ImGui::Text("%llu tri", static_cast<unsigned long long>(triangleCount(*mesh.scene)));
+                }
+                else
+                {
+                    ImGui::TextColored(warningColor(), "%s", unavailableText(mesh));
+                    if (ImGui::IsItemHovered())
+                    {
+                        ImGui::SetTooltip("%s", mesh.problem.empty() ? "The source could not be read." : mesh.problem.c_str());
+                    }
+                }
+            }
+            else if (cloud)
             {
                 ImGui::Text("%zu", cloud->count());
             }
@@ -814,7 +1058,7 @@ void drawLayersWindow(StudioState & state, Renderer & renderer, UiState & ui)
                 ImGui::TextUnformatted("-");
             }
 
-            ImGui::TableSetColumnIndex(4);
+            ImGui::TableSetColumnIndex(5);
             if (cloud)
             {
                 ImGui::Text("%u", cloud->shDegree());
@@ -825,8 +1069,8 @@ void drawLayersWindow(StudioState & state, Renderer & renderer, UiState & ui)
             }
 
             // Letters for the relight streams the layer carries: N normals,
-            // B base color + roughness, M metallic, V visibility.
-            ImGui::TableSetColumnIndex(5);
+            // B base color + roughness, M metallic, V visibility. A mesh layer has none.
+            ImGui::TableSetColumnIndex(6);
             std::string relight;
             if (cloud)
             {
@@ -914,37 +1158,157 @@ void drawLayersWindow(StudioState & state, Renderer & renderer, UiState & ui)
     ImGui::End();
 }
 
-void drawInspectorWindow(StudioState & state, UiState & ui)
+// --- Inspector helpers ----------------------------------------------------------
+
+// The override of instance `index` of a mesh layer, or nullopt. Overrides are sorted by instance.
+std::optional<MeshInstanceOverride> overrideAt(const ProjectMeshLayer & mesh, uint32_t index)
 {
-    const ImGuiIO & io = ImGui::GetIO();
-    ImGui::SetNextWindowPos(ImVec2(io.DisplaySize.x - 330.0f, 32.0f), ImGuiCond_FirstUseEver);
-    ImGui::SetNextWindowSize(ImVec2(318.0f, 300.0f), ImGuiCond_FirstUseEver);
-    ImGui::Begin("Inspector");
-
-    // A drag held from an earlier frame stays with its own layer (see the helpers above).
-    const bool selectionMoved = reconcileLayerTransformCapture(state, ui);
-
-    const int count = static_cast<int>(state.project.layers.size());
-    if (state.selectedLayer < 0 || state.selectedLayer >= count)
+    const auto it = std::lower_bound(mesh.overrides.begin(), mesh.overrides.end(), index,
+                                     [](const MeshInstanceOverride & entry, uint32_t value)
+                                     { return entry.instance < value; });
+    if (it != mesh.overrides.end() && it->instance == index)
     {
-        ImGui::TextDisabled("No layer selected");
-        ImGui::End();
+        return *it;
+    }
+    return std::nullopt;
+}
+
+// Bit-for-bit equality of two quaternions (the held Euler triple's staleness test).
+bool sameQuatBits(const glm::dquat & a, const glm::dquat & b)
+{
+    return std::memcmp(&a, &b, sizeof(glm::dquat)) == 0;
+}
+
+// The Rotation triple to show for `target`, in degrees, given the stored quaternion. While a field
+// is active the held triple is kept, unless the stored quaternion changed from outside (a gizmo
+// drag, undo, reset), which refreshes it. With no field active it is read from the quaternion.
+glm::dvec3 shownRotation(RotationHold & hold, const std::string & target, const glm::dquat & stored,
+                         bool fieldActive)
+{
+    const bool changedOutside = !hold.valid || hold.target != target || !sameQuatBits(hold.quat, stored);
+    if (changedOutside || !fieldActive)
+    {
+        hold.valid = true;
+        hold.target = target;
+        hold.quat = stored;
+        hold.degrees = eulerXYZFromQuat(stored);
+    }
+    return hold.degrees;
+}
+
+// Records the triple the user wrote, with the quaternion the state holds for it after the write.
+void rememberRotation(RotationHold & hold, const std::string & target, const glm::dvec3 & degrees,
+                      const glm::dquat & stored)
+{
+    hold.valid = true;
+    hold.target = target;
+    hold.degrees = degrees;
+    hold.quat = stored;
+}
+
+// Ends the held placement drag, recording it against its layer (found by id; a layer that is gone
+// takes nothing). Clears the hold either way.
+void endMeshPlacementHold(StudioState & state, UiState & ui)
+{
+    MeshPlacementHold & hold = ui.meshPlacementHold;
+    if (!hold.held)
+    {
         return;
     }
+    const std::string id = hold.id;
+    const MeshLayerPlacement before = hold.before;
+    hold = MeshPlacementHold{};
+    runAction(ui, [&]() { commitMeshPlacementEdit(state, id, before); });
+}
 
-    const int layerIndex = state.selectedLayer;
+// A held placement drag stays with its own layer: when the selection is no longer that mesh layer,
+// the drag is ended now. Returns true when it was ended that way.
+bool reconcileMeshPlacementHold(StudioState & state, UiState & ui, const ProjectLayer * selected)
+{
+    const MeshPlacementHold & hold = ui.meshPlacementHold;
+    if (!hold.held || (selected != nullptr && selected->isMesh() && selected->id == hold.id))
+    {
+        return false;
+    }
+    endMeshPlacementHold(state, ui);
+    return true;
+}
+
+#if SABERCAT_STUDIO_INSTANCE_EDITING
+// Ends the held instance drag, recording it against its layer and instance. Clears the hold.
+void endMeshInstanceHold(StudioState & state, UiState & ui)
+{
+    MeshInstanceHold & hold = ui.meshInstanceHold;
+    if (!hold.held)
+    {
+        return;
+    }
+    const std::string id = hold.id;
+    const uint32_t instance = hold.instance;
+    const std::optional<MeshInstanceOverride> before = hold.before;
+    hold = MeshInstanceHold{};
+    runAction(ui, [&]() { commitMeshInstanceEdit(state, id, instance, before); });
+}
+
+// A held instance drag stays with its own instance: when the selection moved away from it, the
+// drag is ended now. Returns true when it was ended that way.
+bool reconcileMeshInstanceHold(StudioState & state, UiState & ui, const ProjectLayer * selected, int instance)
+{
+    const MeshInstanceHold & hold = ui.meshInstanceHold;
+    const bool same = selected != nullptr && selected->isMesh() && selected->id == hold.id
+                      && instance == static_cast<int>(hold.instance);
+    if (!hold.held || same)
+    {
+        return false;
+    }
+    endMeshInstanceHold(state, ui);
+    return true;
+}
+
+// The text for an instance whose matrix is not a plain T * R * S.
+const char * trsStatusText(TRSStatus status)
+{
+    switch (status)
+    {
+    case TRSStatus::Shear:
+        return "read-only: shear";
+    case TRSStatus::Mirror:
+        return "read-only: mirrored";
+    case TRSStatus::Singular:
+        return "read-only: singular";
+    case TRSStatus::Ok:
+        break;
+    }
+    return "";
+}
+
+// The layer matrix of an instance, split into translation, rotation and per-axis scale.
+TRSDecomposition instanceTrs(const ProjectMeshLayer & mesh, uint32_t index)
+{
+    return decomposeTRS(glm::dmat4(meshInstanceToLayer(mesh, index)));
+}
+#else
+// Instance editing is compiled out: no instance drag can be held.
+bool reconcileMeshInstanceHold(StudioState &, UiState &, const ProjectLayer *, int)
+{
+    return false;
+}
+#endif
+
+// The Inspector's splat layer fields: Translation, Rotation (a held Euler triple), Scale and
+// Reset transform. Each frame's edits are live (setLayerTransform, not recorded); the drag is
+// recorded once, when it ends (commitLayerTransformEdit).
+void drawSplatInspector(StudioState & state, UiState & ui, int layerIndex, bool selectionMoved)
+{
     ProjectLayer & layer = state.project.layers[layerIndex];
-    ImGui::Text("%s", layer.name.c_str());
-    ImGui::TextDisabled("id %s%s", layer.id.c_str(), layer.locked ? " (locked)" : "");
-    ImGui::Separator();
 
-    // The quaternion is authoritative: Euler angles are derived from it each
-    // frame and only written back (as a new quaternion) when the user edits.
-    // The widgets edit a copy, which setLayerTransform() stores (refused while
-    // the layer is locked, so the disabled widgets cannot change it either).
-    // setLayerTransform() is not recorded: the drag as a whole is, below.
+    // The quaternion is authoritative. The Rotation fields show a held Euler triple, refreshed
+    // from the quaternion when no field is active or when the quaternion changed from outside.
+    // The widgets edit a copy, which setLayerTransform() stores (refused while the layer is
+    // locked, so the disabled widgets cannot change it either).
     const LayerTransform frameStart = layer.transform;
     LayerTransform edited = layer.transform;
+    const std::string target = "layer:" + layer.id;
 
     // A drag is an item of this block being active. DragFloat3 ends with its label
     // text, so IsItemActivated() after it would never see the drag: the block is
@@ -955,11 +1319,13 @@ void drawInspectorWindow(StudioState & state, UiState & ui)
     {
         setLayerTransform(state, layerIndex, edited);
     }
-    glm::vec3 euler = glm::degrees(glm::eulerAngles(edited.rotation));
+    glm::vec3 euler(shownRotation(ui.rotationHold, target, glm::dquat(layer.transform.rotation), activeBefore));
     if (ImGui::DragFloat3("Rotation (deg)", &euler.x, 0.1f))
     {
-        edited.rotation = glm::normalize(glm::quat(glm::radians(euler)));
+        const glm::dvec3 degrees(euler);
+        edited.rotation = glm::quat(quatFromEulerXYZ(degrees));
         setLayerTransform(state, layerIndex, edited);
+        rememberRotation(ui.rotationHold, target, degrees, glm::dquat(layer.transform.rotation));
     }
     if (ImGui::DragFloat("Scale", &edited.scale, 0.01f, 1e-4f, 1e6f, "%.4f"))
     {
@@ -1007,6 +1373,467 @@ void drawInspectorWindow(StudioState & state, UiState & ui)
             ImGui::Text("  max %.3f %.3f %.3f", bounds.max.x, bounds.max.y, bounds.max.z);
         }
     }
+}
+
+// The placement fields of a mesh layer: Translation, Rotation (a held Euler triple), a uniform
+// scale that multiplies all three axes, per-axis scale, and Reset placement. Edits are live
+// (setMeshPlacement, not recorded); the drag is recorded once, when it ends.
+void drawMeshPlacementFields(StudioState & state, UiState & ui, int layerIndex, bool placementMoved)
+{
+    ProjectLayer & layer = state.project.layers[layerIndex];
+    const std::string id = layer.id;
+    const std::string target = "layer:" + id;
+    MeshPlacementHold & hold = ui.meshPlacementHold;
+    const MeshLayerPlacement frameStart = layer.mesh->placement;
+    MeshLayerPlacement edited = frameStart;
+    bool changed = false;
+    bool rotationEdited = false;
+
+    ImGui::PushID("##placement");
+    const bool activeBefore = ImGui::IsAnyItemActive();
+    ImGui::BeginDisabled(layer.locked);
+    if (ImGui::DragFloat3("Translation", &edited.translation.x, 0.01f))
+    {
+        changed = true;
+    }
+    glm::vec3 euler(shownRotation(ui.rotationHold, target, glm::dquat(frameStart.rotation), activeBefore));
+    if (ImGui::DragFloat3("Rotation (deg)", &euler.x, 0.1f))
+    {
+        edited.rotation = glm::quat(quatFromEulerXYZ(glm::dvec3(euler)));
+        changed = true;
+        rotationEdited = true;
+    }
+
+    // The uniform field multiplies the scale the layer had when the field last went idle.
+    if (!hold.uniformActive)
+    {
+        hold.uniformBase = edited.scale;
+        hold.uniformFactor = 1.0f;
+    }
+    if (ImGui::DragFloat("Uniform scale (x)", &hold.uniformFactor, 0.01f, 1e-4f, 1e6f, "%.4f"))
+    {
+        edited.scale = glm::clamp(hold.uniformBase * hold.uniformFactor, glm::vec3(1e-4f), glm::vec3(1e6f));
+        changed = true;
+    }
+    hold.uniformActive = ImGui::IsItemActive();
+
+    if (ImGui::DragFloat("Scale X", &edited.scale.x, 0.01f, 1e-4f, 1e6f, "%.4f"))
+    {
+        changed = true;
+    }
+    if (ImGui::DragFloat("Scale Y", &edited.scale.y, 0.01f, 1e-4f, 1e6f, "%.4f"))
+    {
+        changed = true;
+    }
+    if (ImGui::DragFloat("Scale Z", &edited.scale.z, 0.01f, 1e-4f, 1e6f, "%.4f"))
+    {
+        changed = true;
+    }
+    const bool activeAfter = ImGui::IsAnyItemActive();
+
+    if (changed)
+    {
+        const MeshLayerPlacement value = edited;
+        runAction(ui, [&]() { setMeshPlacement(state, id, value); });
+        const glm::dvec3 degrees = rotationEdited ? glm::dvec3(euler) : ui.rotationHold.degrees;
+        rememberRotation(ui.rotationHold, target, degrees, glm::dquat(layer.mesh->placement.rotation));
+    }
+
+    // The drag starts when the block becomes active and ends when it stops, as the splat transform
+    // does. Its "before" is the placement at the start of the frame it began in.
+    if (!hold.held)
+    {
+        if (activeAfter && (!activeBefore || placementMoved))
+        {
+            hold.held = true;
+            hold.id = id;
+            hold.before = frameStart;
+        }
+    }
+    else if (!activeAfter)
+    {
+        endMeshPlacementHold(state, ui);
+    }
+
+    if (ImGui::Button("Reset placement"))
+    {
+        const MeshLayerPlacement before = layer.mesh->placement;
+        runAction(ui,
+                  [&]()
+                  {
+                      setMeshPlacement(state, id, MeshLayerPlacement{});
+                      commitMeshPlacementEdit(state, id, before);
+                  });
+    }
+    ImGui::EndDisabled();
+    ImGui::PopID();
+}
+
+// The source of a mesh layer: its paths, file size, the scene's counts, the reader warnings,
+// and the Reload and Locate actions (one undo step each; a failure goes to the error modal).
+void drawMeshSourcePanel(StudioState & state, UiState & ui, int layerIndex)
+{
+    ProjectLayer & layer = state.project.layers[layerIndex];
+    const ProjectMeshLayer & mesh = *layer.mesh;
+    ImGui::TextUnformatted("Source");
+    if (!mesh.problem.empty())
+    {
+        ImGui::PushStyleColor(ImGuiCol_Text, warningColor());
+        ImGui::TextWrapped("%s", mesh.problem.c_str());
+        ImGui::PopStyleColor();
+    }
+    ImGui::TextWrapped("Stored: %s",
+                       mesh.storedPath.empty() ? "(saved relative to the project)" : mesh.storedPath.c_str());
+    ImGui::TextWrapped("Resolved: %s", mesh.sourcePath.c_str());
+    ImGui::Text("File size: %s", byteText(mesh.sourceBytes).c_str());
+    if (mesh.scene)
+    {
+        const MeshScene & scene = *mesh.scene;
+        std::size_t alpha[3] = {0, 0, 0}; // OPAQUE, MASK, BLEND
+        for (const sabercat::Material & material : scene.materials)
+        {
+            const auto mode = static_cast<std::size_t>(material.alphaMode);
+            if (mode < 3)
+            {
+                alpha[mode] += 1;
+            }
+        }
+        ImGui::Text("Instances: %zu", scene.instances.size());
+        ImGui::Text("Triangles: %llu", static_cast<unsigned long long>(triangleCount(scene)));
+        ImGui::Text("Vertices: %zu", scene.vertices.size());
+        ImGui::Text("Materials: %zu (OPAQUE %zu, MASK %zu, BLEND %zu)", scene.materials.size(), alpha[0],
+                    alpha[1], alpha[2]);
+        ImGui::Text("Textures: %zu", scene.textures.size());
+    }
+    else
+    {
+        ImGui::TextDisabled("The source is not loaded.");
+    }
+    if (!mesh.warnings.empty())
+    {
+        char title[64];
+        std::snprintf(title, sizeof(title), "Reader warnings (%zu)##source", mesh.warnings.size());
+        if (ImGui::CollapsingHeader(title))
+        {
+            for (const std::string & warning : mesh.warnings)
+            {
+                ImGui::TextWrapped("%s", warning.c_str());
+            }
+        }
+    }
+
+    const bool busy = ui.dialog.pending();
+    ImGui::BeginDisabled(busy || layer.locked);
+    if (ImGui::Button("Reload from disk"))
+    {
+        const std::string id = layer.id;
+        runAction(ui, [&]() { reloadMeshLayer(state, id); });
+    }
+    if (!mesh.scene)
+    {
+        ImGui::SameLine();
+        if (ImGui::Button("Locate..."))
+        {
+            ui.relocateLayerId = layer.id;
+            startDialogFor(state, ui, PathPurpose::LocateMesh, DialogUse::Action);
+        }
+    }
+    ImGui::EndDisabled();
+}
+
+#if SABERCAT_STUDIO_INSTANCE_EDITING
+// Sets or clears the hidden flag of instance `index` as one step. The override keeps its transform;
+// an override left with neither flag is removed.
+void setInstanceHidden(StudioState & state, UiState & ui, int layerIndex, uint32_t index, bool hidden)
+{
+    const ProjectLayer & layer = state.project.layers[layerIndex];
+    const std::string id = layer.id;
+    const std::optional<MeshInstanceOverride> before = overrideAt(*layer.mesh, index);
+    MeshInstanceOverride next = before ? *before : MeshInstanceOverride{};
+    next.instance = index;
+    if (hidden)
+    {
+        next.flags |= kMeshOverrideHidden;
+    }
+    else
+    {
+        next.flags &= ~kMeshOverrideHidden;
+    }
+    std::optional<MeshInstanceOverride> after;
+    if (next.flags != 0)
+    {
+        after = next;
+    }
+    runAction(ui,
+              [&]()
+              {
+                  setMeshInstanceOverride(state, id, index, after);
+                  commitMeshInstanceEdit(state, id, index, before);
+              });
+}
+#endif
+
+// One row of the instance list: index, mesh name, the visibility checkbox and the "edited" marker.
+void drawInstanceRow(StudioState & state, [[maybe_unused]] UiState & ui, int layerIndex, int row)
+{
+    const ProjectLayer & layer = state.project.layers[layerIndex];
+    const MeshScene & scene = *layer.mesh->scene;
+    const MeshInstance & instance = scene.instances[static_cast<std::size_t>(row)];
+    const std::optional<MeshInstanceOverride> current = overrideAt(*layer.mesh, static_cast<uint32_t>(row));
+    const bool hidden = current && (current->flags & kMeshOverrideHidden) != 0;
+
+    ImGui::PushID(row);
+    ImGui::TableNextRow();
+    ImGui::TableSetColumnIndex(0);
+#if SABERCAT_STUDIO_INSTANCE_EDITING
+    if (ImGui::Selectable(std::to_string(row).c_str(), state.selectedInstance == row,
+                          ImGuiSelectableFlags_SpanAllColumns))
+    {
+        state.selectedInstance = row;
+        setGizmoTargetFromInstance(state, ui, row);
+    }
+#else
+    ImGui::Text("%d", row);
+#endif
+
+    ImGui::TableSetColumnIndex(1);
+    const bool named = instance.mesh < scene.meshes.size() && !scene.meshes[instance.mesh].name.empty();
+    ImGui::TextUnformatted(named ? scene.meshes[instance.mesh].name.c_str() : "(unnamed)");
+
+    ImGui::TableSetColumnIndex(2);
+    bool visible = !hidden;
+#if SABERCAT_STUDIO_INSTANCE_EDITING
+    ImGui::BeginDisabled(layer.locked);
+    if (ImGui::Checkbox("##visible", &visible))
+    {
+        setInstanceHidden(state, ui, layerIndex, static_cast<uint32_t>(row), !visible);
+    }
+    ImGui::EndDisabled();
+#else
+    ImGui::BeginDisabled(true);
+    ImGui::Checkbox("##visible", &visible);
+    ImGui::EndDisabled();
+#endif
+
+    ImGui::TableSetColumnIndex(3);
+    if (current)
+    {
+        ImGui::TextUnformatted("edited");
+    }
+    ImGui::PopID();
+}
+
+#if SABERCAT_STUDIO_INSTANCE_EDITING
+// The editor of the selected instance: Translation, Rotation (a held Euler triple) and per-axis Scale
+// in layer space, from the decomposition of the instance's layer matrix. Where the matrix has shear,
+// a mirror or no inverse, the fields are read-only and say why. Reset to file removes the override.
+void drawInstanceEditor(StudioState & state, UiState & ui, int layerIndex, uint32_t index, bool instanceMoved)
+{
+    ProjectLayer & layer = state.project.layers[layerIndex];
+    const ProjectMeshLayer & mesh = *layer.mesh;
+    const std::string id = layer.id;
+    const std::string target = "instance:" + id + ":" + std::to_string(index);
+    const std::optional<MeshInstanceOverride> frameStart = overrideAt(mesh, index);
+    const TRSDecomposition decomposed = instanceTrs(mesh, index);
+    MeshInstanceHold & hold = ui.meshInstanceHold;
+
+    ImGui::PushID("##instance");
+    ImGui::Text("Instance %u", index);
+    if (decomposed.status != TRSStatus::Ok)
+    {
+        ImGui::TextDisabled("%s", trsStatusText(decomposed.status));
+    }
+    else
+    {
+        TRS trs = decomposed.trs;
+        bool changed = false;
+        bool rotationEdited = false;
+
+        const bool activeBefore = ImGui::IsAnyItemActive();
+        ImGui::BeginDisabled(layer.locked);
+        glm::vec3 translation(trs.translation);
+        if (ImGui::DragFloat3("Translation", &translation.x, 0.01f))
+        {
+            trs.translation = glm::dvec3(translation);
+            changed = true;
+        }
+        glm::vec3 euler(shownRotation(ui.rotationHold, target, decomposed.trs.rotation, activeBefore));
+        if (ImGui::DragFloat3("Rotation (deg)", &euler.x, 0.1f))
+        {
+            trs.rotation = quatFromEulerXYZ(glm::dvec3(euler));
+            changed = true;
+            rotationEdited = true;
+        }
+        glm::vec3 scale(trs.scale);
+        if (ImGui::DragFloat3("Scale", &scale.x, 0.01f, 1e-4f, 1e6f, "%.4f"))
+        {
+            trs.scale = glm::dvec3(scale);
+            changed = true;
+        }
+        const bool activeAfter = ImGui::IsAnyItemActive();
+        ImGui::EndDisabled();
+
+        // The composed matrix becomes the override's transform (rounded to float once); the hidden
+        // flag is kept. The triple shown is remembered with the quaternion the written matrix
+        // decomposes to, which is what the next frame reads.
+        if (changed)
+        {
+            MeshInstanceOverride next;
+            next.objectToLayer = glm::mat4(composeTRS(trs));
+            next.instance = index;
+            const uint32_t hiddenFlag = frameStart ? (frameStart->flags & kMeshOverrideHidden) : 0u;
+            next.flags = kMeshOverrideTransform | hiddenFlag;
+            const std::optional<MeshInstanceOverride> value = next;
+            runAction(ui, [&]() { setMeshInstanceOverride(state, id, index, value); });
+            const glm::dvec3 degrees = rotationEdited ? glm::dvec3(euler) : ui.rotationHold.degrees;
+            rememberRotation(ui.rotationHold, target, degrees, instanceTrs(*layer.mesh, index).trs.rotation);
+        }
+
+        // The drag starts when the block becomes active (or the selection moved under it) and ends when
+        // it stops being active. Its "before" is the override at the start of the frame it began in.
+        if (!hold.held)
+        {
+            if (activeAfter && (!activeBefore || instanceMoved))
+            {
+                hold.held = true;
+                hold.id = id;
+                hold.instance = index;
+                hold.before = frameStart;
+            }
+        }
+        else if (!activeAfter)
+        {
+            endMeshInstanceHold(state, ui);
+        }
+    }
+
+    ImGui::BeginDisabled(layer.locked || !frameStart.has_value());
+    if (ImGui::Button("Reset to file"))
+    {
+        const std::optional<MeshInstanceOverride> before = frameStart;
+        runAction(ui,
+                  [&]()
+                  {
+                      setMeshInstanceOverride(state, id, index, std::nullopt);
+                      commitMeshInstanceEdit(state, id, index, before);
+                  });
+    }
+    ImGui::EndDisabled();
+    ImGui::PopID();
+}
+#endif
+
+// The instance list of a mesh layer. ImGuiListClipper builds only the visible rows, so 10000
+// instances stay cheap. With instance editing built in, a click on a row selects the instance for
+// the editor below the list; the checkboxes and the editor commit one step each.
+void drawMeshInstances(StudioState & state, UiState & ui, int layerIndex, [[maybe_unused]] bool instanceMoved)
+{
+    ProjectLayer & layer = state.project.layers[layerIndex];
+    const ProjectMeshLayer & mesh = *layer.mesh;
+    if (!mesh.scene)
+    {
+        ImGui::TextDisabled("Instances: none, the source is not loaded.");
+        return;
+    }
+    const int count = static_cast<int>(mesh.scene->instances.size());
+    if (state.selectedInstance >= count)
+    {
+        state.selectedInstance = -1;
+    }
+    ImGui::Text("Instances: %d", count);
+    ImGui::BeginChild("##instances", ImVec2(0.0f, 150.0f), ImGuiChildFlags_Borders);
+    if (ImGui::BeginTable("##instance_rows", 4, ImGuiTableFlags_RowBg | ImGuiTableFlags_SizingStretchProp))
+    {
+        ImGui::TableSetupColumn("#", ImGuiTableColumnFlags_WidthFixed);
+        ImGui::TableSetupColumn("Mesh");
+        ImGui::TableSetupColumn("Visible", ImGuiTableColumnFlags_WidthFixed);
+        ImGui::TableSetupColumn("Edited", ImGuiTableColumnFlags_WidthFixed);
+        ImGui::TableHeadersRow();
+        ImGuiListClipper clipper;
+        clipper.Begin(count);
+        while (clipper.Step())
+        {
+            for (int row = clipper.DisplayStart; row < clipper.DisplayEnd; ++row)
+            {
+                drawInstanceRow(state, ui, layerIndex, row);
+            }
+        }
+        ImGui::EndTable();
+    }
+    ImGui::EndChild();
+
+#if SABERCAT_STUDIO_INSTANCE_EDITING
+    if (state.selectedInstance >= 0)
+    {
+        ImGui::Separator();
+        drawInstanceEditor(state, ui, layerIndex, static_cast<uint32_t>(state.selectedInstance), instanceMoved);
+    }
+    else
+    {
+        ImGui::TextDisabled("Click an instance to edit it.");
+    }
+#else
+    ImGui::TextDisabled("instance editing is not built into this Studio");
+#endif
+}
+
+// The Inspector of a mesh layer: its placement, its source, and its instances.
+void drawMeshInspector(StudioState & state, UiState & ui, int layerIndex, bool placementMoved, bool instanceMoved)
+{
+    drawMeshPlacementFields(state, ui, layerIndex, placementMoved);
+    ImGui::Separator();
+    drawMeshSourcePanel(state, ui, layerIndex);
+    ImGui::Separator();
+    drawMeshInstances(state, ui, layerIndex, instanceMoved);
+}
+
+void drawInspectorWindow(StudioState & state, UiState & ui)
+{
+    const ImGuiIO & io = ImGui::GetIO();
+    ImGui::SetNextWindowPos(ImVec2(io.DisplaySize.x - 330.0f, 32.0f), ImGuiCond_FirstUseEver);
+    ImGui::SetNextWindowSize(ImVec2(318.0f, 300.0f), ImGuiCond_FirstUseEver);
+    ImGui::Begin("Inspector");
+
+    // Drags held from an earlier frame stay with their own layer, instance or field (see the helpers).
+    const bool selectionMoved = reconcileLayerTransformCapture(state, ui);
+
+    const int count = static_cast<int>(state.project.layers.size());
+    const bool haveSelection = state.selectedLayer >= 0 && state.selectedLayer < count;
+    ProjectLayer * selected = haveSelection ? &state.project.layers[state.selectedLayer] : nullptr;
+    const bool placementMoved = reconcileMeshPlacementHold(state, ui, selected);
+    const bool instanceMoved = reconcileMeshInstanceHold(state, ui, selected, state.selectedInstance);
+    if (!haveSelection)
+    {
+        ImGui::TextDisabled("No layer selected");
+        ImGui::End();
+        return;
+    }
+
+    const int layerIndex = state.selectedLayer;
+    ProjectLayer & layer = state.project.layers[layerIndex];
+    if (!layer.isMesh())
+    {
+        state.selectedInstance = -1;
+    }
+    if (layer.isMesh())
+    {
+        ImGui::Text("Mesh layer: %s", layer.name.c_str());
+    }
+    else
+    {
+        ImGui::Text("%s", layer.name.c_str());
+    }
+    ImGui::TextDisabled("id %s%s", layer.id.c_str(), layer.locked ? " (locked)" : "");
+    ImGui::Separator();
+
+    if (layer.isMesh())
+    {
+        drawMeshInspector(state, ui, layerIndex, placementMoved, instanceMoved);
+    }
+    else
+    {
+        drawSplatInspector(state, ui, layerIndex, selectionMoved);
+    }
     ImGui::End();
 }
 
@@ -1035,21 +1862,33 @@ void drawViewportWindow(StudioState & state, Renderer & renderer, UiState & ui)
 
     ImGui::Separator();
     ImGui::Text("Debug view:");
+    // A view the scene cannot present is disabled (mesh-only scenes show only Final). This reads
+    // the content, not the selection, and never changes the chosen view: it is saved in the project.
+    const bool visibleMeshes = renderer.meshBounds().valid;
     for (size_t i = 0; i < app::kDebugViewCycle.size(); ++i)
     {
+        ImGui::BeginDisabled(!app::debugViewAvailable(renderer, app::kDebugViewCycle[i], visibleMeshes));
         if (ImGui::RadioButton(app::debugViewName(app::kDebugViewCycle[i]),
                                state.debugViewIndex == static_cast<int>(i)))
         {
             state.debugViewIndex = static_cast<int>(i);
         }
+        ImGui::EndDisabled();
+    }
+    if (!app::debugViewAvailable(renderer, app::kDebugViewCycle[state.debugViewIndex], visibleMeshes))
+    {
+        ImGui::TextDisabled("%s is not available with the visible meshes: the frame shows Final.",
+                            app::debugViewName(app::kDebugViewCycle[state.debugViewIndex]));
     }
 
     ImGui::Separator();
     // The scene's own degree is shown; the slider still runs to 3, since a
     // layer added later may carry more (the renderer reads what is there).
     const int sceneSHDegree = static_cast<int>(renderer.sceneSHDegree());
+    ImGui::BeginDisabled(renderer.gaussianCount() == 0); // a mesh-only scene has no SH
     ImGui::SliderInt("Max SH degree", &state.shDegree, 0, 3);
-    if (ImGui::IsItemHovered())
+    ImGui::EndDisabled();
+    if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
     {
         ImGui::SetTooltip("SH0 = flat color. SH3 = full view-dependent color.");
     }
@@ -1120,7 +1959,7 @@ void drawSelectControls(StudioState & state, Renderer & renderer, UiState & ui, 
         ImGui::SameLine();
         if (ImGui::Button("Apply"))
         {
-            runAction(ui, [&]() { selectBox(state, renderer, selectOpOf(sel.op), sel.boxCenter, sel.boxHalfExtents); });
+            runSelectionAction(state, ui, [&]() { selectBox(state, renderer, selectOpOf(sel.op), sel.boxCenter, sel.boxHalfExtents); });
         }
     }
     else
@@ -1129,25 +1968,26 @@ void drawSelectControls(StudioState & state, Renderer & renderer, UiState & ui, 
         ImGui::DragFloat("Radius", &sel.sphereRadius, 0.01f, 0.0f, 1e6f, "%.4f");
         if (ImGui::Button("Apply"))
         {
-            runAction(ui, [&]() { selectSphere(state, renderer, selectOpOf(sel.op), sel.sphereCenter, sel.sphereRadius); });
+            runSelectionAction(state, ui, [&]() { selectSphere(state, renderer, selectOpOf(sel.op), sel.sphereCenter, sel.sphereRadius); });
         }
     }
 
     ImGui::Separator();
-    ImGui::Text("Selected %u of %zu", selectedCountOfActiveLayer(state), layer.cloud->count());
+    ImGui::Text("Selected %u of %zu", selectedCountOfActiveLayer(state),
+                layer.cloud ? layer.cloud->count() : size_t{0});
     if (ImGui::Button("Clear"))
     {
-        runAction(ui, [&]() { selectNone(state, renderer); });
+        runSelectionAction(state, ui, [&]() { selectNone(state, renderer); });
     }
     ImGui::SameLine();
     if (ImGui::Button("All"))
     {
-        runAction(ui, [&]() { selectAllGaussians(state, renderer); });
+        runSelectionAction(state, ui, [&]() { selectAllGaussians(state, renderer); });
     }
     ImGui::SameLine();
     if (ImGui::Button("Invert"))
     {
-        runAction(ui, [&]() { invertSelection(state, renderer); });
+        runSelectionAction(state, ui, [&]() { invertSelection(state, renderer); });
     }
 
     // The highlight is display only; it tints the selected Gaussians in the viewport.
@@ -1591,7 +2431,7 @@ void drawSelectionOverlay(StudioState & state, Renderer & renderer, UiState & ui
                     }
                     const glm::vec2 cornerA(sel.dragStart.x * scale.x, sel.dragStart.y * scale.y);
                     const glm::vec2 cornerB(mouse.x * scale.x, mouse.y * scale.y);
-                    runAction(ui, [&]() { selectRectangle(state, renderer, op, cornerA, cornerB); });
+                    runSelectionAction(state, ui, [&]() { selectRectangle(state, renderer, op, cornerA, cornerB); });
                 }
             }
             else
@@ -1602,7 +2442,7 @@ void drawSelectionOverlay(StudioState & state, Renderer & renderer, UiState & ui
                 draw->AddRect(lo, hi, kSelectColor, 0.0f, 0, 1.5f);
             }
         }
-        else if (sel.rectangleArmed && !io.WantCaptureMouse && !io.KeyAlt
+        else if (sel.rectangleArmed && !io.WantCaptureMouse && !io.KeyAlt && !ui.gizmo.claimsMouse
                  && ImGui::IsMouseClicked(ImGuiMouseButton_Left))
         {
             sel.dragging = true;
@@ -1649,6 +2489,531 @@ void drawSelectionOverlay(StudioState & state, Renderer & renderer, UiState & ui
         draw->AddText(pos, IM_COL32(255, 255, 255, 255), text);
     }
 }
+
+// --- Transform gizmo: frame, drag and drawing -------------------------------------------
+
+// True when the mouse is over the scene: inside the window and not over a window or a popup.
+bool viewportHovered(const ImGuiIO & io)
+{
+    return io.MousePos.x >= 0.0f && io.MousePos.y >= 0.0f && io.MousePos.x < io.DisplaySize.x
+           && io.MousePos.y < io.DisplaySize.y && !io.WantCaptureMouse;
+}
+
+// The mouse in framebuffer pixels, the Camera's units.
+glm::dvec2 mouseInFramebuffer(const ImGuiIO & io, const ImVec2 & scale)
+{
+    return glm::dvec2(static_cast<double>(io.MousePos.x) * static_cast<double>(scale.x),
+                      static_cast<double>(io.MousePos.y) * static_cast<double>(scale.y));
+}
+
+// The gizmo camera of `camera` at the window's DPI scale; nullopt when the camera is not usable yet.
+std::optional<GizmoCamera> gizmoCameraOf(const Camera & camera, const ImVec2 & scale)
+{
+    try
+    {
+        return makeGizmoCamera(camera, static_cast<double>(scale.x));
+    }
+    catch (const std::exception &)
+    {
+        return std::nullopt;
+    }
+}
+
+// The frame with its handle radius set for the window's DPI scale (kGizmoRadiusPx times the scale).
+GizmoFrame frameWithRadius(const GizmoFrame & frame, const ImVec2 & scale)
+{
+    GizmoFrame out = frame;
+    out.radiusPx = kGizmoRadiusPx * static_cast<double>(scale.x);
+    return out;
+}
+
+bool sameGizmoTarget(const GizmoTarget & a, const GizmoTarget & b)
+{
+    return a.kind == b.kind && a.layerId == b.layerId && a.instance == b.instance;
+}
+
+// True for a mesh instance target. Always false without instance editing.
+bool isInstanceTarget(const GizmoTarget & target)
+{
+#if SABERCAT_STUDIO_INSTANCE_EDITING
+    return target.kind == GizmoTargetKind::MeshInstance;
+#else
+    (void)target;
+    return false;
+#endif
+}
+
+// True when the target's layer exists and is locked: its gizmo is drawn gray and is not pickable.
+bool targetLocked(const StudioState & state, const GizmoTarget & target)
+{
+    const ProjectLayer * layer = findLayerById(state, target.layerId);
+    return layer != nullptr && layer->locked;
+}
+
+// The frame of a locked target, drawn gray: the layer's origin, along its axes in Local space.
+bool lockedGizmoFrame(const StudioState & state, const GizmoTarget & target, GizmoSpace space, GizmoFrame & frame)
+{
+    const ProjectLayer * layer = findLayerById(state, target.layerId);
+    if (layer == nullptr)
+    {
+        return false;
+    }
+    const glm::vec3 translation = layer->isMesh() ? layer->mesh->placement.translation : layer->transform.translation;
+    const glm::quat rotation = layer->isMesh() ? layer->mesh->placement.rotation : layer->transform.rotation;
+    frame = GizmoFrame{};
+    frame.pivot = glm::dvec3(translation);
+    frame.axes = space == GizmoSpace::Local ? glm::dmat3(glm::mat3_cast(glm::dquat(rotation))) : glm::dmat3(1.0);
+    return true;
+}
+
+// The line that names the gizmo target, for the Gizmo window.
+std::string gizmoTargetLabel(const StudioState & state, const GizmoTarget & target)
+{
+    if (target.kind == GizmoTargetKind::None)
+    {
+        return "Gizmo target: none. Pick a layer in the Layers window.";
+    }
+    if (target.kind == GizmoTargetKind::Light)
+    {
+        if (target.instance < 0 || static_cast<std::size_t>(target.instance) >= state.relight.lights.size())
+        {
+            return "Gizmo target: none (the light is gone).";
+        }
+        static const char * const kTypeNames[] = {"Directional", "Point", "Rect"};
+        const int type = static_cast<int>(state.relight.lights[static_cast<std::size_t>(target.instance)].type);
+        return "Gizmo target: Light " + std::to_string(target.instance + 1) + " (" + kTypeNames[type] + ")";
+    }
+    const ProjectLayer * layer = findLayerById(state, target.layerId);
+    if (layer == nullptr)
+    {
+        return "Gizmo target: none (the layer is gone).";
+    }
+    const std::string name = layer->name.empty() ? std::string("(unnamed)") : layer->name;
+    if (target.kind == GizmoTargetKind::SplatLayer)
+    {
+        return "Gizmo target: Layer '" + name + "'";
+    }
+    if (target.kind == GizmoTargetKind::Selection)
+    {
+        return "Gizmo target: Selection of '" + name + "'";
+    }
+    if (target.kind == GizmoTargetKind::MeshLayer)
+    {
+        return "Gizmo target: Mesh layer '" + name + "'";
+    }
+    if (isInstanceTarget(target))
+    {
+        return "Gizmo target: Instance " + std::to_string(target.instance) + " of '" + name + "'";
+    }
+    return "Gizmo target: none.";
+}
+
+// Rebuilds the cached frame when its inputs changed (GizmoUi). Not called during a drag: the drag
+// keeps the frame it began with. A centroid frame (a selection or an instance) is kept until the
+// target, space, pivot mode or the edit history changes, or a drag ends. Every recorded edit, undo
+// and redo moves the history, so a changed centroid is seen. Other frames are rebuilt each frame.
+void refreshGizmoBuild(StudioState & state, Renderer & renderer, UiState & ui)
+{
+    GizmoUi & g = ui.gizmo;
+    const PivotMode pivot = ui.transform.params.pivot;
+    const EditHistory & history = state.edit.history;
+    const bool keyChanged = !g.buildValid || !sameGizmoTarget(g.buildTarget, g.target)
+                            || g.buildSpace != g.space || g.buildPivot != pivot;
+    const bool historyChanged = history.size() != g.buildHistorySize || history.cursor() != g.buildHistoryCursor
+                                || history.evictedCount() != g.buildEvicted;
+    const bool full = keyChanged || historyChanged || g.buildDirty;
+    const bool centroid = pivot == PivotMode::SelectionCentroid
+                          && (g.target.kind == GizmoTargetKind::Selection || isInstanceTarget(g.target));
+    if (full)
+    {
+        g.buildValid = true;
+        g.buildDirty = false;
+        g.buildTarget = g.target;
+        g.buildSpace = g.space;
+        g.buildPivot = pivot;
+        g.buildHistorySize = history.size();
+        g.buildHistoryCursor = history.cursor();
+        g.buildEvicted = history.evictedCount();
+        try
+        {
+            g.snapBounds = currentUnionBounds(state, renderer);
+        }
+        catch (const std::exception &)
+        {
+            g.snapBounds = SceneBounds{};
+        }
+    }
+    else if (centroid)
+    {
+        return;
+    }
+    try
+    {
+        g.build = buildGizmoFrame(state, renderer, g.target, g.space, pivot, &g.snapBounds);
+    }
+    catch (const std::exception & e)
+    {
+        g.build = GizmoBuild{};
+        g.build.reason = e.what();
+    }
+}
+
+// True when two deltas are the same total, so the state needs no new write.
+bool sameDelta(const GizmoDelta & a, const GizmoDelta & b)
+{
+    for (int i = 0; i < 3; ++i)
+    {
+        if (a.rotation[i] != b.rotation[i] || a.scaleAxes[i] != b.scaleAxes[i])
+        {
+            return false;
+        }
+    }
+    return a.scale == b.scale && a.translation == b.translation && a.angleDeg == b.angleDeg
+           && a.factor == b.factor && a.distance == b.distance;
+}
+
+// Starts a drag on `handle`: the core drag first, then the session on the target. Leaves no drag
+// when either refuses.
+void beginGizmoDrag(StudioState & state, Renderer & renderer, UiState & ui, GizmoHandle handle,
+                    const GizmoFrame & frame, const GizmoCamera & camera, glm::dvec2 mouse)
+{
+    GizmoUi & g = ui.gizmo;
+    if (!beginDrag(g.drag, frame, handle, mouse, camera))
+    {
+        return;
+    }
+    try
+    {
+        if (g.session.begin(state, g.target, frame))
+        {
+            g.applied = GizmoDelta{};
+            return;
+        }
+    }
+    catch (const std::exception & e)
+    {
+        reportError(ui, e.what());
+    }
+    cancelDrag(g.drag);
+}
+
+// Writes the drag's total for this frame (the mouse, with Ctrl snapping) through the session.
+void updateGizmoDrag(StudioState & state, Renderer & renderer, UiState & ui, const ImGuiIO & io,
+                     const ImVec2 & scale)
+{
+    GizmoUi & g = ui.gizmo;
+    GizmoSnap snap;
+    snap.enabled = io.KeyCtrl;
+    snap.translateStep = g.build.translateStep;
+    GizmoDelta delta;
+    if (!updateDrag(g.drag, mouseInFramebuffer(io, scale), snap, delta) || sameDelta(delta, g.applied))
+    {
+        return;
+    }
+    try
+    {
+        g.session.update(state, renderer, delta);
+        g.applied = delta;
+    }
+    catch (const std::exception & e)
+    {
+        reportError(ui, e.what());
+        cancelGizmoDrag(state, renderer, ui);
+    }
+}
+
+// Ends the drag with the value it has: the session records one step when the value changed.
+void commitGizmoDrag(StudioState & state, Renderer & renderer, UiState & ui)
+{
+    GizmoUi & g = ui.gizmo;
+    try
+    {
+        g.session.commit(state, renderer);
+    }
+    catch (const std::exception & e)
+    {
+        reportError(ui, e.what());
+    }
+    commitDrag(g.drag);
+    g.applied = GizmoDelta{};
+    g.buildDirty = true;
+}
+
+// The gizmo's plain keys: W, R and S set the mode and X toggles World and Local. They need the
+// viewport hovered, no text field, and no Ctrl or Alt, so the chords keep their meaning.
+void handleGizmoKeys(UiState & ui)
+{
+    GizmoUi & g = ui.gizmo;
+    const ImGuiIO & io = ImGui::GetIO();
+    if (io.WantTextInput || io.KeyCtrl || io.KeyAlt || ui.dialog.pending()
+        || ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId) || !viewportHovered(io))
+    {
+        return;
+    }
+    if (ImGui::IsKeyPressed(ImGuiKey_W, false))
+    {
+        g.mode = GizmoMode::Move;
+    }
+    if (ImGui::IsKeyPressed(ImGuiKey_R, false))
+    {
+        g.mode = GizmoMode::Rotate;
+    }
+    if (ImGui::IsKeyPressed(ImGuiKey_S, false))
+    {
+        g.mode = GizmoMode::Scale;
+    }
+    if (ImGui::IsKeyPressed(ImGuiKey_X, false))
+    {
+        g.space = g.space == GizmoSpace::World ? GizmoSpace::Local : GizmoSpace::World;
+    }
+}
+
+// The light icons over the viewport, one per light of the Relight panel; the targeted light is drawn
+// brighter. A directional light's icon sits at the scene's center, its anchor for the gizmo.
+void drawLightIcons(const StudioState & state, const Renderer & renderer, const UiState & ui)
+{
+    if (state.relight.lights.empty())
+    {
+        return;
+    }
+    const std::optional<GizmoCamera> camera = gizmoCameraOf(ui.gizmo.camera, framebufferScaleOf(ImGui::GetIO()));
+    if (!camera)
+    {
+        return;
+    }
+    const SceneBounds bounds = app::relightSceneBounds(renderer);
+    const glm::dvec3 anchor = bounds.valid ? glm::dvec3(bounds.focusCenter) : glm::dvec3(0.0);
+    const bool targeted = ui.gizmo.target.kind == GizmoTargetKind::Light;
+    for (std::size_t i = 0; i < state.relight.lights.size(); ++i)
+    {
+        const Light & light = state.relight.lights[i];
+        LightIconRequest request;
+        request.directional = light.type == LightType::Directional;
+        request.position = request.directional ? anchor : glm::dvec3(light.position);
+        request.direction = glm::dvec3(light.direction);
+        request.selected = targeted && ui.gizmo.target.instance == static_cast<int>(i);
+        drawLightIcon(*camera, request);
+    }
+}
+
+// The gizmo over the viewport. While a drag runs, its handle with the readout. Otherwise the mode's
+// handles, the hovered one highlighted, and for a locked target the handles drawn gray.
+void drawGizmoOverlay(StudioState & state, UiState & ui)
+{
+    GizmoUi & g = ui.gizmo;
+    const ImGuiIO & io = ImGui::GetIO();
+    const ImVec2 scale = framebufferScaleOf(io);
+    GizmoDrawRequest request;
+    request.mode = g.mode;
+    if (g.drag.active)
+    {
+        request.frame = frameWithRadius(g.drag.frame, scale);
+        request.camera = g.drag.camera;
+        request.highlighted = g.drag.handle;
+        request.dragging = true;
+        request.delta = &g.applied;
+        drawGizmo(request);
+        return;
+    }
+    const std::optional<GizmoCamera> camera = gizmoCameraOf(g.camera, scale);
+    if (!camera)
+    {
+        return;
+    }
+    request.camera = *camera;
+    if (g.build.available)
+    {
+        request.frame = frameWithRadius(g.build.frame, scale);
+        request.highlighted = g.hovered;
+    }
+    else
+    {
+        GizmoFrame locked;
+        if (!targetLocked(state, g.target) || !lockedGizmoFrame(state, g.target, g.space, locked))
+        {
+            return;
+        }
+        request.frame = frameWithRadius(locked, scale);
+        request.locked = true;
+    }
+    drawGizmo(request);
+}
+
+// The Gizmo window: the target and why it is unavailable, the mode and space, the pivot (the
+// Transform window's PivotMode, shared), and the snap steps.
+void drawGizmoWindow(StudioState & state, UiState & ui)
+{
+    GizmoUi & g = ui.gizmo;
+    if (!g.open)
+    {
+        return;
+    }
+    ImGui::SetNextWindowPos(ImVec2(800.0f, 370.0f), ImGuiCond_FirstUseEver);
+    ImGui::SetNextWindowSize(ImVec2(300.0f, 0.0f), ImGuiCond_FirstUseEver);
+    ImGui::Begin("Gizmo", &g.open);
+
+    ImGui::TextUnformatted(gizmoTargetLabel(state, g.target).c_str());
+    const bool locked = targetLocked(state, g.target);
+    if (locked)
+    {
+        ImGui::TextDisabled("The layer is locked: the gizmo is gray and cannot be dragged.");
+    }
+    else if (!g.build.available && !g.build.reason.empty() && g.target.kind != GizmoTargetKind::None)
+    {
+        ImGui::TextDisabled("Not available: %s", g.build.reason.c_str());
+    }
+    ImGui::Separator();
+
+    ImGui::BeginDisabled(g.drag.active);
+    if (ImGui::RadioButton("Move", g.mode == GizmoMode::Move))
+    {
+        g.mode = GizmoMode::Move;
+    }
+    ImGui::SameLine();
+    if (ImGui::RadioButton("Rotate", g.mode == GizmoMode::Rotate))
+    {
+        g.mode = GizmoMode::Rotate;
+    }
+    ImGui::SameLine();
+    if (ImGui::RadioButton("Scale", g.mode == GizmoMode::Scale))
+    {
+        g.mode = GizmoMode::Scale;
+    }
+    if (ImGui::RadioButton("World", g.space == GizmoSpace::World))
+    {
+        g.space = GizmoSpace::World;
+    }
+    ImGui::SameLine();
+    if (ImGui::RadioButton("Local", g.space == GizmoSpace::Local))
+    {
+        g.space = GizmoSpace::Local;
+    }
+    ImGui::TextUnformatted("Pivot (shared with the Transform window):");
+    const int pivot = static_cast<int>(ui.transform.params.pivot);
+    for (int i = 0; i < IM_ARRAYSIZE(kPivotNames); ++i)
+    {
+        if (ImGui::RadioButton(kPivotNames[i], pivot == i))
+        {
+            ui.transform.params.pivot = static_cast<PivotMode>(i);
+        }
+    }
+    ImGui::EndDisabled();
+
+    ImGui::Separator();
+    if (g.build.translateStep > 0.0)
+    {
+        ImGui::TextDisabled("Hold Ctrl to snap: 15 deg, scale 2^0.1, move %.4g units.", g.build.translateStep);
+    }
+    else
+    {
+        ImGui::TextDisabled("Hold Ctrl to snap: 15 deg and scale 2^0.1 (no move step: no scene bounds).");
+    }
+    ImGui::TextDisabled("W move, R rotate, S scale, X world or local, with the viewport hovered.");
+    ImGui::TextDisabled("Esc cancels a drag. Ctrl+Z also cancels a drag.");
+    ImGui::End();
+}
+
+} // namespace
+
+// Cancels an active gizmo drag: the start value is restored and nothing is recorded.
+void cancelGizmoDrag(StudioState & state, Renderer & renderer, UiState & ui)
+{
+    GizmoUi & g = ui.gizmo;
+    if (!g.drag.active)
+    {
+        return;
+    }
+    try
+    {
+        g.session.cancel(state, renderer);
+    }
+    catch (const std::exception & e)
+    {
+        reportError(ui, e.what());
+    }
+    cancelDrag(g.drag);
+    g.applied = GizmoDelta{};
+    g.buildDirty = true;
+}
+
+bool gizmoBeginFrame(StudioState & state, Renderer & renderer, UiState & ui)
+{
+    GizmoUi & g = ui.gizmo;
+    const ImGuiIO & io = ImGui::GetIO();
+    const ImVec2 scale = framebufferScaleOf(io);
+    g.consumeUndoKeys = false;
+    g.hovered = GizmoHandle::None;
+    g.claimsMouse = false;
+
+    retargetFromInspector(state, ui);
+    retargetFromLightPanel(state, ui);
+
+    // During a drag, Esc, the edit chords and Ctrl+Z or Ctrl+Y end it first, then the key acts.
+    // Ctrl+Z and Ctrl+Y are consumed, so the undo does not also run this frame.
+    const bool undoChord = ImGui::IsKeyChordPressed(ImGuiMod_Ctrl | ImGuiKey_Z)
+                           || ImGui::IsKeyChordPressed(ImGuiMod_Ctrl | ImGuiKey_Y)
+                           || ImGui::IsKeyChordPressed(ImGuiMod_Ctrl | ImGuiMod_Shift | ImGuiKey_Z);
+    if (g.drag.active)
+    {
+        const bool editChord = ImGui::IsKeyPressed(ImGuiKey_Escape) || ImGui::IsKeyPressed(ImGuiKey_Delete)
+                               || ImGui::IsKeyChordPressed(ImGuiMod_Ctrl | ImGuiKey_A)
+                               || ImGui::IsKeyChordPressed(ImGuiMod_Ctrl | ImGuiMod_Shift | ImGuiKey_A)
+                               || ImGui::IsKeyChordPressed(ImGuiMod_Ctrl | ImGuiKey_I)
+                               || ImGui::IsKeyChordPressed(ImGuiMod_Ctrl | ImGuiKey_D);
+        if (undoChord || editChord)
+        {
+            cancelGizmoDrag(state, renderer, ui);
+            g.consumeUndoKeys = undoChord;
+        }
+    }
+    else
+    {
+        handleGizmoKeys(ui);
+    }
+
+    // A drag runs while the left button is down; a release, or one missed outside the window,
+    // commits it. A drag holds the left button, so the orbit waits.
+    if (g.drag.active)
+    {
+        if (missedRelease(g.drag, ImGui::IsMouseDown(ImGuiMouseButton_Left)))
+        {
+            commitGizmoDrag(state, renderer, ui);
+            return false;
+        }
+        updateGizmoDrag(state, renderer, ui, io, scale);
+        g.claimsMouse = true;
+        return true;
+    }
+
+    // Not dragging: find the handle under the mouse with the last forward's camera, and start a drag
+    // on a press. The frame is refreshed first, so the drawn gizmo and the hit test agree.
+    refreshGizmoBuild(state, renderer, ui);
+    if (!g.hasLastCamera || !g.build.available || !viewportHovered(io))
+    {
+        return false;
+    }
+    const std::optional<GizmoCamera> camera = gizmoCameraOf(g.lastCamera, scale);
+    if (!camera)
+    {
+        return false;
+    }
+    const GizmoFrame frame = frameWithRadius(g.build.frame, scale);
+    const glm::dvec2 mouse = mouseInFramebuffer(io, scale);
+    g.hovered = hitTest(frame, g.mode, *camera, mouse);
+    if (g.hovered == GizmoHandle::None)
+    {
+        return false;
+    }
+    g.claimsMouse = true;
+    if (ImGui::IsMouseClicked(ImGuiMouseButton_Left))
+    {
+        beginGizmoDrag(state, renderer, ui, g.hovered, frame, *camera, mouse);
+    }
+    return true;
+}
+
+namespace
+{
 
 void drawDialogs(StudioState & state, Renderer & renderer, UiState & ui)
 {
@@ -1871,9 +3236,12 @@ void drawStudioUi(StudioState & state, Renderer & renderer, UiState & ui)
     drawViewportWindow(state, renderer, ui);
     drawSelectWindow(state, renderer, ui);
     drawTransformWindow(state, renderer, ui);
+    drawGizmoWindow(state, ui);
     drawHistoryWindow(state, renderer, ui);
-    drawRelightPanel(renderer, state.relight);
+    drawRelightPanel(renderer, state.relight, true);
     // After the windows, so the overlay sits on top and the mouse state reflects them.
+    drawLightIcons(state, renderer, ui);
+    drawGizmoOverlay(state, ui);
     drawSelectionOverlay(state, renderer, ui);
     app::drawAboutWindow(ui.aboutOpen, ui.systemInfo, ui.aboutLogo);
     drawDialogs(state, renderer, ui);

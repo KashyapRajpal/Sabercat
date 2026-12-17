@@ -10,13 +10,20 @@
 
 #include "file_association.h"
 #include "file_dialog.h"
+#include "gizmo_targets.h"
 #include "studio_edit.h"
 #include "system_info.h"
 
 #include <imgui.h>
 
-#include <glm/glm.hpp>
+#include "sabercat/project.h"
 
+#include <glm/glm.hpp>
+#include <glm/gtc/quaternion.hpp>
+
+#include <cstddef>
+#include <cstdint>
+#include <optional>
 #include <string>
 
 namespace sabercat
@@ -40,6 +47,7 @@ enum class PathPurpose
     ExportPly,
     ExportGlb,
     ExportSpz,
+    LocateMesh, // the file a missing mesh layer is relinked to (UiState::relocateLayerId)
 };
 
 // What a finished native dialog's path is for: the path box (Browse in the
@@ -96,6 +104,84 @@ struct TransformUi
     bool open = true;
     bool livePreview = true;
     bool dirtyFields = false; // a field changed since the last Apply or reset
+};
+
+// The Rotation fields' held Euler triple (degrees, XYZ) for one Inspector target: "layer:<id>",
+// or "instance:<id>:<index>". The triple is shown while a field is active; it is refreshed from
+// the stored quaternion when no field is active, or when the stored quaternion differs bit for
+// bit from `quat` (the quaternion the state held when the triple was last read or written).
+struct RotationHold
+{
+    bool valid = false;
+    std::string target;
+    glm::dquat quat{1.0, 0.0, 0.0, 0.0};
+    glm::dvec3 degrees{0.0};
+};
+
+// A mesh layer placement drag held across frames (see drawMeshPlacementFields). The uniform
+// scale field multiplies the scale the layer had when the field became idle (uniformBase).
+struct MeshPlacementHold
+{
+    bool held = false; // a drag began on `id` and has not ended
+    std::string id;
+    MeshLayerPlacement before; // the placement when the drag began
+    bool uniformActive = false;
+    glm::vec3 uniformBase{1.0f};
+    float uniformFactor = 1.0f;
+};
+
+// A mesh instance edit drag held across frames (the instance fields of the Inspector).
+struct MeshInstanceHold
+{
+    bool held = false; // a drag began on `id`, instance `instance`, and has not ended
+    std::string id;
+    uint32_t instance = 0;
+    std::optional<MeshInstanceOverride> before; // the override when the drag began
+};
+
+// The transform gizmo (gizmo.h, gizmo_targets.h, gizmo_draw.h): the mode and space it shows, what it
+// acts on, the cached frame of that target, and the drag in progress. Hit tests use the camera of
+// the last forward() (lastCamera); the drawing uses this frame's camera, the one forward() gets
+// (camera), so the picture and the gizmo agree. A drag holds the camera still (see main.cpp).
+struct GizmoUi
+{
+    bool open = true; // the Gizmo window is shown
+    GizmoMode mode = GizmoMode::Move;
+    GizmoSpace space = GizmoSpace::World;
+    GizmoTarget target; // what the gizmo acts on: set by picks and selection actions
+    // The Inspector's selection last frame. A change retargets the gizmo, so an add, move or undo
+    // that selects another layer also moves it.
+    int seenLayer = -1;
+    int seenInstance = -1;
+    // The Relight panel's selected light last frame (RelightPanelState::selectedLight).
+    int seenLight = -1;
+
+    // The cached frame for `target` (buildGizmoFrame). Costly frames (a selection or instance
+    // centroid) are kept until the target, space, pivot mode or the edit history changes, or a drag
+    // ends (buildDirty). Other frames are rebuilt each frame, so a field edit moves the gizmo at once.
+    GizmoBuild build;
+    bool buildValid = false;
+    bool buildDirty = true;
+    GizmoTarget buildTarget;
+    GizmoSpace buildSpace = GizmoSpace::World;
+    PivotMode buildPivot = PivotMode::SelectionCentroid;
+    std::size_t buildHistorySize = 0;
+    std::size_t buildHistoryCursor = 0;
+    std::uint64_t buildEvicted = 0;
+    SceneBounds snapBounds; // the scene bounds the Ctrl translate snap step comes from
+
+    GizmoSession session; // the adapter that writes the state during a drag
+    GizmoDrag drag;       // the core drag state (idle when !drag.active)
+    GizmoDelta applied;   // the last delta the session was given; the readout shows it
+    GizmoHandle hovered = GizmoHandle::None; // the handle under the mouse, found before the orbit
+    // A handle is hovered or a drag runs: the left button is the gizmo's, so the Select rectangle
+    // and the orbit wait.
+    bool claimsMouse = false;
+    bool consumeUndoKeys = false; // Ctrl+Z or Ctrl+Y ended a drag this frame; the undo is skipped
+
+    Camera camera;     // this frame's camera (the one forward() gets)
+    Camera lastCamera; // the camera of the last forward(); hit tests use it
+    bool hasLastCamera = false;
 };
 
 // UI-only state: which dialogs are open, their text buffers, the error to
@@ -159,6 +245,17 @@ struct UiState
     LayerTransform layerTransformBefore;
     int layerTransformBeforeIndex = -1;
     std::string layerTransformBeforeId;
+
+    // The Inspector's Rotation triple, and the held placement and instance drags of the mesh
+    // Inspector (see the structs above).
+    RotationHold rotationHold;
+    MeshPlacementHold meshPlacementHold;
+    MeshInstanceHold meshInstanceHold;
+    // The mesh layer that Locate... relinks, by id, while its file dialog is open.
+    std::string relocateLayerId;
+
+    // The transform gizmo (see GizmoUi).
+    GizmoUi gizmo;
 };
 
 // Records an error for the error modal and logs it.
@@ -177,5 +274,14 @@ void requestAddLayer(StudioState & state, Renderer & renderer, UiState & ui,
 // Draws everything for one frame, after the ImGui frame has begun and before
 // it is rendered.
 void drawStudioUi(StudioState & state, Renderer & renderer, UiState & ui);
+
+// The transform gizmo, called by the main loop. gizmoBeginFrame runs after the ImGui frame has begun
+// and before the orbit camera reads the mouse: it retargets, handles the gizmo keys, starts, updates
+// and ends a drag, and returns true when the gizmo claims the left mouse (a handle is hovered or a
+// drag runs), so the orbit must not take it.
+bool gizmoBeginFrame(StudioState & state, Renderer & renderer, UiState & ui);
+// Cancels an active gizmo drag: the start value is restored and no history step is pushed. A no-op
+// without a drag. Called on focus loss, a zero framebuffer, a structural change and the edit keys.
+void cancelGizmoDrag(StudioState & state, Renderer & renderer, UiState & ui);
 
 } // namespace sabercat::studio

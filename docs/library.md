@@ -18,6 +18,7 @@ toolchain.
 - [Headers](#headers)
 - [Renderer lifecycle](#renderer-lifecycle)
 - [Scenes](#scenes)
+- [Triangle meshes](#triangle-meshes)
 - [Camera and image size](#camera-and-image-size)
 - [Forward and backward](#forward-and-backward)
 - [Sort modes](#sort-modes)
@@ -48,8 +49,11 @@ toolchain.
 | `sabercat/buffer_view.h` | `BufferView`, `CanonicalGaussianBufferViews`, `RelightBufferViews`, `CanonicalGaussianGradientViews` |
 | `sabercat/gaussian_cloud.h` | `GaussianCloud`, `GaussianGradients`, `RelightPresence` |
 | `sabercat/render_config.h` | Stride and limit constants (`kMaxLights`, `kVisibilityCoefficients`, ...) |
-| `sabercat/scene_loader.h` | `loadScene()`, `detectFormat()`, `SceneFormat` |
-| `sabercat/project.h` | `Project`, `ProjectLayer`, `ProjectIO` |
+| `sabercat/scene_loader.h` | `loadScene()`, `detectFormat()`, `SceneFormat`, `probeSceneContents()`, `readMeshes()` |
+| `sabercat/mesh.h` | `MeshScene`, `MeshInstance`, `MeshRenderSettings`, `MeshFrameStats`, `MeshStageTimings`, `MeshReadOptions`, `SceneContents` |
+| `sabercat/material.h` | `Material`, `AlphaMode`, `TextureRef`, `TextureTransform` |
+| `sabercat/obj_reader.h` | `ObjReader`, `ObjFileLoader` |
+| `sabercat/project.h` | `Project`, `ProjectLayer`, `ProjectMeshLayer`, `MeshLayerPlacement`, `MeshInstanceOverride`, `ProjectIO`, `meshInstanceToLayer()`, `meshInstanceToWorld()`, `meshInstanceVisible()` |
 | `sabercat/layer_transform.h` | `LayerTransform`, `transformedCopy()`, `mergeLayers()`, `mergedLayerBounds()` |
 | `sabercat/edit_pass.h` | `EditPass`, `MergeLayer`, `MergedLayout`, `planLayerMerge()`, `SelectShape`, `SelectOp`, `SelectionQuery`, `MaskCentroid`, `SnapshotScope`, `SparseSnapshot`, `DeleteRecord`, `DuplicateRecord` |
 | `sabercat/selection_mask.h` | `SelectionMask` |
@@ -216,6 +220,151 @@ Scene state that the renderer tracks:
 | `setAntialiased(bool)` | The opacity compensation flag. Loaders set it from the file. A new `loadScene()` resets it. |
 | `setFlipUpAxis(bool)` | Folds a Y negation into the view. For Y-down authoring conventions. Does not touch the data. |
 | `setLODParams(LODParams)` | Viewer-only LOD knobs. `forward(RenderMode::Differentiable)` ignores them. |
+
+## Triangle meshes
+
+Meshes are a second scene beside the splats. They are drawn in the same frame,
+occlude the splats and blend with them. Section 19 of
+[architecture.md](architecture.md) describes the frame. The mesh calls need a
+device on which `Renderer::meshesSupported()` is true: the submit queue's family
+has graphics, and `dynamicRendering` and `fragmentStoresAndAtomics` are enabled.
+A Sabercat-created device gets them when the GPU has them. A borrowed device must
+declare `DeviceRequirements::Options::meshes` (see
+[Borrowed device requirements](#borrowed-device-requirements)). The other calls,
+and frames without visible meshes, work without it.
+
+### Loading and instances
+
+```cpp
+sabercat::MeshLoadResult added = renderer.loadMeshes("scene.glb"); // .obj, .gltf or .glb
+renderer.setMeshInstanceTransform(added.firstInstance, transform);  // glm::mat4
+renderer.setMeshInstanceVisible(added.firstInstance + 1, false);
+
+sabercat::MeshScene scene = *sabercat::ObjReader::read("table.obj");
+renderer.addMeshes(scene);     // appends; indices and material ids are rebased
+renderer.clearMeshes();        // removes every mesh and instance, keeps the splats
+```
+
+- `loadMeshes(path)` chooses the reader by extension, case-insensitively. Any
+  other extension throws `std::runtime_error`. Each call appends to the mesh scene.
+  `clearScene()` does not touch the meshes.
+- `MeshLoadResult` gives the range of instances the call added.
+- `addMeshes(const MeshScene &)` appends a host scene that a reader or the
+  application built.
+- `meshInstanceCount()`, `setMeshInstanceTransform()` and `setMeshInstanceVisible()`
+  work on instance indices. `MeshInstance` holds the object-to-world matrix, a
+  mesh index and the flags (`kMeshInstanceVisible`). The winding flip for a
+  mirroring transform is derived from the matrix.
+- `meshGeneration()` changes whenever the instances, transforms or visibility
+  change. `meshBounds()` returns the bounds of the visible instances in the form
+  of `SceneBounds`. `sceneBounds()` still covers the splats only.
+- `hasVisibleTransparentMeshes()` is true when a visible BLEND primitive exists.
+  `lastMeshLoadWarnings()` returns the reader warnings of the last load, which are
+  also logged. `clearMeshes()` empties that list.
+
+### Readers
+
+| Call | Result |
+|---|---|
+| `ObjReader::read(path, options)` | `std::shared_ptr<MeshScene>` from an OBJ file and its MTL files |
+| `ObjReader::readFromMemory(text, loader, options)` | The same, from OBJ text. `loader` supplies the MTL files and textures by name |
+| `GltfReader::readMeshes(path, options)` | Triangle primitives of a `.gltf` or `.glb`, with node instancing |
+| `GltfReader::probeContents(path)` | `SceneContents` from the JSON alone, with no buffers read |
+| `probeSceneContents(path)` | `SceneContents{splats, meshes}` for any supported file, with no `Device` |
+| `readMeshes(path, options)` | `std::shared_ptr<MeshScene>` for a `.obj`, `.gltf` or `.glb`, chosen by extension, with no `Device`. See [Mesh layers](#mesh-layers). |
+
+`MeshScene` holds `vertices`, `indices`, `meshes`, `primitives`, `instances`,
+`materials`, `textures`, `samplers` and `warnings`. It is host data with no GPU
+state. Missing or rejected textures and MTL files are warnings. Structural errors
+and limit violations throw, and the message names the file.
+
+`MeshReadOptions` sets the limits, each checked before the allocation it guards:
+
+| Field | Default |
+|---|---|
+| `maxFileBytes` | 4 GiB |
+| `maxVertices`, `maxTriangles` | 2^28 |
+| `maxTexturePixels` | 2^26 |
+| `maxTotalTextureBytes` | 2 GiB |
+| `maxMaterials`, `maxTextures` | 65535, 4096 |
+| `maxTextureDimension` | 16384 |
+| `maxPolygonVertices` | 1024 |
+| `maxNodeDepth` | 256 |
+| `allowPathsOutsideSceneFolder` | false |
+
+MTL files, textures and glTF images must stay inside the scene folder unless
+`allowPathsOutsideSceneFolder` is set. glTF buffers may leave it, with a warning.
+See [formats.md](formats.md#asset-paths).
+
+`Renderer::loadScene()` loads splats only. An `.obj` given to it throws, and the
+message names `loadMeshes`. A glTF file that holds both is read by both calls:
+`loadScene()` takes the splats and `loadMeshes()` takes the triangles.
+
+### Materials
+
+`Material` is the glTF core PBR subset: `baseColorFactor`, `emissiveFactor`,
+`metallicFactor`, `roughnessFactor`, `alphaCutoff`, `alphaMode`, `doubleSided`,
+a `baseColorTexture` (`TextureRef`, an index into `MeshScene::textures`, or -1)
+and its `baseColorTransform`. `AlphaMode` is `Opaque`, `Mask` or `Blend`. A
+`MeshTexture` is 8-bit RGBA, sRGB-encoded with straight alpha, and refers to a
+`MeshSampler` for its wrap and filter state.
+
+### Render settings, statistics and timings
+
+```cpp
+sabercat::MeshRenderSettings mesh = renderer.meshRenderSettings();
+mesh.msaaSamples = 4;
+mesh.transparencyMode = sabercat::MeshTransparencyMode::SortedLists;
+renderer.setMeshRenderSettings(mesh);   // throws std::invalid_argument naming the field
+```
+
+`MeshRenderSettings` is 32 B, and `validateMeshRenderSettings(settings, maxMsaaSamples)`
+checks it. The defaults:
+
+| Field | Default | Meaning |
+|---|---|---|
+| `nearDepth` | 0.01 | Near plane for triangles, in (0, 0.2] |
+| `occlusionDepthBias` | 0 | A splat is in front of a triangle only when it is this much closer |
+| `meshShadowBias` | 1e-4 | Shadow ray offset relative to view depth, in [0, 0.1] |
+| `shadingRateThreshold` | 0.05 | `tau` of the Adaptive rate, in (0, 1] |
+| `msaaSamples` | 1 | 1, 2, 4 or 8, and at most the device limit |
+| `shadingRate` | Off | `Adaptive` enables the variable rate pass, which is opt-in; see [architecture.md](architecture.md#19-hybrid-rendering) |
+| `maxTransparentFragments` | 2^23 | Fragment capacity for the sorted lists |
+| `transparencyMode` | `SortedLists` | `WeightedOIT` is the approximate opt-in mode for unlit BLEND |
+
+`meshFrameStats()` returns `MeshFrameStats` for the last frame with meshes: visible
+instances, draw counts, fragments and dropped fragments, MSAA samples,
+`shadingRateActive`, coarse rate texels, `texturedShadowAlpha`, regrow
+submissions, `effectiveTransparencyMode`, and the OIT overflow and rejection counts.
+Every field is a `uint32_t`.
+
+`lastMeshStageTimings()` returns `MeshStageTimings` for the last mesh frame. It
+needs `setStageTimingEnabled(true)`, which also times the splat stages. Each
+field is in milliseconds, and NaN when its stage did not run in that frame. The
+fields are `opaque`, `resolve`, `transparent`, `fragmentBinning`, `rateImage`,
+`colorPass`, `composite`, `oitAccumulate`, `oitComposite` and `total`. `valid` is
+false when timing is off, or after a regrow re-ran a stage. `fragmentBinning` is
+always NaN in 1.2, because the fragment binning runs inside the splat chain.
+
+### Sort modes, lighting and frames with meshes
+
+- With a visible BLEND primitive, PixelWindow and Hybrid throw. Use Default,
+  Stable, TileRayDepth or Stochastic. `sortModeCompatibleWithMeshes()` tests the
+  combination. Opaque and MASK meshes work in every sort mode.
+- Lit frames with meshes work with `ShadowMode::None`, `PCSS`, `RayTraced`,
+  `BakedSH` and `External`. A `Differentiable` forward with lighting on and meshes
+  throws. The visibility debug views are refused for lit meshes.
+- `forward()` renders the Gaussians and the visible meshes together. A frame with
+  visible meshes and no splats renders too, and it supports `DebugView::Final`
+  only. Frames with meshes are forward-only: `backward()` throws.
+- `readDepth()` is written for frames with splats, not for mesh-only frames.
+
+### Verification readbacks
+
+`readMeshLayer()`, `readLitMeshLayer()`, `readOitLayer()` and
+`readTransparentFragments()` read the intermediate layers of the last mesh frame.
+They are for tests and cost a synchronous copy. `forwardPassForVerification()`
+and `setTransparentFragmentCapacityForTest()` are test hooks.
 
 ## Camera and image size
 
@@ -665,6 +814,8 @@ bounding radius. A borrowed scene has no bounds, so set `rayLength` there.
 | `.ksplat` | `KsplatReader::read(device, path)` |
 | `.sog` bundle or `meta.json` | `SogReader::read(device, path)` |
 | `.gltf`, `.glb` (`KHR_gaussian_splatting`) | `GltfReader::read(device, path)` |
+| `.gltf`, `.glb` (triangle meshes) | `GltfReader::readMeshes(path)`, then `Renderer::loadMeshes()` |
+| `.obj` (with its MTL file, triangle meshes) | `ObjReader::read(path)`, or `Renderer::loadMeshes()` |
 | cloud-v1 directory or `manifest.json` | `CloudV1Reader::read(device, path)` |
 
 `detectFormat(path)` returns the `SceneFormat` that `loadScene()` would use.
@@ -704,7 +855,8 @@ call throws on a non-finite value. The rules are in
 ## Projects
 
 A `.sabercat` project holds layers, a placement for each layer, and
-application state.
+application state. A layer is a splat layer, which holds a Gaussian cloud, or a
+mesh layer, which refers to a triangle mesh file.
 
 ```cpp
 sabercat::Project project;
@@ -724,21 +876,58 @@ sabercat::Project loaded = sabercat::ProjectIO::load(renderer.sabercatDevice(), 
 |---|---|
 | `Project::layers` | The layers, in order |
 | `Project::appStateJson` | Application state, stored verbatim under `app` in `project.json`. Must parse as a JSON object. `"{}"` when the application has none. |
-| `Project::savedWithVersion` | Filled in by `load()`. Ignored by `save()`. |
-| `ProjectLayer` | `cloud`, `id`, `name`, `transform`, `visible`, `locked` |
+| `Project::savedWithVersion` | Filled in by `load()`: the Sabercat version that saved the file. Ignored by `save()`. |
+| `Project::loadedFormatVersion` | Filled in by `load()`: the `formatVersion` the file held, 1 when the key is absent. Ignored by `save()`, which always writes version 2. |
+| `ProjectLayer` | `cloud`, `mesh`, `id`, `name`, `transform`, `visible`, `locked`. `isMesh()` is true for a mesh layer. `transform` applies to splat layers only. |
+
+`ProjectLayer` gained the `mesh` member in 1.2.0. Positional aggregate
+initialization of a `ProjectLayer` breaks, because the new member sits between
+`cloud` and `id`. Designated initialization and member assignment still work.
+
+### Mesh layers
+
+| Type | Meaning |
+|---|---|
+| `ProjectMeshLayer` | The mesh part of a mesh layer. `scene` is the triangles read from the source (`std::shared_ptr<const MeshScene>`, null when the source is unavailable). `sourcePath` is the absolute path, `storedPath` the path as the file held it, `problem` the reason `scene` is null, `warnings` the reader's warnings and the size or instance-count changes on load, `overrides` the per-instance edits sorted by instance, `sourceBytes` and `instanceCount` the file's size and instance count when last read or saved, and `placement` the layer's placement. |
+| `MeshLayerPlacement` | Translation, a unit rotation and a scale per axis, each above 0. `matrix()` returns T * R * S, computed in double and rounded to float once. `isIdentity()` is exact. |
+| `MeshInstanceOverride` | A per-instance edit: `instance` (the index in the source's `MeshScene::instances`), `objectToLayer` (used when `flags` has `kMeshOverrideTransform`), and `flags` (`kMeshOverrideTransform`, `kMeshOverrideHidden`). |
+
+Helpers, all in `sabercat/project.h`:
+
+- `meshInstanceToLayer(layer, instance)` returns the override's matrix when it sets
+  `kMeshOverrideTransform`, and otherwise the source's matrix for that instance.
+  It throws `std::out_of_range` when the layer has no scene or the instance is not
+  one of its instances.
+- `meshInstanceToWorld(layer, instance)` returns `placement.matrix()` times
+  `meshInstanceToLayer()`, multiplied in double and rounded to float once.
+- `meshInstanceVisible(layer, instance)` is true when the layer is a visible mesh
+  layer, the instance is not hidden by an override, and the source marks the
+  instance visible. It is false for a splat layer.
+
+`readMeshes(path, options)` in `sabercat/scene_loader.h` reads the triangles of a
+`.obj`, `.gltf` or `.glb` file, and returns a host `MeshScene`. It chooses the reader
+by extension, and throws `std::runtime_error` for any other extension. It is the
+read that `Renderer::loadMeshes()` performs, and it needs no `Device`. The project
+loader uses it to read the source of each mesh layer.
+
+The file layout is in [formats.md](formats.md#project-file).
+
+### Saving and loading
 
 `ProjectIO::save()` writes to a temporary file and renames it over the target.
-A failed save leaves the old file in place. It throws `std::runtime_error`
-for a null cloud, a bad or duplicate layer id, host arrays with the wrong
-size, a non-unit rotation, a scale of 0 or less, or application state that is
-not a JSON object.
+A failed save leaves the old file in place. It always writes `formatVersion` 2.
+It throws `std::runtime_error` for a null splat cloud, a layer that has both a
+cloud and a mesh, a bad or duplicate layer id, host arrays with the wrong size, a
+non-unit rotation, a scale of 0 or less, a mesh layer with a bad placement or
+overrides, or application state that is not a JSON object.
 
-`ProjectIO::load()` returns clouds with host data only. The round trip is
-bit-exact for every host stream, the SH degree, the antialiased flag, the
-transform, flags, ids and names. It throws `std::runtime_error` for a corrupt
-archive, an unknown format, or a newer format version.
-
-The file layout is in [formats.md](formats.md).
+`ProjectIO::load()` reads `formatVersion` 1 and 2. It returns clouds with host data
+only. The round trip is bit-exact for every host stream, the SH degree, the
+antialiased flag, the transform, the placement, the instance overrides, flags, ids
+and names. It throws `std::runtime_error` for a corrupt archive, an unknown format,
+a newer format version, or an invalid splat layer. A mesh layer whose source is
+missing, unsafe or unreadable still loads: its `scene` is null, and `problem` says
+why.
 
 ## Layer transforms
 

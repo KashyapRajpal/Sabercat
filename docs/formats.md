@@ -22,6 +22,8 @@ Use it to check what a file must contain, what a loader does to it, and what a w
 | `.ksplat` | read | extension | [.ksplat](#ksplat) |
 | `.sog` or `meta.json` | read | extension or file name | [.sog](#sog) |
 | `.gltf`, `.glb` (`KHR_gaussian_splatting`) | read, write (`.glb`) | extension and binary magic | [glTF](#gltf-export) |
+| `.gltf`, `.glb` (triangle meshes) | read | extension and JSON or GLB magic | [glTF triangle meshes](#gltf-triangle-meshes) |
+| `.obj` with its `.mtl` (triangle meshes) | read | extension | [OBJ](#obj) |
 | cloud-v1 directory | read, write | `manifest.json` schema | [cloud-v1](#cloud-v1) |
 | relight sidecar | read, write | `manifest.json` schema | [Relight sidecar](#relight-sidecar) |
 | `.sabercat` project | read, write | `project.json` format | [Project file](#project-file) |
@@ -181,6 +183,100 @@ Reads `.gltf` and `.glb` files that use the ratified `KHR_gaussian_splatting` ex
 
 For files from a draft of the spec that omit `kernel` and `colorSpace`, the reader uses `ellipse` and `srgb_rec709_display` and logs a warning. The defaults apply to SPZ-compressed primitives only.
 
+### OBJ
+
+Reads Wavefront `.obj` files with their `.mtl` file. An OBJ file holds meshes
+only. `loadScene()` refuses it, and `Renderer::loadMeshes()` or `ObjReader` reads
+it. The reader is host-only and fills a `MeshScene` (see [library.md](library.md#triangle-meshes)).
+
+Coordinates are taken as stored: right-handed, +Y up, counter-clockwise front
+faces, as in glTF. A Z-up file needs an instance transform. Faces may have three
+or more corners, up to `maxPolygonVertices` (1024). Negative indices are relative
+to the current end of the list. Faces may use `v`, `v/vt`, `v/vt/vn` or `v//vn`.
+
+Statements:
+
+- Read: `v`, `vt`, `vn`, `f`, `o`, `g`, `s`, `usemtl` and `mtllib`.
+- `v` with a `w` other than 1 is read with a warning, and `w` is ignored.
+  Vertex colors (`v x y z r g b`) are read as positions, with a warning.
+- Ignored with a warning: `l`, `p`, `vp`, and the curve and surface statements
+  (`cstype`, `curv`, `curv2`, `surf`, `parm`, `trim`, `hole`, `end`, `mg`, `bevel`,
+  `lod`, `shadow_obj` and `trace_obj`). Any other unknown keyword is ignored with
+  a warning. Each keyword warns once.
+
+MTL files:
+
+- Read: `newmtl`, `Kd` (base color), `Ke` (emissive), `d` and `Tr` (alpha, where
+  `Tr` is `1 - d`), `map_Kd` (base color texture), `map_d` (alpha texture),
+  `Pm` (metallic), `Pr` (roughness) and `Ns` (shininess). When `Pr` is missing, the
+  roughness is `sqrt(2 / (Ns + 2))`.
+- With both `map_Kd` and `map_d`, the luminance of `map_d` (Rec. 601) multiplies
+  the alpha of the base color texture.
+- Ignored, reported once per file: `Ka`, `Ks`, `illum`, `map_Ks` and the other
+  keys. Texture options such as `-clamp` and `-s` are skipped with a warning, and
+  their effect is not applied.
+- An MTL file over 64 MiB is skipped with a warning. A missing MTL file or texture
+  is a warning, and the material uses the defaults.
+
+Names of MTL files and textures are resolved under the asset path rules below.
+
+### glTF triangle meshes
+
+The same `.gltf` and `.glb` files that hold splats can hold triangles. The
+triangle reader reads every mesh primitive that is not a splat, and it
+instances nodes as the splat reader does. A mesh shared by many nodes is stored
+once. A primitive with `KHR_gaussian_splatting` is a splat and is skipped here.
+
+- **Modes.** `TRIANGLES`, `TRIANGLE_STRIP` and `TRIANGLE_FAN` are read, the last
+  two converted to lists. Other modes are skipped, with one warning per mode.
+- **Accessors.** `POSITION` is float, or an integer type with
+  `KHR_mesh_quantization`. `NORMAL` is float, or a normalized byte or short.
+  `TEXCOORD_0` is float, or a normalized unsigned byte or short. Indices are
+  unsigned byte, short or int. Sparse accessors are read.
+- **Normals.** A primitive without `NORMAL` is shaded flat, and its vertices are
+  expanded so that each triangle has its own.
+- **Node transforms.** Matrices and TRS are read. A mirroring transform flips the
+  winding of its instance.
+- **Materials.** The core PBR subset: `baseColorFactor`, `baseColorTexture`
+  (`TEXCOORD_0` only, and `TEXCOORD_1` falls back to the factor with a warning),
+  `metallicFactor`, `roughnessFactor`, `emissiveFactor`, `alphaMode`,
+  `alphaCutoff` (default 0.5) and `doubleSided`.
+- **Extensions read.** `KHR_materials_emissive_strength` (multiplies the emissive
+  factor), `KHR_texture_transform` (on the base color texture only) and
+  `EXT_texture_webp` (base color textures in WebP). `KHR_mesh_quantization` is read
+  when the file requires it. A file that requires an extension the reader does not
+  honor is rejected.
+- **Ignored with a warning, once per slot or extension.** The normal, occlusion,
+  metallic-roughness and emissive textures, and `KHR_materials_transmission`. A
+  file that requires transmission is rejected.
+- **Textures.** PNG or JPEG are decoded by content (magic bytes), and WebP is
+  decoded through `EXT_texture_webp`. Textures over `maxTextureDimension` or
+  `maxTexturePixels`, and images that do not decode, fall back to the material
+  factor with a warning. Sampler wrap and filter modes are read.
+- **Buffers and images.** Data URIs and local files are read. Remote URIs are
+  rejected. A local reference follows the asset path rules below.
+- **Limits.** Files over 4 GiB and node hierarchies deeper than 256 levels are
+  rejected, as for splat glTF files.
+
+### Asset paths
+
+These rules apply to MTL files, OBJ and glTF textures, glTF images and glTF
+external buffers. They are checked before a file is opened.
+
+- Always rejected: absolute and rooted paths, drive letters, UNC and device or
+  namespace prefixes, a `:` anywhere in the name (drive letters and alternate data
+  streams), URL schemes, empty names and components, NUL bytes, and reserved device
+  names (CON, PRN, AUX, NUL, COM1 to COM9, LPT1 to LPT9) in any component.
+- Paths in glTF URIs are percent-decoded (RFC 3986) before the check. OBJ names are
+  not decoded.
+- MTL files, textures and glTF images must stay inside the scene folder. A
+  reference that leaves it, lexically or through a symbolic link or junction, is
+  rejected, unless `MeshReadOptions::allowPathsOutsideSceneFolder` is set. A
+  rejected MTL file or texture is a warning.
+- glTF external buffers follow the same name rules, and a rejected name is an error
+  that names the file. A `..` that leaves the scene folder is read anyway, with a
+  warning. This rule also applies to splat glTF files.
+
 ### cloud-v1 directory
 
 A cloud-v1 directory is also an input. See [cloud-v1](#cloud-v1).
@@ -322,15 +418,17 @@ When a stream is absent, the lighting pass uses a default:
 
 ## Project file
 
-A `.sabercat` file is a zip archive. It holds one project: its layers, their transforms, and the application's state.
+A `.sabercat` file is a zip archive. It holds one project: its layers, their placement, and the application's state. A layer is either a splat layer, which holds a Gaussian cloud inside the archive, or a mesh layer, which refers to a triangle mesh file by path.
 
 ### Archive contents
 
 ```
 project.json                 format, version, layers, application state
-layers/<id>/                 the layer's cloud-v1 directory, as files
-layers/<id>/relight/         the layer's relight sidecar, if the cloud has relight data
+layers/<id>/                 a splat layer's cloud-v1 directory, as files
+layers/<id>/relight/         the splat layer's relight sidecar, if the cloud has relight data
 ```
+
+A mesh layer has no entries in the archive. Its record in `project.json` names its source file.
 
 The archive uses stored (uncompressed) entries. The reader also accepts deflated entries.
 
@@ -343,8 +441,8 @@ Entries the format does not name are skipped with a warning. This lets a newer w
 ```json
 {
   "format": "sabercat.project",
-  "formatVersion": 1,
-  "savedWith": { "sabercat": "1.0.0" },
+  "formatVersion": 2,
+  "savedWith": { "sabercat": "1.2.0" },
   "layers": [
     {
       "id": "L1",
@@ -357,6 +455,28 @@ Entries the format does not name are skipped with a warning. This lets a newer w
         "rotation": [0.0, 0.0, 0.0, 1.0],
         "scale": 1.0
       }
+    },
+    {
+      "id": "M1",
+      "kind": "mesh",
+      "name": "chair",
+      "visible": true,
+      "locked": false,
+      "placement": {
+        "translation": [0.5, 0.0, 0.0],
+        "rotation": [0.0, 0.0, 0.0, 1.0],
+        "scale": [1.0, 2.0, 1.0]
+      },
+      "source": {
+        "type": "file",
+        "path": "../assets/chair.glb",
+        "bytes": 1234567,
+        "instanceCount": 3
+      },
+      "instances": [
+        { "index": 1, "objectToLayer": [1,0,0,0, 0,1,0,0, 0,0,1,0, 0.2,0,0,1] },
+        { "index": 2, "hidden": true }
+      ]
     }
   ],
   "app": { }
@@ -366,7 +486,7 @@ Entries the format does not name are skipped with a warning. This lets a newer w
 | Key | Meaning |
 | --- | --- |
 | `format` | `sabercat.project`, required |
-| `formatVersion` | `1`, required. A value above 1 is refused. |
+| `formatVersion` | `2` in every file that Sabercat 1.2.0 writes. An absent key means version 1. Versions 1 and 2 are read. A value of 3 or higher is refused, as is a value below 1 or one that is not an integer. |
 | `savedWith.sabercat` | the Sabercat version that wrote the file |
 | `layers` | array of layer objects, in draw order |
 | `app` | the application's state, a JSON object. Sabercat stores it but does not read it. |
@@ -375,20 +495,76 @@ Each layer object has these keys:
 
 | Key | Meaning |
 | --- | --- |
-| `id` | unique, 1 to 64 characters of `A-Z a-z 0-9 _ -`. It names the folder `layers/<id>/`. |
+| `kind` | `mesh` for a mesh layer. `splats`, or no key, for a splat layer. A version 1 file cannot have it. Any other value refuses the project. |
+| `id` | unique, 1 to 64 characters of `A-Z a-z 0-9 _ -`. For a splat layer it names the folder `layers/<id>/`. |
 | `name` | display name, any UTF-8 text |
 | `visible`, `locked` | flags |
-| `antialiased` | the cloud's antialiasing flag, which cloud-v1 does not store |
+| `antialiased` | splat layers only: the cloud's antialiasing flag, which cloud-v1 does not store |
+| `transform` | splat layers only: `translation`, `rotation` and `scale` as below |
+| `placement` | mesh layers only: the layer's placement, as below |
+| `source` | mesh layers only: the source file, as below |
+| `instances` | mesh layers only, optional: per-instance edits, as below |
+
+For a splat layer, `transform` has:
+
+| Key | Meaning |
+| --- | --- |
 | `transform.translation` | `[x, y, z]` |
 | `transform.rotation` | quaternion `[x, y, z, w]`, unit length within 1e-4 |
 | `transform.scale` | uniform scale, greater than 0 |
 
+### Mesh layers
+
+A mesh layer's record has `kind` set to `mesh`, a `placement`, a `source` and optional `instances`. It has no `antialiased` or `transform` key, and no archive entries.
+
+`placement` is the layer's placement, the product T * R * S:
+
+| Key | Meaning |
+| --- | --- |
+| `translation` | `[x, y, z]` |
+| `rotation` | quaternion `[x, y, z, w]`, unit length within 1e-4 |
+| `scale` | `[x, y, z]`, each finite and greater than 0. The scale is per axis. |
+
+`source` describes the file the layer's triangles come from:
+
+| Key | Meaning |
+| --- | --- |
+| `type` | `file`. Any other type keeps the record unchanged, and the layer is unavailable with the message *source type '<type>' needs a newer Sabercat*. |
+| `path` | the file's path, with `/` separators. It is relative to the folder that holds the `.sabercat` file, or absolute when no relative path exists (for example, a file on another drive). |
+| `bytes` | the file's size when it was last read or saved. A different size on load adds a warning. The layer still loads. |
+| `instanceCount` | the number of instances in the file when it was last read or saved. A different count on load adds a warning. The layer still loads. |
+
+On load, a relative `path` is resolved against the folder of the `.sabercat` file. These paths are refused, and the layer is unavailable with the message *unsafe path (<reason>)*:
+
+- UNC and device paths: `\\server\share`, `//server/share`, `\\?\` and `\\.\`.
+- Rooted paths with no drive: `\folder`.
+- Drive-relative paths: `C:folder`.
+- URL schemes, such as `file://` or `http://`.
+- NTFS alternate data streams: `name:stream`.
+- An empty path.
+
+Relative paths, including those with `..`, and absolute local paths on a drive are read. A project may come from anywhere, and opening a UNC path from an untrusted file can send Windows credentials to a remote server, so those paths are refused.
+
+A source that is missing or unreadable leaves the layer unavailable with the message *file not found: <path>*, or the reader's message. The project still loads, and the layer is not drawn until its source is found.
+
+`instances` is an array of per-instance edits, sorted by `index`, with no repeated index. Each entry has:
+
+| Key | Meaning |
+| --- | --- |
+| `index` | the instance's position in the file's instance list, a non-negative integer |
+| `objectToLayer` | optional. Sixteen numbers in column-major order, all finite. They replace the file's matrix for that instance. |
+| `hidden` | optional. `true` hides the instance. |
+
+An entry with neither `objectToLayer` nor `hidden` is not written.
+
 ### Saving and loading
 
-- `ProjectIO::save` builds and checks the whole project in memory first. An invalid project throws before any file is written.
+- `ProjectIO::save` builds and checks the whole project in memory first. An invalid project throws before any file is written. For a mesh layer this includes the placement (finite, a unit rotation, a scale above 0 on each axis) and the instance edits.
+- `save` always writes `"formatVersion": 2`, including for a project with splat layers only.
 - The file is written to `<path>.tmp` and then renamed over `<path>`. A failed save leaves an existing file unchanged.
-- `ProjectIO::load` returns the clouds as host data. It does not upload them.
-- A round trip is bit exact for every host stream, the SH degree, the antialiasing flag, the transform, flags, ids and names.
+- `ProjectIO::load` returns the clouds as host data. It does not upload them. It reads each mesh layer's source file with the mesh reader, and keeps the reader's warnings on the layer.
+- A file with no `formatVersion` key loads as version 1. Its splat layers load as they did in 1.1, and `Project::loadedFormatVersion` reports 1. Saving it again writes version 2. Its splat layer records are unchanged, so only `formatVersion` and `savedWith` differ.
+- A round trip is bit exact for every host stream, the SH degree, the antialiasing flag, the transform, the placement, the instance edits, flags, ids and names.
 
 ---
 
@@ -525,3 +701,6 @@ Each value is quantized to a fixed width. The table gives the range the writer a
 - SOG `meta.json` version 1 and streamed SOG (`lod-meta.json`) are not supported.
 - glTF compression extensions other than `KHR_gaussian_splatting_compression_spz_2` are not supported.
 - The glTF export has no relight data, and the cloud-v1 format has no antialiasing flag. The project file stores that flag.
+- Triangle meshes have no writer. Studio adds them as mesh layers that refer to the source file (see [Mesh layers](#mesh-layers) above).
+- Mesh materials read only the base color texture. Other textures are ignored with a warning, and the material model beyond the glTF core subset is not read.
+- OBJ curves, surfaces, points and lines are ignored with a warning.

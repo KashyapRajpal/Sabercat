@@ -98,6 +98,12 @@ struct TransformPreview
     // ends). It lets cancelTransformPreview(state) restore the layer without a renderer
     // argument, which saveProject() and the exporters need.
     Renderer * renderer = nullptr;
+    // The selection centroid in world space, the pivot of PivotMode::SelectionCentroid, frozen
+    // when the preview starts (previewTransform). This struct owns the cache: it is cleared with
+    // the preview (commit, cancel), and selectionCentroidWorld() reads it while a preview is
+    // applied. centroidCached is false for a preview the gizmo started, whose pivot it passes in.
+    bool centroidCached = false;
+    glm::dvec3 centroidWorld{0.0};
 };
 
 // The Studio's edit state, a value member of StudioState. Default-constructible with
@@ -157,7 +163,8 @@ class ReplayGuard
 ProjectLayer * editableLayer(StudioState & state);
 
 // Why editableLayer() is nullptr, as text for the UI: "No layer selected",
-// "The layer has no Gaussians", "The layer is locked" or "The layer is hidden".
+// "Selection tools work on splat layers" (a mesh layer), "The layer has no Gaussians",
+// "The layer is locked" or "The layer is hidden".
 // Empty when the active layer is editable.
 const char * whyNotEditable(const StudioState & state);
 
@@ -247,6 +254,24 @@ void cancelTransformPreview(StudioState & state);
 // Applies the transform (through the preview, starting or updating it as
 // previewTransform() does) and pushes one TransformCommand. Sets dirty.
 void commitTransform(StudioState & state, Renderer & renderer, const TransformParams & params);
+
+// The selection centroid of the active layer in world space: the pivot of
+// PivotMode::SelectionCentroid. While a preview is applied on the active layer it is the value
+// frozen when the preview started (TransformPreview::centroidWorld); otherwise it is read from the
+// layer's current data. Throws std::runtime_error when the active layer is not editable, nothing
+// is selected, or a preview is applied with no frozen centroid.
+glm::dvec3 selectionCentroidWorld(const StudioState & state, Renderer & renderer);
+
+// The world edit of previewTransform() with its rotation given directly:
+// x' = scale * R * (x - pivot) + pivot + translation, with R a proper rotation as
+// worldEditAboutPivot() takes it. The pivot is the caller's. Throws std::invalid_argument for a
+// scale that is not positive and finite, or a non-finite rotation, translation or pivot;
+// std::runtime_error as previewTransform() does.
+void previewWorldEdit(StudioState & state, Renderer & renderer, const glm::dmat3 & rotation, double scale,
+                      const glm::dvec3 & translation, const glm::dvec3 & pivot);
+// previewWorldEdit(), then one TransformCommand, as commitTransform() does. Sets dirty.
+void commitWorldEdit(StudioState & state, Renderer & renderer, const glm::dmat3 & rotation, double scale,
+                     const glm::dvec3 & translation, const glm::dvec3 & pivot);
 
 // --- Delete and duplicate (active layer, one command each) ------------------
 

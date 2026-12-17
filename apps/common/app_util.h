@@ -5,6 +5,8 @@
 // shown in the UI, and the result check for Dear ImGui's Vulkan backend.
 #pragma once
 
+#include "debug_gate.h"
+
 #include "sabercat/renderer.h"
 
 #include <array>
@@ -63,5 +65,20 @@ void checkVkResult(VkResult result);
 // `--no-validation`. A requested layer that is not installed is a warning and
 // the app runs without it; the caller passes the result on as enableValidation.
 bool resolveValidation(bool validationFlag, bool noValidationFlag);
+
+// The bounds of two scenes together, as one focus sphere for framing (OrbitCamera::frame
+// reads focusCenter and focusRadius). Invalid when neither has bounds.
+SceneBounds unionBounds(const SceneBounds & a, const SceneBounds & b);
+
+// The MSAA count used until the user picks one: 4x unlit, 2x with lighting, limited by the device.
+uint32_t defaultMsaaSamples(bool lighting, uint32_t maxSamples);
+
+// Whether the renderer can present a debug view for the next frame. With visible triangle meshes
+// some views do not exist (renderDebugView and present() throw for them), so the Viewer shows Final
+// for those frames instead.
+bool debugViewAvailable(const Renderer & renderer, DebugView view, bool visibleMeshes);
+
+// The frame facts the debug gate reads (debug_gate.h), for the next frame of `renderer`.
+DebugFrameFacts debugFrameFacts(const Renderer & renderer, bool visibleMeshes);
 
 } // namespace sabercat::app

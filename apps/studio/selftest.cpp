@@ -5,6 +5,9 @@
 
 #include "borrowed_vulkan_host.h"
 #include "shader_dir.h"
+#include "selftest_mesh.h"
+#include "project_scene.h"
+#include "studio_edits.h"
 #include "studio_state.h"
 
 #include "sabercat/device.h"
@@ -28,8 +31,10 @@
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <limits>
+#include <optional>
 #include <random>
 #include <sstream>
 #include <stdexcept>
@@ -1435,12 +1440,405 @@ void runEditChecks(Renderer & renderer, const std::string & outDir)
     saved.edit.reset();
 }
 
+// A little-endian 32-bit word, appended to a binary string.
+void appendU32(std::string & out, uint32_t value)
+{
+    for (int shift = 0; shift < 32; shift += 8)
+    {
+        out.push_back(static_cast<char>((value >> shift) & 0xffu));
+    }
+}
+
+// A binary glTF of one triangle and no splats: a mesh-only file for the refusal check.
+void writeTriangleGlb(const std::string & path)
+{
+    const std::string json =
+        R"({"asset":{"version":"2.0"},"scene":0,"scenes":[{"nodes":[0]}],"nodes":[{"mesh":0}],)"
+        R"("meshes":[{"primitives":[{"attributes":{"POSITION":0},"indices":1}]}],)"
+        R"("accessors":[{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3","min":[0,0,0],"max":[1,1,0]},)"
+        R"({"bufferView":1,"componentType":5123,"count":3,"type":"SCALAR"}],)"
+        R"("bufferViews":[{"buffer":0,"byteOffset":0,"byteLength":36},{"buffer":0,"byteOffset":36,"byteLength":6}],)"
+        R"("buffers":[{"byteLength":42}]})";
+    std::string bin;
+    const float corners[9] = {0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f};
+    for (const float value : corners)
+    {
+        uint32_t bits = 0;
+        std::memcpy(&bits, &value, sizeof(bits));
+        appendU32(bin, bits);
+    }
+    bin += std::string("\0\0\1\0\2\0", 6); // indices 0, 1, 2 as uint16
+    std::string jsonChunk = json;
+    while (jsonChunk.size() % 4 != 0)
+    {
+        jsonChunk.push_back(' ');
+    }
+    while (bin.size() % 4 != 0)
+    {
+        bin.push_back('\0');
+    }
+    std::string file = "glTF";
+    appendU32(file, 2);
+    appendU32(file, static_cast<uint32_t>(12 + 8 + jsonChunk.size() + 8 + bin.size()));
+    appendU32(file, static_cast<uint32_t>(jsonChunk.size()));
+    appendU32(file, 0x4E4F534Au); // "JSON"
+    file += jsonChunk;
+    appendU32(file, static_cast<uint32_t>(bin.size()));
+    appendU32(file, 0x004E4942u); // "BIN\0"
+    file += bin;
+    std::ofstream out(fs::u8path(path), std::ios::binary);
+    out.write(file.data(), static_cast<std::streamsize>(file.size()));
+    require(out.good(), "could not write " + path);
+}
+
+// The main checkout's mixed glTF (splats and triangles) when it is present, else empty.
+std::string mixedGlbPath()
+{
+    const std::string shaderDir = resolveShaderDir();
+    const std::vector<fs::path> candidates = {
+        fs::path("assets/gltf/khr-test-scenes/MeshInSplats.glb"),
+        fs::path(shaderDir).parent_path() / "assets/gltf/khr-test-scenes/MeshInSplats.glb",
+    };
+    std::error_code ec;
+    for (const fs::path & candidate : candidates)
+    {
+        if (fs::is_regular_file(candidate, ec))
+        {
+            return candidate.string();
+        }
+    }
+    return std::string();
+}
+
+// The renderer's mesh state, brought up to date as main.cpp does before each frame: the meshes
+// when the layer list changed (rebuilt in list order), then the placements of the layers that moved.
+void rebuildMeshes(StudioState & state, Renderer & renderer)
+{
+    if (state.meshesDirty)
+    {
+        app::applyMeshLayers(renderer, state.project.layers, state.meshRanges);
+        state.meshesDirty = false;
+        state.meshPlacementDirty = false;
+    }
+    if (state.meshPlacementDirty)
+    {
+        for (const ProjectLayer & layer : state.project.layers)
+        {
+            const auto range = state.meshRanges.find(layer.id);
+            if (layer.isMesh() && range != state.meshRanges.end())
+            {
+                app::updateMeshLayerPlacement(renderer, layer, range->second);
+            }
+        }
+        state.meshPlacementDirty = false;
+    }
+}
+
+// One frame of the project, read back: the splat rebuild, the mesh rebuild, the camera and the
+// forward pass. readImage() needs a rendered frame, so every project here has a splat layer.
+std::vector<float> renderImage(StudioState & state, Renderer & renderer)
+{
+    if (state.sceneDirty)
+    {
+        rebuildScene(state, renderer);
+    }
+    rebuildMeshes(state, renderer);
+    renderer.setCamera(state.camera.toCamera(renderer.width(), renderer.height()));
+    renderer.setMaxSHDegree(static_cast<uint32_t>(state.shDegree));
+    renderer.forward();
+    return renderer.readImage();
+}
+
+// The background of every mesh check: one small splat layer placed far outside the view, so the
+// frame with no mesh visible is the empty background image. The camera looks at the unit triangle
+// that the mesh files hold.
+void startBackground(StudioState & state, Device & device)
+{
+    ProjectLayer background;
+    background.cloud = makeSyntheticCloud(device, 500, 0, false, 4001);
+    background.id = nextLayerId(state.project);
+    background.name = "background";
+    background.transform.translation = glm::vec3(1000.0f, 1000.0f, 1000.0f);
+    state.project.layers.push_back(std::move(background));
+    state.sceneDirty = true;
+    state.meshesDirty = true; // a new project: the renderer holds no meshes of it yet
+    state.camera.pivot = glm::vec3(0.33f, 0.33f, 0.0f);
+    state.camera.distance = 3.0f;
+}
+
+// Adds a mesh-only file over the background and checks the add (one layer, one undo step, a
+// mesh layer named after the file with triangles and identity placement), the image it draws,
+// and the undo, redo and removal: each restores the bytes it should, and redo restores the
+// placement and the scene (the same shared scene object) bit for bit.
+void checkMeshOnlyAdd(Renderer & renderer, Device & device, const std::string & path, const std::string & stem)
+{
+    StudioState state;
+    startBackground(state, device);
+    const std::vector<float> background = renderImage(state, renderer);
+    const size_t layersBefore = state.project.layers.size();
+    const size_t cursorBefore = state.edit.history.cursor();
+
+    addLayerFromFile(state, device, path);
+    require(state.project.layers.size() == layersBefore + 1, stem + ": the add did not add exactly one layer");
+    require(state.edit.history.cursor() == cursorBefore + 1, stem + ": the add is not one undo step");
+    const ProjectLayer & added = state.project.layers.back();
+    require(added.isMesh() && !added.cloud && added.name == stem, stem + ": the new layer is not a mesh layer named " + stem);
+    require(added.mesh->scene && !added.mesh->scene->indices.empty(), stem + ": the mesh layer has no triangles");
+    require(added.mesh->placement.isIdentity(), stem + ": a new mesh layer is not at identity placement");
+    const MeshLayerPlacement placement = added.mesh->placement;
+    const MeshScene * scene = added.mesh->scene.get();
+    const std::vector<float> withMesh = renderImage(state, renderer);
+    require(!sameBits(withMesh, background), stem + ": the mesh-only scene draws the background image");
+
+    require(undo(state, renderer), stem + ": undo refused");
+    require(state.project.layers.size() == layersBefore && state.edit.history.cursor() == cursorBefore,
+            stem + ": undo did not remove the layer and its step");
+    require(sameBits(renderImage(state, renderer), background), stem + ": undo does not restore the background bytes");
+
+    require(redo(state, renderer), stem + ": redo refused");
+    require(state.project.layers.size() == layersBefore + 1, stem + ": redo did not restore the layer");
+    const ProjectLayer & restored = state.project.layers.back();
+    require(restored.isMesh() && sameMeshPlacement(restored.mesh->placement, placement)
+                && restored.mesh->scene.get() == scene,
+            stem + ": redo changed the placement or the scene");
+    require(sameBits(renderImage(state, renderer), withMesh), stem + ": redo does not restore the image bytes");
+
+    state.selectedLayer = static_cast<int>(state.project.layers.size()) - 1;
+    require(removeSelectedLayer(state), stem + ": removing the layer was refused");
+    require(sameBits(renderImage(state, renderer), background),
+            stem + ": removing the layer and applying the meshes again does not restore the background bytes");
+    std::cout << "[selftest] mesh-only " << stem << ": one layer, one undo step; undo, redo and removal bit-exact"
+              << std::endl;
+}
+
+// Adds a mixed glTF over the background: one undo step adds the splat layer "<stem>" and the mesh
+// layer "<stem> (meshes)". Undo removes both (the background bytes come back); redo restores both
+// bit for bit: the splat streams and transform, the mesh placement and scene, and the image.
+void checkMixedAdd(Renderer & renderer, Device & device, const std::string & path)
+{
+    StudioState state;
+    startBackground(state, device);
+    const std::vector<float> background = renderImage(state, renderer);
+    const size_t layersBefore = state.project.layers.size();
+    const size_t cursorBefore = state.edit.history.cursor();
+    const std::string stem = fs::u8path(path).stem().string();
+
+    addLayerFromFile(state, device, path);
+    require(state.project.layers.size() == layersBefore + 2, "the mixed glTF did not add two layers");
+    require(state.edit.history.cursor() == cursorBefore + 1, "the mixed glTF add is not one undo step");
+    const size_t splatIndex = layersBefore;
+    const size_t meshIndex = layersBefore + 1;
+    const ProjectLayer & splat = state.project.layers[splatIndex];
+    const ProjectLayer & meshes = state.project.layers[meshIndex];
+    require(splat.cloud && !splat.isMesh() && splat.cloud->count() > 0 && splat.name == stem,
+            "the mixed glTF splat layer is not \"" + stem + "\" with splats");
+    require(meshes.isMesh() && !meshes.cloud && meshes.mesh->scene && meshes.name == stem + " (meshes)",
+            "the mixed glTF mesh layer is not \"" + stem + " (meshes)\" with a scene");
+    const LayerCopy splatBefore = copyLayer(*splat.cloud);
+    const LayerTransform splatTransform = splat.transform;
+    const MeshLayerPlacement placement = meshes.mesh->placement;
+    const MeshScene * scene = meshes.mesh->scene.get();
+    const std::vector<float> withBoth = renderImage(state, renderer);
+    require(!sameBits(withBoth, background), "the mixed glTF draws the background image");
+
+    require(undo(state, renderer), "undo of the mixed glTF add refused");
+    require(state.project.layers.size() == layersBefore && state.edit.history.cursor() == cursorBefore,
+            "undo did not remove both layers");
+    require(sameBits(renderImage(state, renderer), background), "undo does not restore the background bytes");
+
+    require(redo(state, renderer), "redo of the mixed glTF add refused");
+    require(state.project.layers.size() == layersBefore + 2, "redo did not restore both layers");
+    const ProjectLayer & splatAgain = state.project.layers[splatIndex];
+    const ProjectLayer & meshesAgain = state.project.layers[meshIndex];
+    require(splatAgain.cloud && differenceOf(copyLayer(*splatAgain.cloud), splatBefore).empty()
+                && sameTransform(splatAgain.transform, splatTransform),
+            "redo changed the splat layer");
+    require(meshesAgain.isMesh() && sameMeshPlacement(meshesAgain.mesh->placement, placement)
+                && meshesAgain.mesh->scene.get() == scene,
+            "redo changed the mesh layer");
+    require(sameBits(renderImage(state, renderer), withBoth), "redo does not restore the image bytes");
+    std::cout << "[selftest] mixed glTF: two layers in one undo step; undo and redo bit-exact" << std::endl;
+}
+
+// The edits of a mesh-only project, each one step: the placement (undo and redo restore the
+// placement and the image bit for bit), the visibility (a hidden mesh draws the background) and,
+// when instance editing is built, one instance's transform and hidden flag. None of them sets
+// sceneDirty, which is cleared first and checked last.
+void checkMeshEdits(Renderer & renderer, Device & device, const std::string & path)
+{
+    StudioState state;
+    startBackground(state, device);
+    const std::vector<float> background = renderImage(state, renderer);
+    addLayerFromFile(state, device, path);
+    const size_t index = state.project.layers.size() - 1;
+    const std::string id = state.project.layers[index].id;
+    const std::vector<float> placed = renderImage(state, renderer);
+    require(!sameBits(placed, background), "the added mesh layer draws the background image");
+    state.sceneDirty = false;
+
+    const MeshLayerPlacement before = state.project.layers[index].mesh->placement;
+    MeshLayerPlacement moved;
+    moved.rotation = glm::normalize(glm::angleAxis(0.5f, glm::vec3(0.0f, 0.0f, 1.0f)));
+    moved.translation = glm::vec3(0.25f, -0.125f, 0.0f);
+    moved.scale = glm::vec3(1.5f);
+    size_t cursor = state.edit.history.cursor();
+    require(setMeshPlacement(state, id, moved), "the placement edit was refused");
+    require(commitMeshPlacementEdit(state, id, before), "the placement commit recorded nothing");
+    require(state.edit.history.cursor() == cursor + 1, "the placement drag is not one undo step");
+    const std::vector<float> movedImage = renderImage(state, renderer);
+    require(!sameBits(movedImage, placed), "the moved placement draws the same image");
+    require(undo(state, renderer), "undo of the placement refused");
+    require(sameMeshPlacement(state.project.layers[index].mesh->placement, before),
+            "undo did not restore the placement bit for bit");
+    require(sameBits(renderImage(state, renderer), placed), "undo of the placement does not restore the image bytes");
+    require(redo(state, renderer), "redo of the placement refused");
+    require(sameMeshPlacement(state.project.layers[index].mesh->placement, moved),
+            "redo did not restore the placement bit for bit");
+    require(sameBits(renderImage(state, renderer), movedImage), "redo of the placement does not restore the image bytes");
+    require(undo(state, renderer), "undo of the placement refused");
+    std::cout << "[selftest] mesh placement: one step per commit; undo and redo bit-exact, image included" << std::endl;
+
+    cursor = state.edit.history.cursor();
+    require(setLayerVisible(state, static_cast<int>(index), false), "hiding the mesh layer was refused");
+    require(state.edit.history.cursor() == cursor + 1, "the visibility change is not one undo step");
+    require(sameBits(renderImage(state, renderer), background), "a hidden mesh layer does not draw the background image");
+    require(undo(state, renderer) && state.project.layers[index].visible, "undo did not show the mesh layer again");
+    require(sameBits(renderImage(state, renderer), placed), "undo of the visibility does not restore the image bytes");
+    std::cout << "[selftest] mesh visibility: one step; hidden draws the background, undo restores the bytes" << std::endl;
+
+#if SABERCAT_STUDIO_INSTANCE_EDITING
+    // Instance 0 of the one-triangle file: a transform override, then hidden. Each is one step;
+    // undo restores the overrides bit for bit and the image with them.
+    MeshInstanceOverride shifted;
+    shifted.objectToLayer = glm::mat4(1.0f);
+    shifted.objectToLayer[3] = glm::vec4(0.5f, 0.0f, 0.0f, 1.0f);
+    shifted.instance = 0;
+    shifted.flags = kMeshOverrideTransform;
+    cursor = state.edit.history.cursor();
+    require(setMeshInstanceOverride(state, id, 0, shifted), "the instance override was refused");
+    require(commitMeshInstanceEdit(state, id, 0, std::nullopt), "the instance commit recorded nothing");
+    require(state.edit.history.cursor() == cursor + 1, "the instance edit is not one undo step");
+    const std::vector<float> shiftedImage = renderImage(state, renderer);
+    require(!sameBits(shiftedImage, placed), "the shifted instance draws the same image");
+    require(undo(state, renderer), "undo of the instance edit refused");
+    require(state.project.layers[index].mesh->overrides.empty(), "undo did not remove the instance override");
+    require(sameBits(renderImage(state, renderer), placed), "undo of the instance edit does not restore the image bytes");
+    require(redo(state, renderer), "redo of the instance edit refused");
+    require(state.project.layers[index].mesh->overrides.size() == 1
+                && std::memcmp(&state.project.layers[index].mesh->overrides[0], &shifted, sizeof shifted) == 0,
+            "redo did not restore the instance override bit for bit");
+    require(sameBits(renderImage(state, renderer), shiftedImage), "redo of the instance edit does not restore the image bytes");
+
+    MeshInstanceOverride hidden;
+    hidden.instance = 0;
+    hidden.flags = kMeshOverrideHidden;
+    const std::optional<MeshInstanceOverride> shiftedOverride = shifted;
+    require(setMeshInstanceOverride(state, id, 0, hidden), "the hidden override was refused");
+    require(commitMeshInstanceEdit(state, id, 0, shiftedOverride), "the hidden commit recorded nothing");
+    require(sameBits(renderImage(state, renderer), background), "a hidden instance does not draw the image without it");
+    require(undo(state, renderer), "undo of the hidden instance refused");
+    require(sameBits(renderImage(state, renderer), shiftedImage), "undo of the hidden instance does not restore the image");
+    require(undo(state, renderer), "undo of the instance edit refused");
+    require(state.project.layers[index].mesh->overrides.empty(), "the overrides did not return to none");
+    require(sameBits(renderImage(state, renderer), placed), "the instance undo does not restore the image bytes");
+    std::cout << "[selftest] mesh instance: transform and hidden are one step each; undo bit-exact, hidden draws the image without it"
+              << std::endl;
+#else
+    std::cout << "[selftest] mesh instance rows: skipped (instance editing not built)" << std::endl;
+#endif
+
+    require(!state.sceneDirty, "a mesh placement, visibility or instance edit set sceneDirty");
+}
+
+// Saves a project with a splat layer and a mesh layer (placed), opens it and draws it: the mesh
+// layer is kept with its placement, its source is stored as a relative path (as ProjectIO writes
+// it), and the reopened project draws the same bytes.
+void checkRoundTrip(Renderer & renderer, Device & device, const std::string & outDir, const std::string & path)
+{
+    StudioState authored;
+    startBackground(authored, device);
+    addLayerFromFile(authored, device, path);
+    MeshLayerPlacement placed;
+    placed.translation = glm::vec3(0.25f, -0.125f, 0.0f);
+    require(setMeshPlacement(authored, authored.project.layers.back().id, placed), "the placement edit was refused");
+    const std::vector<float> image = renderImage(authored, renderer);
+
+    const std::string projectPath = outDir + "/mesh_round_trip.sabercat";
+    saveProject(authored, projectPath);
+    StudioState reopened;
+    openProject(reopened, renderer, projectPath);
+    require(reopened.project.layers.size() == 2, "the reopened project does not hold both layers");
+    const ProjectLayer & mesh = reopened.project.layers[1];
+    require(mesh.isMesh() && !mesh.cloud && mesh.mesh->scene && !mesh.mesh->scene->indices.empty(),
+            "the reopened mesh layer did not load its source");
+    require(mesh.name == fs::u8path(path).stem().string(), "the reopened mesh layer has another name");
+    require(!mesh.mesh->storedPath.empty() && !fs::u8path(mesh.mesh->storedPath).is_absolute(),
+            "the mesh source is not stored as a relative path");
+    require(sameMeshPlacement(mesh.mesh->placement, placed), "the reopened mesh placement differs");
+    require(sameBits(renderImage(reopened, renderer), image), "the reopened project draws different bytes");
+    std::cout << "[selftest] project round trip with a splat and a mesh layer: mesh kept, relative source, same bytes"
+              << std::endl;
+}
+
+// Mesh layers in Studio: a mesh-only OBJ and a triangle GLB add one mesh layer each, a mixed glTF
+// adds two, and every add, edit, undo, redo and save is checked against the bytes the frame draws.
+void checkMeshLayers(Renderer & renderer, const std::string & outDir)
+{
+    Device & device = renderer.sabercatDevice();
+    const std::string objPath = outDir + "/mesh_layer_obj.obj";
+    {
+        std::ofstream obj(fs::u8path(objPath));
+        obj << "v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n";
+        require(obj.good(), "could not write " + objPath);
+    }
+    const std::string glbPath = outDir + "/mesh_layer_glb.glb";
+    writeTriangleGlb(glbPath);
+
+    if (!renderer.meshesSupported())
+    {
+        // This device cannot render meshes: a mesh-only file is refused with the reason, and nothing changes.
+        StudioState state;
+        std::string message;
+        try
+        {
+            addLayerFromFile(state, device, objPath);
+        }
+        catch (const std::exception & e)
+        {
+            message = e.what();
+        }
+        require(!message.empty() && state.project.layers.empty() && state.edit.history.cursor() == 0,
+                "a device without mesh rendering did not refuse the mesh-only file cleanly");
+        std::cout << "[SKIP] mesh layers: this device cannot render meshes (" << message << ")" << std::endl;
+        return;
+    }
+
+    checkMeshOnlyAdd(renderer, device, objPath, "mesh_layer_obj");
+    checkMeshOnlyAdd(renderer, device, glbPath, "mesh_layer_glb");
+    const std::string mixed = mixedGlbPath();
+    if (mixed.empty())
+    {
+        std::cout << "[SKIP] mixed glTF: assets/gltf/khr-test-scenes/MeshInSplats.glb not found" << std::endl;
+    }
+    else
+    {
+        checkMixedAdd(renderer, device, mixed);
+    }
+    checkMeshEdits(renderer, device, objPath);
+    checkRoundTrip(renderer, device, outDir, objPath);
+
+    // The later checks draw splats only: no mesh of these checks stays in the renderer.
+    renderer.clearMeshes();
+}
+
 // Everything the checks do, in order. Throws on the first failure. The states
 // are locals, so they (and their clouds) are gone before the renderer shuts down.
-void runChecks(Renderer & renderer, const std::string & outDir, const std::vector<std::string> & scenes)
+void runChecks(Renderer & renderer, BorrowedVulkanHost & host, const std::string & outDir,
+               const std::vector<std::string> & scenes)
 {
     fs::create_directories(fs::u8path(outDir));
     Device & device = renderer.sabercatDevice();
+    checkMeshLayers(renderer, outDir);
 
     // 1. Author a project: each scene a layer; every layer after the first is placed.
     //    With no scenes, the synthetic project instead.
@@ -1653,6 +2051,7 @@ void runChecks(Renderer & renderer, const std::string & outDir, const std::vecto
             "a refused export left a file behind");
     std::cout << "no visible layers: nothing rendered, PLY, GLB and SPZ export refused" << std::endl;
     runEditChecks(renderer, outDir);
+    runMeshGizmoChecks(renderer, host, outDir);
 }
 
 } // namespace
@@ -1676,7 +2075,7 @@ int runSelfTest(int argc, char * argv[], bool enableValidation)
     {
         host.create({}, /*presentation=*/false, enableValidation);
         renderer.initializeBorrowed(host.context(), host.enabled, resolveShaderDir());
-        runChecks(renderer, outDir, scenes);
+        runChecks(renderer, host, outDir, scenes);
         std::cout << "studio selftest OK" << std::endl;
     }
     catch (const std::exception & e)

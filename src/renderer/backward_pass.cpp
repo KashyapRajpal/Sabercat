@@ -4,6 +4,7 @@
 #include "sabercat/backward_pass.h"
 
 #include <cstring>
+#include <stdexcept>
 #include <vector>
 
 #include "sabercat/buffer.h"
@@ -253,6 +254,11 @@ void BackwardPass::record(const ForwardPass & forward, const BufferView & dLossD
     VK_VALIDATE(last.valid && last.completed,
                 "BackwardPass::run: the last forward run did not complete (stopped early, "
                 "threw, or the pass was resized since)");
+    // Plan 3.8: the mesh layer has no gradient path in 1.2 (forward-only).
+    if (last.hasMeshLayer)
+    {
+        throw std::runtime_error("backward is not supported for frames with meshes in 1.2");
+    }
     VK_VALIDATE(last.mode == ForwardMode::Differentiable,
                 "BackwardPass::run: the last forward run was a Viewer run; viewer LOD knobs may "
                 "have dropped Gaussians and no backward state was saved -- run forward in "

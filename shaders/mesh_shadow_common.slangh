@@ -1,0 +1,113 @@
+// Copyright 2026 Kashyap Rajpal
+// SPDX-License-Identifier: Apache-2.0
+
+// Shadow kernels of the two-layer (lit) triangle path (plan 3.3, 8.9 P7): the records,
+// the receiver rules of the two layers, and the triangle helpers shared by shadow_rt_mesh,
+// shadow_pcss_mesh and shadow_upsample_mesh. The C++ mirror is src/renderer/mesh_shadow_layout.h,
+// which static_asserts the sizes below. Internal, not ABI.
+//
+// Receiver layers, selected by the push constant `layer` of every kernel here:
+//   layer 0 (A)  the G-buffer receiver: gNormalDepth (xyz normal, w = depth * coverage) and
+//                gMetalAmbientCoverage.z (coverage), exactly as shadow_rt.slang and shadow_pcss.slang.
+//   layer 1 (B)  the exact dO of opaqueDC (x = dO, y = cov), the camera ray through the integer
+//                pixel center, and the normal from layer B0 (xyz; zero where B0 is zero).
+//                The receiver is valid where cov > 1e-6 and dO is finite and positive.
+// Normal offset along the receiver normal:
+//   layer 0  normalOffset
+//   layer 1  max(meshShadowBias * dO, normalOffset)
+// Each kernel that reads B0 or opaqueDC declares them as RW images (GENERAL layout, Load only).
+//
+// Geometry records (shadow_rt_mesh query 2). A TLAS instance of a non-opaque mesh carries a custom
+// index C (instanceCustomIndex, 24 bits). The record of the candidate triangle is
+//   geometry[C + CandidateGeometryIndex()]
+// where the non-opaque BLAS of a mesh has one geometry per MASK or BLEND primitive, in the order the
+// host records them. The record names the primitive's first index in the global index buffer and the
+// base vertex added to each index, which is the same convention as the raster draw.
+
+#ifndef SABERCAT_MESH_SHADOW_COMMON_SLANGH
+#define SABERCAT_MESH_SHADOW_COMMON_SLANGH
+
+#include "config.slangh"
+#include "mesh_common.slangh"
+
+// One non-opaque triangle geometry, 16 B. The kernel reads firstIndex, baseVertex and materialId.
+// instance is the MeshInstanceGpu index of the owning instance; it is host bookkeeping and is not read.
+struct MeshShadowGeometryGpu
+{
+    uint instance;   // 0
+    uint firstIndex; // 4: first entry of the primitive in the global index buffer (uint, 3 per triangle)
+    uint baseVertex; // 8: added to every index before it addresses MeshVertexGpu[]
+    uint materialId; // 12: index into MeshMaterialGpu[]
+};
+
+// Layer 0 receiver, as gbufferReceiver (light_visibility.slangh) with the depth output.
+// False where the pixel has no coverage.
+bool meshShadowReceiverA(float4 normalDepth, float coverage, uint x, uint y, float4x4 cameraToWorld,
+                         float4 intrinsics, out float3 position, out float3 normal, out float depth)
+{
+    position = float3(0.0f, 0.0f, 0.0f);
+    normal = float3(0.0f, 0.0f, 0.0f);
+    depth = 0.0f;
+    if (!(coverage > 1e-6f))
+    {
+        return false;
+    }
+    depth = normalDepth.w / coverage;
+    const float nLen = length(normalDepth.xyz);
+    normal = nLen > 1e-8f ? normalDepth.xyz / nLen : float3(0.0f, 0.0f, 0.0f);
+    const float3 local = float3((float(x) - intrinsics.z) * depth / intrinsics.x,
+                                (intrinsics.w - float(y)) * depth / intrinsics.y, -depth);
+    position = mul(cameraToWorld, float4(local, 1.0f)).xyz;
+    return true;
+}
+
+// Layer 1 receiver from the resolved opaque layer. opaqueDC is (dO, cov) and layerB0 is (N', roughness).
+// False where nothing is covered, or where dO is not a finite positive depth.
+bool meshShadowReceiverB(float2 opaqueDC, float4 layerB0, uint x, uint y, float4x4 cameraToWorld,
+                         float4 intrinsics, out float3 position, out float3 normal, out float depth)
+{
+    position = float3(0.0f, 0.0f, 0.0f);
+    normal = float3(0.0f, 0.0f, 0.0f);
+    depth = 0.0f;
+    if (!(opaqueDC.y > 1e-6f))
+    {
+        return false;
+    }
+    depth = opaqueDC.x;
+    if (!(depth > 0.0f) || !isfinite(depth))
+    {
+        return false;
+    }
+    const float nLen = length(layerB0.xyz);
+    normal = nLen > 1e-8f ? layerB0.xyz / nLen : float3(0.0f, 0.0f, 0.0f);
+    const float3 local = float3((float(x) - intrinsics.z) * depth / intrinsics.x,
+                                (intrinsics.w - float(y)) * depth / intrinsics.y, -depth);
+    position = mul(cameraToWorld, float4(local, 1.0f)).xyz;
+    return true;
+}
+
+// The offset along the receiver normal for a receiver of `layer` at linear depth `depth`.
+float meshShadowNormalOffset(uint layer, float depth, float normalOffset, float meshShadowBias)
+{
+    if (layer == 0u)
+    {
+        return normalOffset;
+    }
+    return max(meshShadowBias * depth, normalOffset);
+}
+
+// The vertex uv of a barycentric hit (bary = (b1, b2), b0 = 1 - b1 - b2), read from the global
+// index buffer through the geometry record. primitive is CandidatePrimitiveIndex, relative to the
+// BLAS geometry's index offset, which the host sets to firstIndex.
+float2 meshShadowTriangleUv(StructuredBuffer<uint> indices, StructuredBuffer<MeshVertexGpu> vertices,
+                            MeshShadowGeometryGpu g, uint primitive, float2 bary)
+{
+    const uint first = g.firstIndex + 3u * primitive;
+    const MeshVertexGpu v0 = vertices[g.baseVertex + indices[first]];
+    const MeshVertexGpu v1 = vertices[g.baseVertex + indices[first + 1u]];
+    const MeshVertexGpu v2 = vertices[g.baseVertex + indices[first + 2u]];
+    const float b0 = 1.0f - bary.x - bary.y;
+    return b0 * float2(v0.u, v0.v) + bary.x * float2(v1.u, v1.v) + bary.y * float2(v2.u, v2.v);
+}
+
+#endif

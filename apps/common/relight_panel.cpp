@@ -3,6 +3,8 @@
 
 #include "relight_panel.h"
 
+#include "app_util.h"
+
 #include "sabercat/device.h"
 
 #include <imgui.h>
@@ -20,7 +22,20 @@
 namespace sabercat::app
 {
 
-void drawRelightPanel(Renderer & renderer, RelightPanelState & state)
+namespace
+{
+
+// The aim flag of a Rect light that follows the scene center (RelightPanelState::aimAtCenter).
+constexpr uint8_t kAimAtCenter = 1;
+
+} // namespace
+
+SceneBounds relightSceneBounds(const Renderer & renderer)
+{
+    return unionBounds(renderer.sceneBounds(), renderer.meshBounds());
+}
+
+void drawRelightPanel(Renderer & renderer, RelightPanelState & state, bool allowSelection)
 {
     // Named references to the app-owned state, so the body reads as it did
     // when these were function-local statics.
@@ -39,9 +54,19 @@ void drawRelightPanel(Renderer & renderer, RelightPanelState & state)
     uint64_t & bakedGeneration = state.bakedGeneration;
     std::string & bakeStatus = state.bakeStatus;
     std::vector<Light> & lights = state.lights;
+    std::vector<uint8_t> & aim = state.aimAtCenter;
+    int & selectedLight = state.selectedLight;
     bool & placed = state.placed;
 
-    const SceneBounds bounds = renderer.sceneBounds();
+    // Whatever changed the lights list (a new scene clears it), keep the parallel vector
+    // the same size and the selection in range.
+    aim.resize(lights.size(), kAimAtCenter);
+    if (selectedLight >= static_cast<int>(lights.size()))
+    {
+        selectedLight = -1;
+    }
+
+    const SceneBounds bounds = relightSceneBounds(renderer);
     const glm::vec3 center = bounds.valid ? bounds.focusCenter : glm::vec3(0.0f);
     const float radius = bounds.valid ? bounds.focusRadius : 1.0f;
     const auto placeDefaults = [&]
@@ -60,6 +85,8 @@ void drawRelightPanel(Renderer & renderer, RelightPanelState & state)
         area.color = glm::vec3(0.6f, 0.75f, 1.0f);
         area.intensity = 3.0f;
         lights.push_back(area);
+        aim.assign(lights.size(), kAimAtCenter);
+        selectedLight = -1;
         placed = bounds.valid;
     };
     if (!placed)
@@ -175,6 +202,15 @@ void drawRelightPanel(Renderer & renderer, RelightPanelState & state)
         Light & l = lights[i];
         ImGui::PushID(static_cast<int>(i));
         ImGui::Separator();
+        if (allowSelection)
+        {
+            char rowLabel[32];
+            std::snprintf(rowLabel, sizeof(rowLabel), "Light %u", static_cast<unsigned>(i + 1));
+            if (ImGui::Selectable(rowLabel, selectedLight == static_cast<int>(i)))
+            {
+                selectedLight = static_cast<int>(i);
+            }
+        }
         int type = static_cast<int>(l.type);
         if (ImGui::Combo("Type", &type, types, IM_ARRAYSIZE(types)))
         {
@@ -182,6 +218,10 @@ void drawRelightPanel(Renderer & renderer, RelightPanelState & state)
             if (l.type != LightType::Directional && glm::length(l.position - center) < 1e-6f)
             {
                 l.position = center + radius * glm::vec3(0.0f, 1.2f, 1.0f);
+            }
+            if (l.type == LightType::Rect)
+            {
+                aim[i] = kAimAtCenter;
             }
         }
         ImGui::ColorEdit3("Color", &l.color.x);
@@ -203,14 +243,29 @@ void drawRelightPanel(Renderer & renderer, RelightPanelState & state)
         {
             ImGui::DragFloat("Half width", &l.halfWidth, 0.005f * radius, 0.001f, 10.0f * radius);
             ImGui::DragFloat("Half height", &l.halfHeight, 0.005f * radius, 0.001f, 10.0f * radius);
-            // Always aimed at the scene center: emits along cross(axisX, axisY).
-            const glm::vec3 toScene = center - l.position;
-            if (glm::length(toScene) > 1e-6f)
+            if (allowSelection)
             {
-                const glm::vec3 n = glm::normalize(toScene);
-                const glm::vec3 helper = std::fabs(n.y) < 0.99f ? glm::vec3(0, 1, 0) : glm::vec3(1, 0, 0);
-                l.axisX = glm::normalize(glm::cross(helper, n));
-                l.axisY = glm::cross(n, l.axisX); // cross(axisX, axisY) == n
+                bool aimed = aim[i] != 0;
+                if (ImGui::Checkbox("Aim at scene center", &aimed))
+                {
+                    aim[i] = aimed ? kAimAtCenter : 0;
+                }
+            }
+            if (aim[i] != 0)
+            {
+                // Aimed at the scene center: emits along cross(axisX, axisY).
+                const glm::vec3 toScene = center - l.position;
+                if (glm::length(toScene) > 1e-6f)
+                {
+                    const glm::vec3 n = glm::normalize(toScene);
+                    const glm::vec3 helper = std::fabs(n.y) < 0.99f ? glm::vec3(0, 1, 0) : glm::vec3(1, 0, 0);
+                    l.axisX = glm::normalize(glm::cross(helper, n));
+                    l.axisY = glm::cross(n, l.axisX); // cross(axisX, axisY) == n
+                }
+            }
+            else if (allowSelection)
+            {
+                ImGui::TextDisabled("Orientation: rotate it with the gizmo (Rotate mode).");
             }
         }
         bool shadows = l.castsShadows != 0;
@@ -227,6 +282,15 @@ void drawRelightPanel(Renderer & renderer, RelightPanelState & state)
     if (removeIndex >= 0)
     {
         lights.erase(lights.begin() + removeIndex);
+        aim.erase(aim.begin() + removeIndex);
+        if (selectedLight == removeIndex)
+        {
+            selectedLight = -1;
+        }
+        else if (selectedLight > removeIndex)
+        {
+            --selectedLight;
+        }
     }
     ImGui::Separator();
     ImGui::BeginDisabled(lights.size() >= kMaxLights);
@@ -237,6 +301,7 @@ void drawRelightPanel(Renderer & renderer, RelightPanelState & state)
         p.position = center + radius * glm::vec3(0.0f, 1.2f, 1.0f);
         p.intensity = 2.0f * radius * radius;
         lights.push_back(p);
+        aim.push_back(kAimAtCenter);
     }
     ImGui::EndDisabled();
     ImGui::SameLine();

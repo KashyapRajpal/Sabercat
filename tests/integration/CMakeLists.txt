@@ -26,8 +26,17 @@ set(_sabercat_integration_tests
     gaussian_raytrace_test
     gltf_reader_test
     gltf_writer_test
+    graphics_smoke_test
     image_view_test
     ksplat_reader_test
+    mesh_composite_test
+    mesh_glass_test
+    mesh_lit_test
+    mesh_oit_test
+    mesh_render_test
+    mesh_shadow_test
+    mesh_sortmodes_test
+    mesh_vrs_test
     ply_writer_test
     project_test
     relight_test
@@ -68,6 +77,19 @@ endforeach()
 # The trainer example runs in well under 180 s on a Debug build, so a 300 s limit is enough.
 if(TARGET sabercat_trainer_example)
     set_tests_properties(trainer_example PROPERTIES TIMEOUT 300)
+endif()
+
+# The wider scene suite needs assets the repository does not hold (assets/ is git-ignored), so it
+# exits 77 when no suite is supplied, and ctest reports it as skipped (SKIP_RETURN_CODE, a convention
+# used only by asset-dependent tests). Its report goes to the build tree, since the working directory
+# is the source root.
+if(TARGET sabercat_scene_suite_test)
+    add_test(NAME scene_suite_test
+        COMMAND $<TARGET_FILE:sabercat_scene_suite_test>
+                --report ${CMAKE_BINARY_DIR}/tests/scene_suite/report.json
+        WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
+    set_tests_properties(scene_suite_test PROPERTIES LABELS gpu TIMEOUT 900 SKIP_RETURN_CODE 77
+        FAIL_REGULAR_EXPRESSION "\\[validation\\]")
 endif()
 
 # The Studio's headless self-test with no scene files: a synthetic two-layer

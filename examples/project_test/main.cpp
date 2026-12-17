@@ -16,6 +16,7 @@
 //      CloudV1Reader::read(device, directory) bit-exactly, and a project whose
 //      layer manifests carry an unknown schema id is rejected.
 //  (7) empty project round trip; unknown archive entries are ignored.
+//  (8) v2_checks.cpp: formatVersion 2 writes, mesh layers, the 1.1.0 fixture.
 //
 // Validation messages are logged as "[validation]"; the run must have none.
 
@@ -55,6 +56,10 @@ namespace fs = std::filesystem;
 
 // load_checks.cpp: malformed project.json fields, large app state, long layer name.
 int runLoadChecks(Device & device, const fs::path & dir);
+
+// v2_checks.cpp: formatVersion 2 writes, mesh layers, and the 1.1.0 fixture. The splat
+// project is the one this file's round trip uses.
+int runV2Checks(Device & device, const fs::path & dir, const Project & splatProject);
 
 namespace
 {
@@ -446,12 +451,13 @@ void testCorruption(Device & device, const fs::path & good, const fs::path & dir
     expectThrow("corruption: truncated file fails to load", [&] { ProjectIO::load(device, truncatedFile.string()); },
                 "");
 
-    // A newer format version is refused by name.
+    // A newer format version is refused by name. Version 2 is read now, so 3 is the
+    // first version this reader refuses.
     FileMap newer;
-    newer["project.json"] = bytesOfText(R"({"format":"sabercat.project","formatVersion":2,"savedWith":{"sabercat":"9.9.9"},"layers":[],"app":{}})");
+    newer["project.json"] = bytesOfText(R"({"format":"sabercat.project","formatVersion":3,"savedWith":{"sabercat":"9.9.9"},"layers":[],"app":{}})");
     const fs::path newerFile = dir / "newer.sabercat";
     zip::writeStoredZip(newerFile.string(), newer);
-    expectThrow("corruption: formatVersion 2 is refused as newer", [&] { ProjectIO::load(device, newerFile.string()); },
+    expectThrow("corruption: formatVersion 3 is refused as newer", [&] { ProjectIO::load(device, newerFile.string()); },
                 "newer");
 
     // A wrong format name is refused.
@@ -613,6 +619,7 @@ int main()
             testLayerIsPlainCloudV1(device, good, original, dir);
             testEmptyAndUnknown(device, dir);
             g_failures += runLoadChecks(device, dir); // load_checks.cpp
+            g_failures += runV2Checks(device, dir, original); // v2_checks.cpp
         }
         device.shutdown();
         fs::remove_all(dir);

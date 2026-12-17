@@ -14,9 +14,12 @@
 
 #include <vulkan/vulkan.h>
 
+#include <glm/glm.hpp>
+
 #include "compare_layout.h"
 #include "gpu_context.h"
 #include "sabercat/device.h"
+#include "sabercat/scene_loader.h"
 
 namespace sabercat::compare::gui
 {
@@ -131,7 +134,7 @@ bool isSceneFile(const std::string & utf8Path)
     }
     const std::string ext = name.substr(dot);
     return ext == ".ply" || ext == ".spz" || ext == ".splat" || ext == ".ksplat" || ext == ".sog" || ext == ".gltf"
-        || ext == ".glb";
+        || ext == ".glb" || ext == ".obj";
 }
 
 SceneSource::SceneSource(GpuContext & context, const sabercat::Renderer & host, const std::string & utf8Path,
@@ -154,7 +157,24 @@ SceneSource::SceneSource(GpuContext & context, const sabercat::Renderer & host, 
         m_renderer = std::make_unique<sabercat::Renderer>(settings.width, settings.height,
                                                           sabercat::DepthLayout::DepthCoverageFront);
         m_renderer->initializeBorrowed(host.vulkanContext(), host.enabledDeviceFeatures(), context.shaderDir());
-        m_renderer->loadScene(utf8Path.c_str());
+        // Splats load as before. Meshes load on the same renderer, so a mixed file gives one
+        // scene with both. A mesh-only file has no Gaussians for loadScene to read (and an
+        // OBJ is refused by it), so only its triangles load.
+        const sabercat::SceneContents contents = sabercat::probeSceneContents(utf8Path);
+        m_hasSplats = contents.splats;
+        if (contents.meshes && !m_renderer->meshesSupported())
+        {
+            throw std::runtime_error("this device cannot render triangle meshes (it needs a graphics submit queue "
+                                     "with dynamic rendering and fragment stores): " + utf8Path);
+        }
+        if (contents.splats || !contents.meshes)
+        {
+            m_renderer->loadScene(utf8Path.c_str());
+        }
+        if (contents.meshes)
+        {
+            m_renderer->loadMeshes(utf8Path);
+        }
         // The loader's own flag is read before any override. When the caller does not apply
         // the requested value, the source reports what the renderer actually uses.
         m_antialiasFromFile = m_renderer->sceneAntialiased();
@@ -298,8 +318,10 @@ bool SceneSource::render(const sabercat::Camera & camera, uint64_t cameraGenerat
         m_renderer->setAntialiased(m_settings.antialias);
         m_renderer->setCamera(camera);
         m_renderer->forward(sabercat::RenderMode::Differentiable);
-        // Only after the forward above: renderDebugView throws without one.
-        m_debugColor = m_settings.debugView == sabercat::DebugView::Final
+        // Only after the forward above: renderDebugView throws without one. A mesh-only frame
+        // supports the Final view alone, so the other views of such a scene stay empty.
+        const bool debugViewAvailable = m_hasSplats || m_settings.debugView == sabercat::DebugView::Final;
+        m_debugColor = m_settings.debugView == sabercat::DebugView::Final || !debugViewAvailable
             ? BufferView{}
             : m_renderer->renderDebugView(m_settings.debugView);
     }
@@ -331,7 +353,7 @@ BufferView SceneSource::color() const
 
 BufferView SceneSource::depth() const
 {
-    if (m_status != SourceStatus::Ready || !m_rendered)
+    if (m_status != SourceStatus::Ready || !m_rendered || !m_hasSplats)
     {
         return {};
     }
@@ -346,7 +368,7 @@ bool SceneSource::readPixel(int32_t x, int32_t y, float rgba[4]) const
 bool SceneSource::readDepthRaw(int32_t x, int32_t y, float out[4], uint32_t & count) const
 {
     count = 0;
-    if (m_status != SourceStatus::Ready || !m_rendered)
+    if (m_status != SourceStatus::Ready || !m_rendered || !m_hasSplats)
     {
         return false;
     }
@@ -364,7 +386,7 @@ const std::vector<float> * SceneSource::frontDepth() const
     {
         return &m_cache.frontDepth;
     }
-    if (m_status != SourceStatus::Ready || !m_rendered)
+    if (m_status != SourceStatus::Ready || !m_rendered || !m_hasSplats)
     {
         return nullptr;
     }
@@ -483,7 +505,29 @@ sabercat::Renderer & SceneSource::renderer()
 
 sabercat::SceneBounds SceneSource::bounds() const
 {
-    return m_renderer ? m_renderer->sceneBounds() : sabercat::SceneBounds{};
+    if (!m_renderer)
+    {
+        return sabercat::SceneBounds{};
+    }
+    const sabercat::SceneBounds splats = m_renderer->sceneBounds();
+    const sabercat::SceneBounds meshes = m_renderer->meshBounds();
+    if (!meshes.valid)
+    {
+        return splats;
+    }
+    if (!splats.valid)
+    {
+        return meshes;
+    }
+    // Mixed: the union box, framed by a sphere that holds both focus spheres.
+    sabercat::SceneBounds united;
+    united.valid = true;
+    united.min = glm::min(splats.min, meshes.min);
+    united.max = glm::max(splats.max, meshes.max);
+    united.focusCenter = 0.5f * (splats.focusCenter + meshes.focusCenter);
+    united.focusRadius = std::max(glm::length(splats.focusCenter - united.focusCenter) + splats.focusRadius,
+                                  glm::length(meshes.focusCenter - united.focusCenter) + meshes.focusRadius);
+    return united;
 }
 
 uint64_t deviceLocalAllocatedBytes(sabercat::Device & device)
