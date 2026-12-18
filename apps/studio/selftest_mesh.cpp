@@ -50,6 +50,12 @@
 #include <string>
 #include <vector>
 
+#ifdef _WIN32
+#define NOMINMAX
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h> // GetModuleFileNameW
+#endif
+
 #ifndef SABERCAT_STUDIO_FIXTURE_DIR
 #define SABERCAT_STUDIO_FIXTURE_DIR "."
 #endif
@@ -609,6 +615,58 @@ GizmoTarget targetOf(GizmoTargetKind kind, const std::string & id, int instance 
     return target;
 }
 
+#ifdef _WIN32
+// The running exe's path, or an empty path when Windows gives none. The buffer doubles until the
+// path fits, up to the 32768 wide characters Windows allows.
+fs::path exePath()
+{
+    std::wstring buffer(MAX_PATH, L'\0');
+    for (;;)
+    {
+        SetLastError(ERROR_SUCCESS);
+        const DWORD length = GetModuleFileNameW(nullptr, buffer.data(), static_cast<DWORD>(buffer.size()));
+        if (length == 0)
+        {
+            return {};
+        }
+        if (GetLastError() != ERROR_INSUFFICIENT_BUFFER)
+        {
+            buffer.resize(length);
+            return fs::path(buffer);
+        }
+        if (buffer.size() >= 32768)
+        {
+            return {};
+        }
+        buffer.assign(std::min<size_t>(buffer.size() * 2, 32768), L'\0');
+    }
+}
+#endif
+
+// The folder of the v1.1.0 fixture and its expected values, as UTF-8 text. An installed Studio
+// (bin/<Config>/sabercat_studio.exe in the package) finds share/sabercat/fixtures two levels up; the
+// shader folder is the marker of that layout, and an installed choice has no fallback. In a build,
+// and on every other platform, the compiled-in source tree folder is used. `installed` says which.
+std::string fixtureDir(bool & installed)
+{
+    installed = false;
+#ifdef _WIN32
+    const fs::path exe = exePath();
+    if (!exe.empty())
+    {
+        std::error_code ec;
+        const fs::path share = exe.parent_path() / ".." / ".." / "share" / "sabercat";
+        if (fs::is_directory(share / "shaders", ec))
+        {
+            installed = true;
+            const std::u8string text = (share / "fixtures").lexically_normal().u8string();
+            return std::string(reinterpret_cast<const char *>(text.data()), text.size());
+        }
+    }
+#endif
+    return SABERCAT_STUDIO_FIXTURE_DIR;
+}
+
 // --- Rows -------------------------------------------------------------------
 
 // Paths of the scratch folder and the source files the rows use.
@@ -616,6 +674,7 @@ struct Paths
 {
     std::string dir;
     std::string fixture;      // the frozen 1.1.0 fixture
+    std::string expected;     // its expected values (v1_1_0.expected.json)
     std::string obj;          // one triangle, one instance
     std::string relinkObj;    // another triangle, for relink
     std::string glb;          // one triangle, one instance (GLB)
@@ -679,6 +738,27 @@ void runRow(int & failures, const std::string & label, const std::function<std::
     {
         ++failures;
         printRow(label, std::string("FAILED: ") + e.what());
+    }
+}
+
+// Preflight row: both fixture files must be regular files. A missing one is printed and counted;
+// the rows still run (they fail on it too), and the run fails.
+void checkFixtures(int & failures, const Paths & paths)
+{
+    bool ok = true;
+    for (const std::string & file : {paths.fixture, paths.expected})
+    {
+        std::error_code ec;
+        if (!fs::is_regular_file(fs::u8path(file), ec))
+        {
+            ++failures;
+            ok = false;
+            printRow("fixtures", "FAILED: missing " + file);
+        }
+    }
+    if (ok)
+    {
+        printRow("fixtures", "ok (v1_1_0.sabercat and v1_1_0.expected.json present)");
     }
 }
 
@@ -1289,7 +1369,7 @@ std::string anchorHash(StudioState & state, Renderer & renderer)
 // the same hash.
 void runFixtureAnchor(Renderer & fixtureRenderer, const Paths & paths, int & failures)
 {
-    const std::string expectedPath = joinPath(SABERCAT_STUDIO_FIXTURE_DIR, "v1_1_0.expected.json");
+    const std::string & expectedPath = paths.expected;
     std::ifstream in(fs::u8path(expectedPath), std::ios::binary);
     require(in.good(), "cannot read " + expectedPath);
     const nlohmann::json expected =
@@ -1373,7 +1453,10 @@ void runMeshGizmoChecks(Renderer & renderer, app::BorrowedVulkanHost & host, con
     Paths paths;
     paths.dir = joinPath(outDir, "gizmo_mesh");
     fs::create_directories(fs::u8path(paths.dir));
-    paths.fixture = joinPath(SABERCAT_STUDIO_FIXTURE_DIR, "v1_1_0.sabercat");
+    bool installed = false;
+    const std::string fixtures = fixtureDir(installed);
+    paths.fixture = joinPath(fixtures, "v1_1_0.sabercat");
+    paths.expected = joinPath(fixtures, "v1_1_0.expected.json");
     paths.obj = joinPath(paths.dir, "gizmo_tri.obj");
     paths.relinkObj = joinPath(paths.dir, "gizmo_relink.obj");
     paths.glb = joinPath(paths.dir, "gizmo_tri.glb");
@@ -1387,7 +1470,9 @@ void runMeshGizmoChecks(Renderer & renderer, app::BorrowedVulkanHost & host, con
     writeTriangleGlb(paths.twoInstGlb, R"([{"mesh":0},{"mesh":0,"translation":[1,0,0]}])");
 
     Device & device = renderer.sabercatDevice();
+    printRow("fixtures", fixtures + (installed ? " (installed layout)" : " (build tree)"));
     int failures = 0;
+    checkFixtures(failures, paths);
     runRow(failures, "E1 empty project", [&] { return rowEmpty(paths); });
     runRow(failures, "E2 mesh-only project", [&] { return rowMeshOnly(renderer, device, paths); });
     runRow(failures, "8.4 placement", [&] { return rowPlacement(renderer, device, paths); });

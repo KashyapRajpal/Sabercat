@@ -278,6 +278,7 @@ The zip has one top-level folder, `sabercat-<version>-win64/`:
 | `include/sabercat/` | Public headers, including `shaders/config.slangh` |
 | `lib/` | Library files and `lib/cmake/Sabercat/` package config files |
 | `share/sabercat/shaders/` | Compiled SPIR-V shaders |
+| `share/sabercat/fixtures/` | Studio self-test fixture (v1.1.0 project and its expected values) |
 | `docs/` | `consuming.md`, `library.md`, `c-api.md`, `formats.md` |
 | `README.md`, `LICENSE`, `NOTICE`, `THIRD_PARTY_NOTICES.md`, `CHANGELOG.md` | At the package root |
 | `selftest/` | `selftest.ps1` and four test executables (Release) |
@@ -296,6 +297,7 @@ the apps. It has one top-level folder, the same name without `.zip`:
 |---|---|
 | `bin/Release/` | `sabercat_viewer.exe`, `sabercat_studio.exe`, `sabercat_compare.exe`, the DLLs they import (`zlib.dll`, if needed) and the Visual C++ runtime DLLs they import |
 | `share/sabercat/shaders/` | Compiled SPIR-V shaders. The apps find them two levels above the executable |
+| `share/sabercat/fixtures/` | Studio self-test fixture (v1.1.0 project and its expected values) |
 | `LICENSE`, `NOTICE`, `THIRD_PARTY_NOTICES.md`, `CHANGELOG.md` | At the package root |
 | `BETA-README.txt` (with a suffix) or `README.txt` | Requirements, how to run, logs, how to report |
 

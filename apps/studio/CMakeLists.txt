@@ -30,10 +30,13 @@ add_executable(sabercat_studio
     selftest_mesh.cpp
     studio_ui.cpp
 )
-# The 1.2 fixture anchor (selftest_mesh.cpp) reads the frozen 1.1.0 fixture and its expected values
-# from the source tree.
+# The 1.2 fixture anchor (selftest_mesh.cpp) reads the frozen 1.1.0 fixture and its expected values.
+# In a build the fixtures come from the source tree; when installed they come from share/sabercat/fixtures.
 target_compile_definitions(sabercat_studio PRIVATE
     SABERCAT_STUDIO_FIXTURE_DIR="${PROJECT_SOURCE_DIR}/examples/project_test/fixtures")
+install(FILES ${PROJECT_SOURCE_DIR}/examples/project_test/fixtures/v1_1_0.sabercat
+              ${PROJECT_SOURCE_DIR}/examples/project_test/fixtures/v1_1_0.expected.json
+        DESTINATION ${CMAKE_INSTALL_DATADIR}/sabercat/fixtures)
 add_dependencies(sabercat_studio sabercat_shaders)
 sabercat_add_app_resources(sabercat_studio "Sabercat Studio")
 

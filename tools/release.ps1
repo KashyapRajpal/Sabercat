@@ -861,7 +861,8 @@ foreach ($required in @('bin\Release\sabercat_viewer.exe', 'bin\Release\sabercat
                         'bin\Release\sabercat_compare.exe', 'bin\Release\sabercat_c.dll',
                         'include\sabercat\shaders\config.slangh', 'include\glm\glm.hpp', 'include\vma\vk_mem_alloc.h',
                         'lib\cmake\Sabercat\SabercatConfig.cmake',
-                        'share\sabercat\shaders\forward_project.comp.spv'))
+                        'share\sabercat\shaders\forward_project.comp.spv',
+                        'share\sabercat\fixtures\v1_1_0.sabercat', 'share\sabercat\fixtures\v1_1_0.expected.json'))
 {
     if (-not (Test-Path (Join-Path $Stage $required))) { Fail "install is missing $required" }
 }
@@ -1041,6 +1042,15 @@ try
     foreach ($entry in $zipArchive.Entries)
     {
         if ($entry.Name -ne '') { Write-Host ("  {0,11:N0}  {1}" -f $entry.Length, $entry.FullName) }
+    }
+    # The Studio self-test reads these two fixtures from share/sabercat/fixtures beside the exe.
+    foreach ($fixture in @('share/sabercat/fixtures/v1_1_0.sabercat', 'share/sabercat/fixtures/v1_1_0.expected.json'))
+    {
+        $fixtureEntry = "$AppsName/$fixture"
+        if (-not @($zipArchive.Entries | Where-Object { ($_.FullName -replace '\\', '/') -eq $fixtureEntry }))
+        {
+            Fail "apps zip is missing $fixtureEntry"
+        }
     }
 }
 finally { $zipArchive.Dispose() }

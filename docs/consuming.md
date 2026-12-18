@@ -65,6 +65,7 @@ has the full history.
 | `lib/Debug/`, `lib/Release/` | `sabercat.lib`, `sabercat_c.lib`, and the vendored decoder libraries |
 | `bin/Debug/`, `bin/Release/` | `sabercat_c.dll`, the vendored zlib DLL, and the apps: `sabercat_viewer.exe`, `sabercat_studio.exe` |
 | `share/sabercat/shaders/` | The compiled SPIR-V (`*.comp.spv`) |
+| `share/sabercat/fixtures/` | Studio self-test fixture (v1.1.0 project and its expected values) |
 | `include/sabercat/shaders/config.slangh` | The shared shader configuration, for consumers that compile their own shaders |
 | `selftest/` | `selftest.ps1` and a few packaged test programs |
 | `manifest.json` | Version, commit, build configuration, and per-test results |
