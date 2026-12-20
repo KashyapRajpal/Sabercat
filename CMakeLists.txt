@@ -40,7 +40,32 @@ endif()
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
+# CMAKE_INSTALL_LIBDIR is lib, not lib64, off Windows (E29). It is set before
+# GNUInstallDirs, which fills the variable only when it is undefined, so a
+# -DCMAKE_INSTALL_LIBDIR given on the command line still wins.
+if(NOT WIN32 AND NOT DEFINED CMAKE_INSTALL_LIBDIR)
+    set(CMAKE_INSTALL_LIBDIR lib)
+endif()
 include(GNUInstallDirs)
+
+# Off Windows only (Windows is unchanged). Position-independent code is needed
+# because the static libraries are linked into the shared sabercat_c (E26), and it
+# must be set before any FetchContent or add_subdirectory below. Symbols are hidden
+# by default, and the C ABI is exported explicitly with visibility("default") in
+# c_api.h (E27). The prefix maps keep the source and build paths out of the
+# binaries (R4).
+if(NOT WIN32)
+    set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+    set(CMAKE_C_VISIBILITY_PRESET hidden)
+    set(CMAKE_CXX_VISIBILITY_PRESET hidden)
+    set(CMAKE_VISIBILITY_INLINES_HIDDEN ON)
+    add_compile_options(
+        "$<$<COMPILE_LANG_AND_ID:C,GNU,Clang,AppleClang>:-ffile-prefix-map=${CMAKE_SOURCE_DIR}=.>"
+        "$<$<COMPILE_LANG_AND_ID:C,GNU,Clang,AppleClang>:-ffile-prefix-map=${CMAKE_BINARY_DIR}=.>"
+        "$<$<COMPILE_LANG_AND_ID:CXX,GNU,Clang,AppleClang>:-ffile-prefix-map=${CMAKE_SOURCE_DIR}=.>"
+        "$<$<COMPILE_LANG_AND_ID:CXX,GNU,Clang,AppleClang>:-ffile-prefix-map=${CMAKE_BINARY_DIR}=.>")
+endif()
+
 # Consumer helpers (sabercat_copy_runtime_dlls); also installed for
 # find_package(Sabercat). Functions are global, so an add_subdirectory()
 # consumer can call them too.
@@ -193,6 +218,12 @@ FetchContent_Declare(
 
 set(SPZ_BUILD_PYTHON_BINDINGS OFF CACHE BOOL "" FORCE)
 set(SPZ_BUILD_EXTENSIONS OFF CACHE BOOL "" FORCE)
+# Off Windows the system zlib is required (E28). spz looks for ZLIB first and fetches
+# its own copy from GitHub only when that look fails, and the REQUIRED find below runs
+# after spz, too late to stop the fetch. Finding it here makes spz use the system zlib.
+if(NOT WIN32)
+    find_package(ZLIB REQUIRED)
+endif()
 add_subdirectory(external/spz EXCLUDE_FROM_ALL)
 
 # zlib, named directly (not only through spz) because the .sog reader inflates
