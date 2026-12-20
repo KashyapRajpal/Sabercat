@@ -7,10 +7,12 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cerrno>
 #include <charconv>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
@@ -22,6 +24,11 @@
 #include <unordered_map>
 #include <utility>
 #include <vector>
+
+#if defined(__APPLE__)
+#include <locale.h>
+#include <xlocale.h>
+#endif
 
 #include "asset_path.h"
 #include "image_decoder.h"
@@ -213,7 +220,7 @@ class StatementReader
     {
         lineNumber = line_++;
         const std::size_t start = pos_;
-        const std::size_t limit = std::min(text_.size(), start + kMaxLineBytes + 1);
+        const std::size_t limit = std::min(text_.size(), static_cast<std::size_t>(start + kMaxLineBytes + 1));
         std::size_t end = start;
         while (end < limit && text_[end] != '\n' && text_[end] != '\r')
         {
@@ -266,6 +273,41 @@ std::string quoted(std::string_view token)
     return "'" + std::string(token) + "'";
 }
 
+// Parses a decimal float the way std::from_chars does, for a body with no sign.
+// Apple's libc++ has no from_chars overload for float, so there strtof_l runs in
+// the C locale. The callers reject hex, nan, inf and commas before this point.
+std::from_chars_result parseFloatChars(std::string_view body, float & value)
+{
+#if defined(__APPLE__)
+    static const locale_t cLocale = newlocale(LC_ALL_MASK, "C", static_cast<locale_t>(nullptr));
+    std::from_chars_result out{body.data(), std::errc{}};
+    if (std::isspace(static_cast<unsigned char>(body.front())) != 0)
+    {
+        out.ec = std::errc::invalid_argument;
+        return out;
+    }
+    const std::string buffer(body);
+    char * end = nullptr;
+    errno = 0;
+    value = strtof_l(buffer.c_str(), &end, cLocale);
+    if (end == buffer.c_str())
+    {
+        out.ec = std::errc::invalid_argument;
+    }
+    else
+    {
+        out.ptr = body.data() + (end - buffer.c_str());
+        if (errno == ERANGE)
+        {
+            out.ec = std::errc::result_out_of_range;
+        }
+    }
+    return out;
+#else
+    return std::from_chars(body.data(), body.data() + body.size(), value);
+#endif
+}
+
 float parseFloat(std::string_view token, Where where)
 {
     std::string_view body = token;
@@ -296,7 +338,7 @@ float parseFloat(std::string_view token, Where where)
     }
     float value = 0.0f;
     const char * last = body.data() + body.size();
-    const std::from_chars_result result = std::from_chars(body.data(), last, value);
+    const std::from_chars_result result = parseFloatChars(body, value);
     if (result.ec == std::errc::result_out_of_range)
     {
         fail(where, quoted(token) + " is out of range for a 32-bit float");
