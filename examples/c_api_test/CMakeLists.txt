@@ -8,6 +8,11 @@ add_executable(sabercat_c_api_test main.c)
 set_target_properties(sabercat_c_api_test PROPERTIES C_STANDARD 99 C_STANDARD_REQUIRED ON)
 add_dependencies(sabercat_c_api_test sabercat_shaders)
 target_link_libraries(sabercat_c_api_test PRIVATE sabercat_c)
+# main.c calls sqrtf. Windows has it in the C runtime; on Linux it is in libm, which
+# a C-only link does not pull in (the C++ tests get it through libstdc++).
+if(UNIX)
+    target_link_libraries(sabercat_c_api_test PRIVATE m)
+endif()
 
 target_compile_definitions(sabercat_c_api_test PRIVATE
     SHADER_DIR="${SABERCAT_SHADER_DIR}"
