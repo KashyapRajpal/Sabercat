@@ -3,10 +3,10 @@
 
 name: build
 
-# Builds Sabercat on Windows, runs the CPU unit tests and checks that the install
-# step works. The GPU tests are not run here: hosted GitHub runners have no GPU,
-# and the examples/*_test programs (registered with CTest in tests/integration)
-# need a Vulkan 1.3 device. Run them locally with:
+# Builds Sabercat on Windows (build) and Linux (linux), runs the CPU unit tests and
+# checks that the install step works. The GPU tests are not run here: hosted GitHub
+# runners have no GPU, and the examples/*_test programs (registered with CTest in
+# tests/integration) need a Vulkan 1.4 device. Run them locally with:
 #   ctest --test-dir build -C Release -L gpu --output-on-failure
 
 on:
@@ -29,7 +29,7 @@ jobs:
           submodules: recursive
 
       # Installs the full Vulkan SDK (stripdown is off by default), which ships
-      # slangc.exe and the Vulkan 1.3 headers that the shader build needs. The
+      # slangc.exe and the Vulkan 1.4 headers that the shader build needs. The
       # version matches the local development SDK (1.4.309.0).
       - name: Install Vulkan SDK
         uses: jakoch/install-vulkan-sdk-action@37effcfa045411f8bfbbda26df2fd1b3bf3436fa # v1.6.0
@@ -56,3 +56,84 @@ jobs:
       # install rules. Nothing is uploaded.
       - name: Install (staging)
         run: cmake --install build --config Release --prefix "${{ github.workspace }}/staging"
+
+  linux:
+    # Ubuntu 22.04 is the build baseline (glibc 2.35), so the Linux packages also run
+    # on newer systems. The CPU tests need no GPU; the SDK supplies slangc and headers.
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04]
+        compiler: [gcc-12, clang]
+        config: [Debug, Release]
+    runs-on: ${{ matrix.os }}
+    name: linux (${{ matrix.compiler }}, ${{ matrix.config }})
+    defaults:
+      run:
+        shell: bash
+    steps:
+      # Recursive, because external/ holds submodules (spz, and others).
+      - name: Checkout (with submodules)
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          submodules: recursive
+
+      # The same SDK version as the Windows job. The action exports VULKAN_SDK, which
+      # the CMake Vulkan lookup and slangc use. The SDK's bin/ holds slangc on Linux.
+      - name: Install Vulkan SDK
+        uses: jakoch/install-vulkan-sdk-action@37effcfa045411f8bfbbda26df2fd1b3bf3436fa # v1.6.0
+        with:
+          vulkan_version: 1.4.309.0
+
+      # zlib1g-dev: off Windows the system zlib is required. The X11 and Wayland
+      # packages build GLFW, which is fetched (see Configure), not installed.
+      - name: Install packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build pkg-config zlib1g-dev \
+            libx11-dev libxrandr-dev libxinerama-dev libxcursor-dev libxi-dev \
+            libxkbcommon-dev libwayland-dev wayland-protocols xvfb \
+            clang gcc-12 g++-12
+
+      # The system glfw3, zstd and glm are disabled, so the build uses only the pinned
+      # sources (GLFW and zstd are fetched; glm comes from the Vulkan SDK or is fetched).
+      # The SPIR-V manifest is checked against SDK 1.4.309.0 and must be present.
+      - name: Configure
+        env:
+          CC: ${{ matrix.compiler == 'clang' && 'clang' || 'gcc-12' }}
+          CXX: ${{ matrix.compiler == 'clang' && 'clang++' || 'g++-12' }}
+        run: >-
+          cmake -S . -B build -G Ninja
+          -DCMAKE_BUILD_TYPE=${{ matrix.config }}
+          -DSABERCAT_SPIRV_MANIFEST_SDK=1.4.309.0
+          -DSABERCAT_SPIRV_MANIFEST_REQUIRED=ON
+          -DCMAKE_DISABLE_FIND_PACKAGE_glfw3=ON
+          -DCMAKE_DISABLE_FIND_PACKAGE_zstd=ON
+          -DCMAKE_DISABLE_FIND_PACKAGE_glm=ON
+
+      - name: Build
+        run: cmake --build build --parallel 2>&1 | tee build.log
+
+      # The CPU-only tests (label cpu) need no GPU. The GPU tests (label gpu) stay local.
+      - name: Unit tests
+        run: ctest --test-dir build -L cpu --output-on-failure 2>&1 | tee ctest.log
+
+      # Installs the build into a staging directory to check the install rules.
+      # Nothing is uploaded.
+      - name: Install (staging)
+        run: cmake --install build --config ${{ matrix.config }} --prefix "${{ github.workspace }}/staging"
+
+      # The logs of a failed run, for diagnosis. Kept for 14 days.
+      - name: Upload logs on failure
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: linux-logs-${{ matrix.compiler }}-${{ matrix.config }}
+          path: |
+            build.log
+            ctest.log
+            build/CMakeFiles/CMakeOutput.log
+            build/CMakeFiles/CMakeError.log
+            build/Testing/Temporary/LastTest.log
+          if-no-files-found: warn
+          retention-days: 14
