@@ -125,6 +125,25 @@ jobs:
       - name: Install (staging)
         run: cmake --install build --config ${{ matrix.config }} --prefix "${{ github.workspace }}/staging"
 
+      # Packs the staging tree into dist/ (gcc-12 Release only, one package for Linux).
+      # <version> in the names is replaced with the version from CMakeLists.txt.
+      - name: Package (gcc-12 Release)
+        if: matrix.compiler == 'gcc-12' && matrix.config == 'Release'
+        run: >-
+          python3 tools/package/package_posix.py
+          --staging "${{ github.workspace }}/staging"
+          --out "dist/sabercat-<version>-linux-x64.tar.gz"
+          --name "sabercat-<version>-linux-x64"
+
+      - name: Upload package (gcc-12 Release)
+        if: matrix.compiler == 'gcc-12' && matrix.config == 'Release'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: sabercat-linux-x64
+          path: dist/*.tar.gz
+          if-no-files-found: error
+          retention-days: 14
+
       # The logs of a failed run, for diagnosis. Kept for 14 days.
       - name: Upload logs on failure
         if: failure()
@@ -200,3 +219,20 @@ jobs:
       # Installs the build into a staging directory to check the install rules.
       - name: Install (staging)
         run: cmake --install build --config Release --prefix "${{ github.workspace }}/staging"
+
+      # Packs the staging tree into dist/. <version> is replaced with the version from
+      # CMakeLists.txt.
+      - name: Package
+        run: >-
+          python3 tools/package/package_posix.py
+          --staging "${{ github.workspace }}/staging"
+          --out "dist/sabercat-<version>-${{ matrix.name }}.tar.gz"
+          --name "sabercat-<version>-${{ matrix.name }}"
+
+      - name: Upload package
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: sabercat-${{ matrix.name }}
+          path: dist/*.tar.gz
+          if-no-files-found: error
+          retention-days: 14
