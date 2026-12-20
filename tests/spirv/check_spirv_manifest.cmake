@@ -19,6 +19,11 @@
 #   SLANGC               slangc path. The SDK version comes from its
 #                        VulkanSDK/<ver>/ folder; slangc -v is the fallback.
 #   RECORD               1 = write the manifest and exit 0
+#   SDK_VERSION          optional SDK version, for example 1.4.309.0. It overrides the
+#                        detection from SLANGC (CI passes it, since its SLANGC path
+#                        does not name the SDK, E40)
+#   REQUIRE_MANIFEST     1 = an unknown SDK or a missing manifest fails the check
+#                        instead of skipping it
 #
 # Manifest lines: "<sha256>  <name>", two spaces, sorted by name. A trailing
 # "  optional" lets a file be missing (the compare-app kernels exist only when
@@ -37,6 +42,9 @@ endif()
 if(NOT DEFINED RECORD)
     set(RECORD 0)
 endif()
+if(NOT DEFINED REQUIRE_MANIFEST)
+    set(REQUIRE_MANIFEST 0)
+endif()
 
 # Compare-app kernels (apps/compare/shaders/CMakeLists.txt). Only RECORD uses
 # this list, to write the optional marker. Keep it in sync with that file.
@@ -53,11 +61,16 @@ set(OPTIONAL_SHADER_NAMES
     flip_spatial_v_color.comp.spv
 )
 
-# SDK version: VulkanSDK/<ver>/ in the slangc path, else the first version-like
-# token in slangc -v. The fallback is a compiler version, so it normally finds
-# no manifest and the test skips.
+# SDK version: SDK_VERSION when given; else VulkanSDK/<ver>/ in the slangc path, else
+# the first version-like token in slangc -v. The fallback is a compiler version, so it
+# normally finds no manifest and the test skips.
 set(sdkVersion "")
-if(DEFINED SLANGC AND NOT SLANGC STREQUAL "")
+if(DEFINED SDK_VERSION AND NOT SDK_VERSION STREQUAL "")
+    if(NOT SDK_VERSION MATCHES "^[0-9]+(\\.[0-9]+)+$")
+        message(FATAL_ERROR "SDK_VERSION '${SDK_VERSION}' is not a version such as 1.4.309.0")
+    endif()
+    set(sdkVersion "${SDK_VERSION}")
+elseif(DEFINED SLANGC AND NOT SLANGC STREQUAL "")
     execute_process(
         COMMAND "${SLANGC}" -v
         OUTPUT_VARIABLE slangcOut
@@ -76,6 +89,9 @@ endif()
 if(sdkVersion STREQUAL "")
     if(RECORD)
         message(FATAL_ERROR "cannot determine the SDK version from SLANGC=${SLANGC}")
+    endif()
+    if(REQUIRE_MANIFEST)
+        message(FATAL_ERROR "no SPIR-V manifest: cannot determine the SDK version (SLANGC=${SLANGC}); pass -DSDK_VERSION=<ver>")
     endif()
     message(STATUS "[SKIP] no SPIR-V manifest for SDK <unknown>")
     return()
@@ -116,6 +132,9 @@ if(RECORD)
 endif()
 
 if(NOT EXISTS "${manifestFile}")
+    if(REQUIRE_MANIFEST)
+        message(FATAL_ERROR "no SPIR-V manifest for SDK ${sdkVersion}: ${manifestFile} is missing")
+    endif()
     message(STATUS "[SKIP] no SPIR-V manifest for SDK ${sdkVersion}")
     return()
 endif()
