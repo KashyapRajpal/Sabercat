@@ -22,7 +22,7 @@ void ImGuiLayer::init(GLFWwindow * window, Renderer & renderer)
     // Uses dynamic rendering (vkCmdBeginRendering), not a VkRenderPass:
     // this renderer has none, being pure-compute otherwise, and
     // Device enables VK_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES
-    // (core in the 1.3 it targets) specifically so a UI layer never
+    // (core since Vulkan 1.3; Sabercat targets 1.4) specifically so a UI layer never
     // needs one.
     VkDescriptorPoolSize imguiPoolSizes[] = {
         {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 8},

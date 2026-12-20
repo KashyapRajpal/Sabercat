@@ -905,7 +905,7 @@ void runScene(RunContext & ctx, const SceneSpec & spec, json & sceneReport)
     Renderer renderer(spec.sizes.front().first, spec.sizes.front().second);
     if (!renderer.initialize({}, true, testShaderDir()))
     {
-        check(false, "scene '" + spec.name + "': Renderer::initialize failed (a Vulkan 1.3 device is required)");
+        check(false, "scene '" + spec.name + "': Renderer::initialize failed (a Vulkan 1.4 device is required)");
         return;
     }
     if (!ctx.deviceKnown)

@@ -25,6 +25,17 @@ VKAPI_ATTR VkBool32 VKAPI_CALL debugCallback(VkDebugUtilsMessageSeverityFlagBits
                                              const VkDebugUtilsMessengerCallbackDataEXT * data,
                                              void * /*userData*/)
 {
+    // Harmless: the implicit AMD switchable-graphics layer warns when the app
+    // requests Vulkan 1.4 (plan E13). Drop only that message.
+    if (data->pMessage != nullptr)
+    {
+        const std::string message = data->pMessage;
+        if (message.find("VK_LAYER_AMD_switchable_graphics") != std::string::npos &&
+            message.find("older than the application specified API version") != std::string::npos)
+        {
+            return VK_FALSE;
+        }
+    }
     if (severity >= VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT)
     {
         Logger::error(std::string("[validation] ") + data->pMessage);
@@ -67,6 +78,59 @@ std::string versionString(uint32_t version)
     return std::to_string(VK_API_VERSION_MAJOR(version)) + "."
            + std::to_string(VK_API_VERSION_MINOR(version)) + "."
            + std::to_string(VK_API_VERSION_PATCH(version));
+}
+
+// "M.m": the major.minor the floor is stated in (the patch is ignored).
+std::string majorMinorString(uint32_t version)
+{
+    return std::to_string(VK_API_VERSION_MAJOR(version)) + "."
+           + std::to_string(VK_API_VERSION_MINOR(version));
+}
+
+// "Vulkan M.m", or "Vulkan SC variant V M.m" for a nonzero variant.
+std::string vulkanVersionName(uint32_t version)
+{
+    const uint32_t variant = VK_API_VERSION_VARIANT(version);
+    if (variant == 0)
+    {
+        return "Vulkan " + majorMinorString(version);
+    }
+    return "Vulkan SC variant " + std::to_string(variant) + " " + majorMinorString(version);
+}
+
+// True when apiVersion is at least kRequiredVulkanApiVersion, compared by
+// major.minor only (a driver reporting 1.4.x with any patch meets 1.4). A
+// nonzero variant (Vulkan SC) never meets the floor.
+bool meetsFloor(uint32_t apiVersion)
+{
+    if (VK_API_VERSION_VARIANT(apiVersion) != 0)
+    {
+        return false;
+    }
+    const auto majorMinorKey = [](uint32_t v) {
+        return VK_API_VERSION_MAJOR(v) * 1024u + VK_API_VERSION_MINOR(v);
+    };
+    return majorMinorKey(apiVersion) >= majorMinorKey(kRequiredVulkanApiVersion);
+}
+
+// Appended to every refusal of a GPU or loader that is below the floor.
+const char * const kDriverHint = "update your graphics driver; Sabercat 1.2.0 supports Vulkan 1.3";
+
+// The loader's version, logged so a refusal can be traced to an old
+// libvulkan. vkGetInstanceProcAddr(nullptr, ...) is the only safe lookup: a
+// Vulkan 1.0 loader does not export vkEnumerateInstanceVersion.
+void logLoaderVersion()
+{
+    const auto enumerateInstanceVersion = reinterpret_cast<PFN_vkEnumerateInstanceVersion>(
+        vkGetInstanceProcAddr(VK_NULL_HANDLE, "vkEnumerateInstanceVersion"));
+    if (enumerateInstanceVersion == nullptr)
+    {
+        Logger::info("Vulkan loader version: 1.0 (vkEnumerateInstanceVersion is not exported)");
+        return;
+    }
+    uint32_t loaderVersion = 0;
+    enumerateInstanceVersion(&loaderVersion);
+    Logger::info("Vulkan loader version: " + versionString(loaderVersion));
 }
 
 // Borrowed-context checks: std::invalid_argument, because a failure is the
@@ -214,10 +278,10 @@ void validatePhysicalDevice(VkPhysicalDevice physicalDevice)
     VK_VALIDATE(physicalDevice != VK_NULL_HANDLE, "Sabercat device requirements: no physical device");
     VkPhysicalDeviceProperties props;
     vkGetPhysicalDeviceProperties(physicalDevice, &props);
-    VK_VALIDATE(props.apiVersion >= kRequiredVulkanApiVersion,
-                std::string("Sabercat device requirements: ") + props.deviceName + " supports Vulkan "
-                    + versionString(props.apiVersion) + ", Sabercat needs "
-                    + versionString(kRequiredVulkanApiVersion));
+    VK_VALIDATE(meetsFloor(props.apiVersion),
+                std::string("Sabercat device requirements: ") + props.deviceName + " supports "
+                    + vulkanVersionName(props.apiVersion) + ", Sabercat needs "
+                    + majorMinorString(kRequiredVulkanApiVersion) + " (" + kDriverHint + ")");
     VK_VALIDATE(props.limits.maxComputeWorkGroupInvocations >= kRequiredComputeWorkGroupInvocations,
                 std::string("Sabercat device requirements: ") + props.deviceName + " allows "
                     + std::to_string(props.limits.maxComputeWorkGroupInvocations)
@@ -432,9 +496,12 @@ void validateBorrowedContext(const VulkanContext & context, const EnabledDeviceF
 
     // Declarations: the API version, and each feature declared enabled must
     // at least be supported (an owner cannot have enabled the unsupported).
-    require(enabled.apiVersion >= kRequiredVulkanApiVersion,
-            "declared apiVersion " + versionString(enabled.apiVersion) + " is below the required "
-                + versionString(kRequiredVulkanApiVersion)
+    require(VK_API_VERSION_VARIANT(enabled.apiVersion) == 0,
+            "declared apiVersion is " + vulkanVersionName(enabled.apiVersion)
+                + "; Sabercat needs standard Vulkan " + majorMinorString(kRequiredVulkanApiVersion));
+    require(meetsFloor(enabled.apiVersion),
+            "declared apiVersion " + majorMinorString(enabled.apiVersion) + " is below the required "
+                + majorMinorString(kRequiredVulkanApiVersion)
                 + " (EnabledDeviceFeatures::apiVersion must be the instance's apiVersion)");
     const SupportedFeatures supported(context.physicalDevice);
     require(!enabled.shaderBufferFloat32AtomicAdd || supported.atomicAdd(),
@@ -533,7 +600,7 @@ void Device::createInstance(const std::vector<const char *> & instanceExtensions
     appInfo.applicationVersion = VK_MAKE_VERSION(0, 1, 0);
     appInfo.pEngineName = "Sabercat";
     appInfo.engineVersion = VK_MAKE_VERSION(0, 1, 0);
-    appInfo.apiVersion = VK_API_VERSION_1_3;
+    appInfo.apiVersion = kRequiredVulkanApiVersion;
 
     VkInstanceCreateInfo createInfo{};
     createInfo.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
@@ -595,6 +662,8 @@ void Device::setupDebugMessenger()
 
 void Device::pickPhysicalDevice()
 {
+    logLoaderVersion();
+
     uint32_t count = 0;
     vkEnumeratePhysicalDevices(m_context.instance, &count, nullptr);
     VK_VALIDATE(count > 0, "No Vulkan-capable GPU found");
@@ -602,20 +671,67 @@ void Device::pickPhysicalDevice()
     std::vector<VkPhysicalDevice> devices(count);
     vkEnumeratePhysicalDevices(m_context.instance, &count, devices.data());
 
-    // Prefer a discrete GPU; fall back to the first device otherwise.
+    // Preference: a discrete GPU, then an integrated or virtual GPU, then a
+    // CPU device (software, e.g. lavapipe). Only devices that meet the floor
+    // are candidates. Hardware GPUs below the floor are named in a warning,
+    // so a fallback to software is never silent.
+    VkPhysicalDevice discrete = VK_NULL_HANDLE;
+    VkPhysicalDevice integrated = VK_NULL_HANDLE;
+    VkPhysicalDevice cpu = VK_NULL_HANDLE;
+    std::string skipped;
+    std::string listing;
     for (const auto & device : devices)
     {
         VkPhysicalDeviceProperties props;
         vkGetPhysicalDeviceProperties(device, &props);
+        listing += "\n  " + std::string(props.deviceName) + ": " + vulkanVersionName(props.apiVersion);
+
+        const bool isCpu = props.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU;
+        if (!meetsFloor(props.apiVersion))
+        {
+            if (!isCpu)
+            {
+                skipped += "\n  " + std::string(props.deviceName) + " (" + vulkanVersionName(props.apiVersion)
+                           + ")";
+            }
+            continue;
+        }
         if (props.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU)
         {
-            m_context.physicalDevice = device;
-            break;
+            if (discrete == VK_NULL_HANDLE)
+            {
+                discrete = device;
+            }
+        }
+        else if (isCpu)
+        {
+            if (cpu == VK_NULL_HANDLE)
+            {
+                cpu = device;
+            }
+        }
+        else if (integrated == VK_NULL_HANDLE)
+        {
+            integrated = device;
         }
     }
+
+    if (!skipped.empty())
+    {
+        Logger::warning("Skipped GPUs below Vulkan " + majorMinorString(kRequiredVulkanApiVersion) + ":"
+                        + skipped + "\n  " + kDriverHint);
+    }
+
+    m_context.physicalDevice = discrete != VK_NULL_HANDLE ? discrete : integrated;
     if (m_context.physicalDevice == VK_NULL_HANDLE)
     {
-        m_context.physicalDevice = devices[0];
+        m_context.physicalDevice = cpu;
+        VK_VALIDATE(m_context.physicalDevice != VK_NULL_HANDLE,
+                    "No GPU meets the Sabercat floor. Sabercat needs "
+                        + majorMinorString(kRequiredVulkanApiVersion) + ", devices found:" + listing
+                        + "\n  " + kDriverHint);
+        Logger::warning("No hardware GPU meets Vulkan " + majorMinorString(kRequiredVulkanApiVersion)
+                        + "; rendering runs in software on a CPU device");
     }
 
     vkGetPhysicalDeviceProperties(m_context.physicalDevice, &m_properties);
@@ -631,7 +747,7 @@ void Device::queryFeatures()
     subgroupProps.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES;
 
     // Depth resolve modes are core in 1.2, so this struct is always present on
-    // a 1.3 device (capability report only).
+    // a Vulkan 1.4 device (capability report only).
     VkPhysicalDeviceDepthStencilResolveProperties depthResolveProps{};
     depthResolveProps.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_STENCIL_RESOLVE_PROPERTIES;
     depthResolveProps.pNext = &subgroupProps;
@@ -1011,7 +1127,7 @@ void Device::createAllocator()
     info.physicalDevice = m_context.physicalDevice;
     info.device = m_context.device;
     info.instance = m_context.instance;
-    info.vulkanApiVersion = VK_API_VERSION_1_3;
+    info.vulkanApiVersion = kRequiredVulkanApiVersion;
     // Buffers with SHADER_DEVICE_ADDRESS usage (acceleration-
     // structure storage, build inputs, scratch) need their memory allocated
     // with VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT, which VMA adds only with

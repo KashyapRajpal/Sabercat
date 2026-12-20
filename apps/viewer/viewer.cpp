@@ -353,7 +353,7 @@ int main(int argc, char * argv[])
     }
     else
     {
-        // Renderer::initialize logs the reason it failed (e.g. no Vulkan 1.3
+        // Renderer::initialize logs the reason it failed (e.g. no Vulkan 1.4
         // GPU) before returning false.
         initialized = renderer.initialize(instanceExtensions, validation, shaderDir);
     }

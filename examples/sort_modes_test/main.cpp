@@ -337,7 +337,7 @@ void initializeRenderer(Renderer & renderer)
 {
     if (!renderer.initialize({}, true, testShaderDir()))
     {
-        throw std::runtime_error("Renderer::initialize failed (a Vulkan 1.3 device is required)");
+        throw std::runtime_error("Renderer::initialize failed (a Vulkan 1.4 device is required)");
     }
 }
 

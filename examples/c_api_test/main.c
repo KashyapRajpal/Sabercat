@@ -3571,7 +3571,7 @@ int main(void)
         CHECK(sabercat_renderer_get_device_info(r, &info) == SABERCAT_OK
                   && info.instance != NULL && info.physical_device != NULL && info.device != NULL
                   && info.compute_queue != NULL && info.compute_queue_family != 0xFFFFFFFFu
-                  && info.vulkan_api_version >= ((1u << 22) | (3u << 12))
+                  && info.vulkan_api_version >= ((1u << 22) | (4u << 12))
                   && info.float32_atomic_add == 1 && info.struct_size == sizeof(info),
               "get_device_info returned incomplete handles");
 
@@ -3685,12 +3685,16 @@ int main(void)
         memset(&info, 0, sizeof(info));
         info.struct_size = sizeof(info);
         CHECK(sabercat_renderer_get_device_info(r, &info) == SABERCAT_OK, "get_device_info");
-        CHECK(info.vulkan_api_version >= ((1u << 22) | (3u << 12)), "device info reports Vulkan >= 1.3");
+        CHECK(info.vulkan_api_version >= ((1u << 22) | (4u << 12)), "device info reports Vulkan >= 1.4");
         desc2 = desc;
         desc2.width = W2;
         desc2.height = H2;
 
         bad = info;
+        bad.vulkan_api_version = (1u << 22) | (3u << 12); /* 1.3 */
+        CHECK(sabercat_renderer_create_borrowed(&desc2, &bad, &r2) == SABERCAT_ERROR_INVALID_ARGUMENT
+                  && r2 == NULL && strstr(sabercat_last_error(), "apiVersion") != NULL,
+              "create_borrowed with a declared Vulkan 1.3 must be INVALID_ARGUMENT");
         bad.vulkan_api_version = (1u << 22) | (2u << 12); /* 1.2 */
         CHECK(sabercat_renderer_create_borrowed(&desc2, &bad, &r2) == SABERCAT_ERROR_INVALID_ARGUMENT
                   && r2 == NULL && strstr(sabercat_last_error(), "apiVersion") != NULL,

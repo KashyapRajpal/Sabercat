@@ -368,7 +368,8 @@ SABERCAT_C_API SabercatResult sabercat_renderer_create(const SabercatRendererDes
 /* A headless renderer on a device the caller
  * created -- or another renderer's, straight from get_device_info (e.g. a
  * second image size over one scene). `device` is read as a declaration:
- * vulkan_api_version is the instance's apiVersion (>= 1.3) and
+ * vulkan_api_version is the instance's apiVersion and must be 1.4 or higher
+ * (a lower value returns INVALID_ARGUMENT, naming both versions), and
  * float32_atomic_add whether shaderBufferFloat32AtomicAdd (with
  * VK_EXT_shader_atomic_float) was enabled; ray_query (read only when
  * struct_size covers it -- a 48-byte struct declares 0) whether the ray

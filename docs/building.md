@@ -200,3 +200,5 @@ scene under `assets\` when one is present, and skip it otherwise.
 | Start-up error about the device or a Vulkan feature | The GPU or driver does not meet the requirements above. Update the driver or use a GPU that supports Vulkan 1.3. |
 | Start-up error about 256 compute invocations | The GPU reports fewer than 256 invocations per workgroup. It is not supported. |
 | Many `[validation]` lines | Expected only with the validation layer on. Read the first message; it names the object and the call. |
+
+A start-up or device message from the `VK_LAYER_AMD_switchable_graphics` layer that says it is "older than the application specified API version" is harmless. The layer is implicit on AMD systems and warns when the app requests Vulkan 1.4. The validation callback in `src/renderer/device.cpp` drops this one message, so it is not printed as a `[validation]` line. Other messages from that layer are still printed.

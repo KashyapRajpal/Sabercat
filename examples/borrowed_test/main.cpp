@@ -604,7 +604,7 @@ int main()
             const EnabledDeviceFeatures enabled = app->requirements->enabled();
             check(enabled.apiVersion == kRequiredVulkanApiVersion
                       && enabled.shaderBufferFloat32AtomicAdd && !enabled.swapchain,
-                  "DeviceRequirements: training enabled, no presentation, Vulkan 1.3");
+                  "DeviceRequirements: training enabled, no presentation, Vulkan 1.4");
             // This device asks for no mesh features, so none of the mesh bits is declared.
             check(!enabled.fragmentStoresAndAtomics && !enabled.fragmentShadingRate
                       && !enabled.sampledImageNonUniformIndexing && !enabled.samplerAnisotropy
@@ -894,7 +894,11 @@ int main()
             }
             EnabledDeviceFeatures e = enabled;
             e.apiVersion = VK_API_VERSION_1_2;
-            rejects(good, e, "declared apiVersion 1.2.0", "a declared Vulkan 1.2");
+            rejects(good, e, "declared apiVersion 1.2 is below the required 1.4", "a declared Vulkan 1.2");
+            e.apiVersion = VK_API_VERSION_1_3;
+            rejects(good, e, "declared apiVersion 1.3 is below the required 1.4", "a declared Vulkan 1.3");
+            e.apiVersion = VK_MAKE_API_VERSION(1, 1, 4, 0);
+            rejects(good, e, "Vulkan SC variant 1 1.4", "a declared Vulkan SC variant");
             e = enabled;
             e.swapchain = true;
             rejects(good, e, "no graphics queue", "a swapchain without a graphics queue");

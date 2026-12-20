@@ -266,9 +266,9 @@ void testDeviceState(Device & device)
     check(f.rayQuery == rayQuerySupported, "rayQuery != (AS + ray query + BDA support)");
     check(!f.rayQuery || f.bufferDeviceAddress, "rayQuery without bufferDeviceAddress");
     check(device.enabledFeatures().apiVersion >= kRequiredVulkanApiVersion,
-          "enabled apiVersion below the required Vulkan 1.3");
+          "enabled apiVersion below the required Vulkan 1.4");
     check(s.properties.apiVersion >= kRequiredVulkanApiVersion,
-          "GPU reports Vulkan below the required 1.3");
+          "GPU reports Vulkan below the required 1.4");
 
     std::cout << "device state: subgroup " << f.subgroupSize << " (GPU " << s.subgroup.subgroupSize
               << "), families graphics " << device.graphicsQueueFamily() << " / compute "
@@ -446,7 +446,7 @@ void testRequirements(Device & device)
                                  DeviceRequirements::Need::IfSupported,
                                  DeviceRequirements::Need::IfSupported});
     const EnabledDeviceFeatures e = all.enabled();
-    check(e.apiVersion == kRequiredVulkanApiVersion, "requirements apiVersion must be 1.3");
+    check(e.apiVersion == kRequiredVulkanApiVersion, "requirements apiVersion must be 1.4");
     // Meshes IfSupported on this GPU: the mesh bits are enabled exactly as the device reports them.
     check(e.dynamicRendering && e.fragmentStoresAndAtomics && e.samplerAnisotropy
               && e.independentBlend && e.fragmentShadingRate && e.sampledImageNonUniformIndexing,

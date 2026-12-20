@@ -501,7 +501,7 @@ std::unique_ptr<Renderer> makeRenderer()
     auto renderer = std::make_unique<Renderer>(kWidth, kHeight, DepthLayout::None);
     if (!renderer->initialize({}, true, testShaderDir()))
     {
-        throw std::runtime_error("Renderer::initialize failed (a Vulkan 1.3 device is required)");
+        throw std::runtime_error("Renderer::initialize failed (a Vulkan 1.4 device is required)");
     }
     if (!renderer->meshesSupported())
     {
