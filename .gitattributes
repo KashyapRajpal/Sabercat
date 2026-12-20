@@ -1,0 +1,3 @@
+# Scripts run on POSIX systems and in CI shells, so they keep LF line endings.
+*.sh text eol=lf
+*.py text eol=lf
