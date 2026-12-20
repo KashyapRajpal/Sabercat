@@ -5,7 +5,9 @@
 
 #include <glm/gtc/quaternion.hpp>
 
+#if defined(__SSE2__) || defined(_M_X64)
 #include <immintrin.h>
+#endif
 
 #include <algorithm>
 #include <cmath>
@@ -222,6 +224,7 @@ float sigmoid(float x)
 // for one scalar sqrt per Gaussian.
 glm::quat normalizeQuatWXYZ(float w, float x, float y, float z)
 {
+#if defined(__SSE2__) || defined(_M_X64)
     __m128 q = _mm_set_ps(z, y, x, w); // lane0=w, lane1=x, lane2=y, lane3=z
     __m128 sq = _mm_mul_ps(q, q);
 
@@ -239,6 +242,13 @@ glm::quat normalizeQuatWXYZ(float w, float x, float y, float z)
     float out[4];
     _mm_storeu_ps(out, normalized);
     return glm::quat(out[0], out[1], out[2], out[3]); // (w, x, y, z)
+#else
+    // Scalar path for non-x86 hosts (Apple silicon). It sums in the same order as the
+    // SSE2 path above: (w*w + x*x) + (y*y + z*z).
+    const float lengthSquared = (w * w + x * x) + (y * y + z * z);
+    const float invLength = 1.0f / std::sqrt(lengthSquared);
+    return glm::quat(w * invLength, x * invLength, y * invLength, z * invLength);
+#endif
 }
 
 // The reference's unpackUnorm: the low `bits` of `value` over [0, 1].
