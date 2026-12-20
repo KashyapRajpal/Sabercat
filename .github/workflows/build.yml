@@ -3,8 +3,8 @@
 
 name: build
 
-# Builds Sabercat on Windows (build) and Linux (linux), runs the CPU unit tests and
-# checks that the install step works. The GPU tests are not run here: hosted GitHub
+# Builds Sabercat on Windows (build), Linux (linux) and macOS (macos), runs the CPU unit
+# tests and checks that the install step works. The GPU tests are not run here: hosted GitHub
 # runners have no GPU, and the examples/*_test programs (registered with CTest in
 # tests/integration) need a Vulkan 1.4 device. Run them locally with:
 #   ctest --test-dir build -C Release -L gpu --output-on-failure
@@ -139,3 +139,64 @@ jobs:
             build/Testing/Temporary/LastTest.log
           if-no-files-found: warn
           retention-days: 14
+
+  macos:
+    # Intel and Apple Silicon runners, Release only. The action installs the SDK under
+    # $HOME/vulkan-sdk (outside /usr/local and /opt/homebrew, which are ignored below),
+    # and it sets VULKAN_SDK for the CMake lookup and slangc.
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: macos-x64
+            runs-on: macos-15-intel
+          - name: macos-arm64
+            runs-on: macos-15
+    runs-on: ${{ matrix.runs-on }}
+    name: ${{ matrix.name }} (Release)
+    defaults:
+      run:
+        shell: bash
+    steps:
+      # Recursive, because external/ holds submodules (spz, and others).
+      - name: Checkout (with submodules)
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          submodules: recursive
+
+      # The same SDK version and action pin as the other jobs. The macOS SDK supplies
+      # slangc, the Vulkan 1.4 headers and the loader.
+      - name: Install Vulkan SDK
+        uses: jakoch/install-vulkan-sdk-action@37effcfa045411f8bfbbda26df2fd1b3bf3436fa # v1.6.0
+        with:
+          vulkan_version: 1.4.309.0
+
+      # Ninja is installed only when the runner image lacks it.
+      - name: Install Ninja
+        run: command -v ninja >/dev/null 2>&1 || brew install ninja
+
+      # The R3 flags keep Homebrew and system packages out of the build: the system
+      # glfw3, zstd and glm are disabled, and /usr/local and /opt/homebrew are ignored
+      # by find_package. The deployment target matches the minimum macOS for the apps.
+      - name: Configure
+        run: >-
+          cmake -S . -B build -G Ninja
+          -DCMAKE_BUILD_TYPE=Release
+          -DCMAKE_OSX_DEPLOYMENT_TARGET=12.0
+          -DSABERCAT_SPIRV_MANIFEST_SDK=1.4.309.0
+          -DSABERCAT_SPIRV_MANIFEST_REQUIRED=ON
+          -DCMAKE_DISABLE_FIND_PACKAGE_glfw3=ON
+          -DCMAKE_DISABLE_FIND_PACKAGE_zstd=ON
+          -DCMAKE_DISABLE_FIND_PACKAGE_glm=ON
+          -DCMAKE_IGNORE_PREFIX_PATH="/usr/local;/opt/homebrew"
+
+      - name: Build
+        run: cmake --build build --parallel
+
+      # The CPU-only tests (label cpu) need no GPU. The GPU tests (label gpu) stay local.
+      - name: Unit tests
+        run: ctest --test-dir build -L cpu --output-on-failure
+
+      # Installs the build into a staging directory to check the install rules.
+      - name: Install (staging)
+        run: cmake --install build --config Release --prefix "${{ github.workspace }}/staging"
