@@ -72,7 +72,11 @@ std::string describe(Where where, const std::string & what)
 
 fs::path utf8Path(const std::string & text)
 {
-    return fs::path(std::u8string(reinterpret_cast<const char8_t *>(text.data()), text.size()));
+    // assign() rather than the (pointer, size) constructor: clang with libstdc++ 12 leaves
+    // basic_string<char8_t>::_M_construct<const char8_t *> unresolved at link time.
+    std::u8string utf8;
+    utf8.assign(reinterpret_cast<const char8_t *>(text.data()), text.size());
+    return fs::path(utf8);
 }
 
 // ---------------------------------------------------------------------------

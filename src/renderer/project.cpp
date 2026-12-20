@@ -406,7 +406,11 @@ std::string bytesToString(const Bytes & bytes)
 // A std::filesystem path from the UTF-8 text the project file holds.
 std::filesystem::path pathFromUtf8(const std::string & text)
 {
-    return std::filesystem::path(std::u8string(reinterpret_cast<const char8_t *>(text.data()), text.size()));
+    // assign() rather than the (pointer, size) constructor: clang with libstdc++ 12 leaves
+    // basic_string<char8_t>::_M_construct<const char8_t *> unresolved at link time.
+    std::u8string utf8;
+    utf8.assign(reinterpret_cast<const char8_t *>(text.data()), text.size());
+    return std::filesystem::path(utf8);
 }
 
 // The UTF-8 text of a path, with its native separators.

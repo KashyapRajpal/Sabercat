@@ -92,7 +92,11 @@ bool sameTransform(const LayerTransform & a, const LayerTransform & b)
 // A UTF-8 string as a path (the names and paths of the layers are UTF-8).
 fs::path utf8Path(const std::string & text)
 {
-    return fs::path(std::u8string(reinterpret_cast<const char8_t *>(text.data()), text.size()));
+    // assign() rather than the (pointer, size) constructor: clang with libstdc++ 12 leaves
+    // basic_string<char8_t>::_M_construct<const char8_t *> unresolved at link time.
+    std::u8string utf8;
+    utf8.assign(reinterpret_cast<const char8_t *>(text.data()), text.size());
+    return fs::path(utf8);
 }
 
 // The absolute form of `path`, as UTF-8 (a mesh record's sourcePath is absolute).
