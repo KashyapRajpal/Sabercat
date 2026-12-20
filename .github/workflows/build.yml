@@ -210,6 +210,7 @@ jobs:
           -DCMAKE_IGNORE_PREFIX_PATH="/usr/local;/opt/homebrew"
 
       - name: Build
+        id: build
         run: cmake --build build --parallel
 
       # The CPU-only tests (label cpu) need no GPU. The GPU tests (label gpu) stay local.
@@ -218,11 +219,13 @@ jobs:
 
       # Installs the build into a staging directory to check the install rules.
       - name: Install (staging)
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: cmake --install build --config Release --prefix "${{ github.workspace }}/staging"
 
       # Packs the staging tree into dist/. <version> is replaced with the version from
       # CMakeLists.txt.
       - name: Package
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: >-
           python3 tools/package/package_posix.py
           --staging "${{ github.workspace }}/staging"
@@ -230,6 +233,7 @@ jobs:
           --name "sabercat-<version>-${{ matrix.name }}"
 
       - name: Upload package
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: sabercat-${{ matrix.name }}
