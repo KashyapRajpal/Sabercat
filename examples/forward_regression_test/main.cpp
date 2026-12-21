@@ -463,7 +463,7 @@ Rendered renderScene(const Scene & scene)
     Renderer renderer(scene.width, scene.height);
     if (!renderer.initialize({}, true, testShaderDir()))
     {
-        throw std::runtime_error("Renderer::initialize failed (a Vulkan 1.3 device is required)");
+        throw std::runtime_error("Renderer::initialize failed (a Vulkan 1.4 device is required)");
     }
 
     GaussianHostInput input;
@@ -622,7 +622,7 @@ std::unique_ptr<Renderer> makeRenderer(const Scene & scene, DepthLayout depthLay
     auto renderer = std::make_unique<Renderer>(scene.width, scene.height, depthLayout);
     if (!renderer->initialize({}, true, testShaderDir()))
     {
-        throw std::runtime_error("Renderer::initialize failed (a Vulkan 1.3 device is required)");
+        throw std::runtime_error("Renderer::initialize failed (a Vulkan 1.4 device is required)");
     }
     renderer->setGaussians(gaussianInput(scene));
     renderer->setCamera(scene.camera);

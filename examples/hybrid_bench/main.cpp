@@ -680,7 +680,7 @@ Report runBenchmark(const BenchOptions & options, const SortChoice * choice)
     Renderer renderer(options.width, options.height);
     if (!renderer.initialize({}, true, testShaderDir()))
     {
-        throw std::runtime_error("Renderer::initialize failed (a Vulkan 1.3 device is required)");
+        throw std::runtime_error("Renderer::initialize failed (a Vulkan 1.4 device is required)");
     }
 
     Report report;

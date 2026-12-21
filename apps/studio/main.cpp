@@ -229,7 +229,7 @@ int main(int argc, char * argv[])
     }
     catch (const std::exception & e)
     {
-        // e.g. no Vulkan 1.3 GPU, or a required feature is missing: one error
+        // e.g. no Vulkan 1.4 GPU, or a required feature is missing: one error
         // naming the reason, then a clean exit.
         Logger::error(std::string("Studio: device setup failed: ") + e.what());
         renderer.shutdown();

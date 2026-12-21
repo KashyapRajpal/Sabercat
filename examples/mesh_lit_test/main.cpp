@@ -422,7 +422,7 @@ std::unique_ptr<Renderer> makeRenderer(uint32_t width, uint32_t height, const Se
     }
     else if (!renderer->initialize({}, true, testShaderDir()))
     {
-        throw std::runtime_error("Renderer::initialize failed (a Vulkan 1.3 device is required)");
+        throw std::runtime_error("Renderer::initialize failed (a Vulkan 1.4 device is required)");
     }
     renderer->setCamera(cameraFor(width, height, setup.fromBelow));
     renderer->setLights(setup.lights);

@@ -5,6 +5,10 @@
 
 #include <vulkan/vulkan.h>
 
+#if !defined(VK_VERSION_1_4)
+#error "Sabercat needs Vulkan 1.4 headers (SDK 1.4.303 or newer)"
+#endif
+
 #include <vma/vk_mem_alloc.h>
 
 #include <cstdint>
@@ -38,7 +42,7 @@ struct DeviceFeatures
     // Bindless-ready buffer addressing.
     bool bufferDeviceAddress = false;
 
-    // Core in 1.3 (Device targets VK_API_VERSION_1_3) but still an opt-in
+    // Core since Vulkan 1.3 (Device targets Vulkan 1.4) but still an opt-in
     // feature bit. Lets a UI layer (Dear ImGui) draw into the swapchain via
     // vkCmdBeginRendering instead of needing a VkRenderPass/VkFramebuffer --
     // this renderer has neither, being pure-compute otherwise.
@@ -108,9 +112,10 @@ struct DeviceFeatures
     bool independentBlend = false;
 };
 
-// The Vulkan API version Sabercat targets. A borrowed instance and
-// device must have been created for at least this version.
-constexpr uint32_t kRequiredVulkanApiVersion = VK_API_VERSION_1_3;
+// The Vulkan API version Sabercat targets and requires. A borrowed instance
+// and device must have been created for at least this version (compared by
+// major.minor; the patch is ignored).
+constexpr uint32_t kRequiredVulkanApiVersion = VK_API_VERSION_1_4;
 // tile_rasterize runs one 16x16 workgroup per tile; Vulkan only guarantees
 // 128 invocations, so this limit is checked on every device.
 constexpr uint32_t kRequiredComputeWorkGroupInvocations = 256;
