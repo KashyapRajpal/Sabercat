@@ -213,6 +213,33 @@ jobs:
         id: build
         run: cmake --build build --parallel
 
+      # SPIKE: record this runner's SPIR-V overlay from the shaders it just built, so the
+      # unit test below checks against it, and upload it to compare the two macOS jobs.
+      - name: SPIKE record macOS overlay
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: |
+          slangc="$(sed -n 's/^SLANGC:[A-Za-z]*=//p' build/CMakeCache.txt | head -1)"
+          echo "slangc: $slangc"
+          cmake -DRECORD=1 -DRECORD_OVERLAY=1 -DPLATFORM=macos -DSDK_VERSION=1.4.309.0 \
+            -DSABERCAT_SHADER_DIR="${{ github.workspace }}/build/shaders" \
+            -DMANIFEST_DIR=tests/spirv \
+            -DSLANGC="$slangc" \
+            -P tests/spirv/check_spirv_manifest.cmake
+          if [ -f tests/spirv/manifest-sdk-1.4.309.0.macos.txt ]; then
+            cat tests/spirv/manifest-sdk-1.4.309.0.macos.txt
+          else
+            echo "no overlay written"
+          fi
+
+      - name: SPIKE upload macOS overlay
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: spirv-overlay-${{ matrix.name }}
+          path: tests/spirv/manifest-sdk-1.4.309.0.macos.txt
+          if-no-files-found: warn
+          retention-days: 14
+
       # The CPU-only tests (label cpu) need no GPU. The GPU tests (label gpu) stay local.
       - name: Unit tests
         run: ctest --test-dir build -L cpu --output-on-failure
