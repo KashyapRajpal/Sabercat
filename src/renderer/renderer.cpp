@@ -7,6 +7,7 @@
 #include <array>
 #include <cctype>
 #include <cstring>
+#include <memory>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -15,6 +16,7 @@
 #include "sabercat/borrowed.h"
 #include "sabercat/buffer.h"
 #include "sabercat/camera.h"
+#include "sabercat/command_buffer.h"
 #include "sabercat/debug_visualizer.h"
 #include "sabercat/device.h"
 #include "sabercat/edit_pass.h"
@@ -39,6 +41,7 @@
 #include "present_blit.h"
 #include "scene_acceleration_structure.h"
 #include "surface_format.h"
+#include "vk_owned.h"
 
 namespace sabercat
 {
@@ -526,14 +529,25 @@ class Renderer::Impl
     {
         // One command pool per frame-in-flight (design rule 4): never reuse
         // Device::m_transferPool, which is load-time-only, not the render
-        // recording path.
-        VkCommandPool pool = VK_NULL_HANDLE;
+        // recording path. cmd is allocated from pool and freed with it.
+        OwnedCommandPool pool;
         VkCommandBuffer cmd = VK_NULL_HANDLE;
-        VkSemaphore imageAvailable = VK_NULL_HANDLE;
-        VkFence inFlight = VK_NULL_HANDLE;
+        OwnedSemaphore imageAvailable;
+        OwnedFence inFlight;
+
+        // present() bridge, created only when bridgeEnabled (see
+        // createFrameContexts). Members are destroyed in reverse order, so
+        // bridgeCmd (declared after bridgePool) goes before its pool.
+        OwnedSemaphore presentDone;
+        OwnedCommandPool bridgePool;
+        std::unique_ptr<CommandBuffer> bridgeCmd;
+        OwnedFence bridgeFence;
     };
     FrameContext frames[kMaxFramesInFlight];
     uint32_t currentFrame = 0;
+    // True when graphicsQueue() and submitQueue() are different queues, so
+    // present() must order submitQueue() work after its present batch.
+    bool bridgeEnabled = false;
 
     bool surfaceAttached() const
     {
@@ -718,57 +732,64 @@ void Renderer::Impl::destroySwapchain()
 
 void Renderer::Impl::createFrameContexts()
 {
-    VkCommandPoolCreateInfo poolInfo{};
-    poolInfo.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
-    poolInfo.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
-    poolInfo.queueFamilyIndex = device.graphicsQueueFamily();
-
-    VkSemaphoreCreateInfo semInfo{};
-    semInfo.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
-
-    VkFenceCreateInfo fenceInfo{};
-    fenceInfo.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
-    fenceInfo.flags = VK_FENCE_CREATE_SIGNALED_BIT; // first wait() doesn't block forever
+    // The bridge exists only when present and the rest of the work are on
+    // different queues. A single-queue device creates none of the bridge objects.
+    bridgeEnabled = device.graphicsQueue() != device.submitQueue();
 
     for (auto & frame : frames)
     {
-        VK_CHECK(vkCreateCommandPool(device.handle(), &poolInfo, nullptr, &frame.pool),
-                 "Failed to create per-frame command pool");
+        frame.pool = makeCommandPool(device.handle(),
+                                     device.graphicsQueueFamily(),
+                                     VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT);
 
         VkCommandBufferAllocateInfo cmdInfo{};
         cmdInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
-        cmdInfo.commandPool = frame.pool;
+        cmdInfo.commandPool = frame.pool.get();
         cmdInfo.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
         cmdInfo.commandBufferCount = 1;
         VK_CHECK(vkAllocateCommandBuffers(device.handle(), &cmdInfo, &frame.cmd),
                  "Failed to allocate per-frame command buffer");
 
-        VK_CHECK(vkCreateSemaphore(device.handle(), &semInfo, nullptr, &frame.imageAvailable),
-                 "Failed to create imageAvailable semaphore");
-        VK_CHECK(vkCreateFence(device.handle(), &fenceInfo, nullptr, &frame.inFlight),
-                 "Failed to create inFlight fence");
+        frame.imageAvailable = makeSemaphore(device.handle());
+        // Created signaled so the first wait() doesn't block forever.
+        frame.inFlight = makeFence(device.handle(), true);
+
+        if (bridgeEnabled)
+        {
+            frame.presentDone = makeSemaphore(device.handle());
+            frame.bridgePool = makeCommandPool(device.handle(), device.submitQueueFamily(), 0);
+            frame.bridgeCmd = std::make_unique<CommandBuffer>(device.handle(),
+                                                              frame.bridgePool.get());
+            // Created signaled for the same reason as inFlight.
+            frame.bridgeFence = makeFence(device.handle(), true);
+
+            // The bridge batch has no work of its own. Recorded once and
+            // resubmitted, so it carries no ONE_TIME_SUBMIT flag.
+            frame.bridgeCmd->begin(0);
+            Device::recordGlobalBarrier(frame.bridgeCmd->getHandle());
+            frame.bridgeCmd->end();
+        }
     }
 }
 
 void Renderer::Impl::destroyFrameContexts()
 {
+    // Callers wait for the device to go idle first. Per frame, the bridge
+    // command buffer goes before its pool, and the rest is released in any
+    // order. A null owner is a no-op, so this is safe to call twice.
     for (auto & frame : frames)
     {
-        if (frame.inFlight != VK_NULL_HANDLE)
-        {
-            vkDestroyFence(device.handle(), frame.inFlight, nullptr);
-        }
-        if (frame.imageAvailable != VK_NULL_HANDLE)
-        {
-            vkDestroySemaphore(device.handle(), frame.imageAvailable, nullptr);
-        }
+        frame.bridgeCmd.reset();
+        frame.bridgeFence.reset();
+        frame.bridgePool.reset();
+        frame.presentDone.reset();
+        frame.inFlight.reset();
+        frame.imageAvailable.reset();
         // Destroying the pool frees the command buffer allocated from it too.
-        if (frame.pool != VK_NULL_HANDLE)
-        {
-            vkDestroyCommandPool(device.handle(), frame.pool, nullptr);
-        }
-        frame = FrameContext{};
+        frame.pool.reset();
+        frame.cmd = VK_NULL_HANDLE;
     }
+    bridgeEnabled = false;
 }
 
 void Renderer::Impl::recreateSwapchain(uint32_t width, uint32_t height)
@@ -2552,12 +2573,20 @@ void Renderer::present()
     Impl::FrameContext & frame = m_impl->frames[m_impl->currentFrame];
     VkDevice dev = m_impl->device.handle();
 
-    VK_CHECK(vkWaitForFences(dev, 1, &frame.inFlight, VK_TRUE, UINT64_MAX),
+    // The bridge fence also covers the last bridge batch this slot submitted:
+    // it must finish before presentDone is signaled again.
+    VkFence waitFences[2] = {frame.inFlight.get(), frame.bridgeFence.get()};
+    VK_CHECK(vkWaitForFences(dev, m_impl->bridgeEnabled ? 2u : 1u, waitFences, VK_TRUE,
+                             UINT64_MAX),
              "Failed to wait for in-flight fence");
 
     uint32_t imageIndex = 0;
-    VkResult acquireResult = vkAcquireNextImageKHR(
-        dev, m_impl->swapchain, UINT64_MAX, frame.imageAvailable, VK_NULL_HANDLE, &imageIndex);
+    VkResult acquireResult = vkAcquireNextImageKHR(dev,
+                                                   m_impl->swapchain,
+                                                   UINT64_MAX,
+                                                   frame.imageAvailable.get(),
+                                                   VK_NULL_HANDLE,
+                                                   &imageIndex);
     if (acquireResult == VK_ERROR_OUT_OF_DATE_KHR)
     {
         recreate();
@@ -2566,7 +2595,7 @@ void Renderer::present()
     VK_VALIDATE(acquireResult == VK_SUCCESS || acquireResult == VK_SUBOPTIMAL_KHR,
                 "Failed to acquire swapchain image");
 
-    VK_CHECK(vkResetFences(dev, 1, &frame.inFlight), "Failed to reset in-flight fence");
+    VK_CHECK(vkResetFences(dev, 1, frame.inFlight.ptr()), "Failed to reset in-flight fence");
     VK_CHECK(vkResetCommandBuffer(frame.cmd, 0), "Failed to reset per-frame command buffer");
 
     VkCommandBufferBeginInfo beginInfo{};
@@ -2725,18 +2754,52 @@ void Renderer::present()
     VkSubmitInfo submitInfo{};
     submitInfo.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
     submitInfo.waitSemaphoreCount = 1;
-    submitInfo.pWaitSemaphores = &frame.imageAvailable;
+    submitInfo.pWaitSemaphores = frame.imageAvailable.ptr();
     submitInfo.pWaitDstStageMask = &waitStage;
     submitInfo.commandBufferCount = 1;
     submitInfo.pCommandBuffers = &frame.cmd;
-    submitInfo.signalSemaphoreCount = 1;
     // The imageAvailable wait orders this signal after the previous present
     // of imageIndex. The frame fence alone cannot establish that ordering.
     const VkSemaphore presentReady = m_impl->presentReady[imageIndex];
-    submitInfo.pSignalSemaphores = &presentReady;
+    // With the bridge, the same batch also signals presentDone, which the
+    // bridge submit below consumes.
+    const VkSemaphore signalSemaphores[2] = {presentReady, frame.presentDone.get()};
+    submitInfo.signalSemaphoreCount = m_impl->bridgeEnabled ? 2u : 1u;
+    submitInfo.pSignalSemaphores = signalSemaphores;
 
-    VK_CHECK(vkQueueSubmit(m_impl->device.graphicsQueue(), 1, &submitInfo, frame.inFlight),
+    VK_CHECK(vkQueueSubmit(m_impl->device.graphicsQueue(), 1, &submitInfo, frame.inFlight.get()),
              "Failed to submit frame command buffer");
+
+    if (m_impl->bridgeEnabled)
+    {
+        // Present bridge (two queues only). The present batch runs on
+        // graphicsQueue(), while the other Sabercat work runs on submitQueue().
+        // This batch waits presentDone, which the graphics submit signals, so
+        // it cannot start until the present batch has finished. The wait's
+        // second scope (ALL_COMMANDS) covers every command later in submission
+        // order on submitQueue(), so all later submissions are ordered after the
+        // present batch, and the global barrier makes its writes visible. It
+        // carries that barrier and nothing else. presentDone is consumed here exactly
+        // once, with no CPU wait. bridgeFence is waited at the top of this
+        // slot's next use, so presentDone is unsignaled again before the next
+        // graphics submit signals it. Only this success path resets the fence
+        // and submits, so the early returns above leave the bridge untouched.
+        VK_CHECK(vkResetFences(dev, 1, frame.bridgeFence.ptr()),
+                 "Failed to reset present bridge fence");
+
+        const VkPipelineStageFlags bridgeWaitStage = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+        const VkCommandBuffer bridgeCommand = frame.bridgeCmd->getHandle();
+        VkSubmitInfo bridgeSubmit{};
+        bridgeSubmit.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+        bridgeSubmit.waitSemaphoreCount = 1;
+        bridgeSubmit.pWaitSemaphores = frame.presentDone.ptr();
+        bridgeSubmit.pWaitDstStageMask = &bridgeWaitStage;
+        bridgeSubmit.commandBufferCount = 1;
+        bridgeSubmit.pCommandBuffers = &bridgeCommand;
+        VK_CHECK(vkQueueSubmit(m_impl->device.submitQueue(), 1, &bridgeSubmit,
+                               frame.bridgeFence.get()),
+                 "Failed to submit present bridge");
+    }
 
     VkPresentInfoKHR presentInfo{};
     presentInfo.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR;
