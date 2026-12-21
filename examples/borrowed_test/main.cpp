@@ -879,11 +879,26 @@ void testTwoQueuePresent()
 
     const Scene scene = makeScene();
     r.setGaussians(prefixInput(scene, kTotal));
-    const auto frame = [&r]()
+    // present() returns void and throws on failure: count the throws so the test fails
+    // on its own assertions, not only on validation output.
+    int presentFailures = 0;
+    const auto present = [&r, &presentFailures]()
+    {
+        try
+        {
+            r.present();
+        }
+        catch (const std::exception & e)
+        {
+            ++presentFailures;
+            std::printf("    present() threw: %s\n", e.what());
+        }
+    };
+    const auto frame = [&r, &present]()
     {
         r.setCamera(makeCamera(r.width(), r.height()));
         r.forward();
-        r.present();
+        present();
     };
 
     for (int i = 0; i < 60; ++i)
@@ -891,8 +906,8 @@ void testTwoQueuePresent()
         glfwPollEvents();
         frame();
     }
-    r.present(); // a second present with no forward in between
-    r.present();
+    present(); // a second present with no forward in between
+    present();
 
     // Resize: the renderer follows the window once the swapchain is rebuilt.
     const int targetW = 300, targetH = 170;
@@ -914,6 +929,14 @@ void testTwoQueuePresent()
     const bool followed = framebufferResized && r.width() == uint32_t(targetW)
                           && r.height() == uint32_t(targetH)
                           && image.size() == size_t(targetW) * size_t(targetH) * 4;
+    bool anyNonZero = false;
+    for (size_t i = 0; i < image.size() && !anyNonZero; ++i)
+    {
+        anyNonZero = image[i] != 0.0f;
+    }
+
+    check(presentFailures == 0, "every present() succeeded");
+    check(anyNonZero, "readImage() returned an image with non-zero contents");
 
     r.shutdown(); // releases the surface through the callback given to attachSurface
     check(followed, "borrowed two-queue present: 60 frames, double present, resize, shutdown "
@@ -938,11 +961,14 @@ int main()
             std::printf("[FAIL] reference renderer initialize\n");
             return 1;
         }
+        // Section 7 owns its own instance and device, so it runs whether or not the
+        // device has fp32 buffer atomics (the early return below skips the rest).
+        testTwoQueuePresent();
         if (!ref.backwardSupported())
         {
             std::printf("[SKIP] device lacks fp32 buffer atomics\n");
             ref.shutdown();
-            return 0;
+            return g_failures == 0 ? 0 : 1;
         }
         ref.setCamera(makeCamera(kWidth, kHeight));
         ref.setGaussians(prefixInput(scene, 5));
@@ -1300,8 +1326,6 @@ int main()
         b.shutdown();
         app.reset(); // the owner destroys its device after every borrower
         ref.shutdown();
-
-        testTwoQueuePresent();
     }
     catch (const std::exception & e)
     {

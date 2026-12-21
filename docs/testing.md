@@ -180,9 +180,11 @@ Two ctest entries, `borrowed_test_syncval` and `renderer_test_syncval` (label `g
 borrowed and renderer checks again with the Khronos validation layer's synchronization validation
 switched on through `VK_LAYER_ENABLES`. The layer reads that variable when the instance is
 created, so the owned and the borrowed instance are both covered. A run fails on any `[validation]`
-line or any `SYNC-HAZARD` message.
+line or any `SYNC-HAZARD` message. Select them with `ctest -L syncval`, and exclude them with
+`ctest -LE syncval` on hosts without the validation layer.
 
 The borrowed test also has a two-queue present case (section 7): the program makes its own
 instance, device and hidden window, and puts the graphics and compute queues on two queues of one
 family. It prints `[SKIP]` without a display, or when no family with graphics, compute and
-presentation holds two queues.
+presentation holds two queues. Section 7 now runs even when the device lacks fp32 atomics, because
+it does not depend on the reference renderer.
