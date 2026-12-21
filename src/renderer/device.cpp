@@ -12,6 +12,7 @@
 #include "sabercat/logger.h"
 #include "sabercat/vk_check.h"
 
+#include "known_vulkan_messages.h"
 #include "queue_selection.h"
 
 namespace sabercat
@@ -27,16 +28,9 @@ VKAPI_ATTR VkBool32 VKAPI_CALL debugCallback(VkDebugUtilsMessageSeverityFlagBits
                                              const VkDebugUtilsMessengerCallbackDataEXT * data,
                                              void * /*userData*/)
 {
-    // Harmless: the implicit AMD switchable-graphics layer warns when the app
-    // requests Vulkan 1.4 (plan E13). Drop only that message.
-    if (data->pMessage != nullptr)
+    if (isKnownHarmlessVulkanMessage(data ? data->pMessage : nullptr))
     {
-        const std::string message = data->pMessage;
-        if (message.find("VK_LAYER_AMD_switchable_graphics") != std::string::npos &&
-            message.find("older than the application specified API version") != std::string::npos)
-        {
-            return VK_FALSE;
-        }
+        return VK_FALSE;
     }
     if (severity >= VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT)
     {

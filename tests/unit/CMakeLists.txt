@@ -139,6 +139,7 @@ add_executable(sabercat_unit_test
     test_file_dialog.cpp
     test_gizmo.cpp
     test_gizmo_targets.cpp
+    test_known_vulkan_messages.cpp
     test_mesh_placement.cpp
     test_orbit_camera.cpp
     test_queue_selection.cpp

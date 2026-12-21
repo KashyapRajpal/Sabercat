@@ -59,6 +59,8 @@
 #include "sabercat/scene_loader.h"
 #include "sabercat/shader_compiler.h"
 
+#include "../../src/renderer/known_vulkan_messages.h"
+
 using namespace sabercat;
 
 namespace
@@ -635,7 +637,11 @@ VKAPI_ATTR VkBool32 VKAPI_CALL appDebugCallback(VkDebugUtilsMessageSeverityFlagB
                                                 VkDebugUtilsMessageTypeFlagsEXT,
                                                 const VkDebugUtilsMessengerCallbackDataEXT * data, void *)
 {
-    if (severity >= VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT)
+    if (sabercat::isKnownHarmlessVulkanMessage(data ? data->pMessage : nullptr))
+    {
+        return VK_FALSE;
+    }
+    if (severity >= VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT && data != nullptr && data->pMessage != nullptr)
     {
         std::printf("[validation] %s\n", data->pMessage);
     }

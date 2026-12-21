@@ -52,6 +52,8 @@
 #include "sabercat/gaussian_cloud.h"
 #include "sabercat/renderer.h"
 
+#include "../../src/renderer/known_vulkan_messages.h"
+
 #ifdef SABERCAT_BORROWED_TEST_GLFW
 #include <GLFW/glfw3.h>
 #endif
@@ -227,15 +229,9 @@ VKAPI_ATTR VkBool32 VKAPI_CALL appDebugCallback(VkDebugUtilsMessageSeverityFlagB
                                                 const VkDebugUtilsMessengerCallbackDataEXT * data,
                                                 void *)
 {
-    if (data != nullptr && data->pMessage != nullptr)
+    if (sabercat::isKnownHarmlessVulkanMessage(data ? data->pMessage : nullptr))
     {
-        const std::string message = data->pMessage;
-        // Harmless implicit AMD layer warning at Vulkan 1.4 (same filter as src/renderer/device.cpp).
-        if (message.find("VK_LAYER_AMD_switchable_graphics") != std::string::npos &&
-            message.find("older than the application specified API version") != std::string::npos)
-        {
-            return VK_FALSE;
-        }
+        return VK_FALSE;
     }
     if (severity >= VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT && data != nullptr && data->pMessage != nullptr)
     {

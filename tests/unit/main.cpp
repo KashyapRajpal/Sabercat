@@ -27,6 +27,7 @@ void testFileDialog(Context & ctx);
 void testFileAssociation(Context & ctx);
 void testSurfaceFormat(Context & ctx);
 void testQueueSelection(Context & ctx);
+void testKnownVulkanMessages(Context & ctx);
 void testBlueNoise(Context & ctx);
 #ifdef SABERCAT_HAVE_SORT_STUDY
 void testSortReference(Context & ctx);
@@ -72,6 +73,7 @@ int main()
         {"file association", sabercat::unit::testFileAssociation},
         {"swapchain format choice", sabercat::unit::testSurfaceFormat},
         {"owned queue selection", sabercat::unit::testQueueSelection},
+        {"known harmless Vulkan messages", sabercat::unit::testKnownVulkanMessages},
         {"blue noise ranks, frame offset, hash", sabercat::unit::testBlueNoise},
 #ifdef SABERCAT_HAVE_SORT_STUDY
         {"sort study reference renderer", sabercat::unit::testSortReference},
