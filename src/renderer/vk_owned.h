@@ -1,0 +1,151 @@
+// Copyright 2026 Kashyap Rajpal
+// SPDX-License-Identifier: Apache-2.0
+
+// RAII owners for device-level Vulkan handles that the renderer creates and
+// destroys itself. Internal header, not installed; header-only.
+//
+// Scope in 1.2.1: the present() bridge (fences and semaphores that order the
+// second queue after the present batch) and the per-frame contexts in
+// renderer.cpp. Other code keeps its raw handles for now.
+//
+// Command buffers are NOT given a second owner type. Use the existing
+// sabercat::CommandBuffer (include/sabercat/command_buffer.h), which frees its
+// allocation back to its pool in the destructor. A CommandBuffer must be
+// destroyed BEFORE the OwnedCommandPool it was allocated from: declare it after
+// the pool in a struct (members are destroyed in reverse order), or reset it
+// explicitly before the pool is reset.
+#pragma once
+
+#include <vulkan/vulkan.h>
+
+#include <cstdint>
+#include <utility>
+
+#include "sabercat/vk_check.h"
+
+namespace sabercat
+{
+
+// Move-only owner of one device-level handle. The handle is destroyed with the
+// Destroy function it was created by, on the device that created it. A null
+// handle is a no-op for reset() and for the destructor, so an owner can be
+// reset after its device is gone, as long as the handle was already released.
+template <typename Handle, void (*Destroy)(VkDevice, Handle, const VkAllocationCallbacks *)>
+class DeviceOwned
+{
+  public:
+    DeviceOwned() = default;
+
+    // Adopts handle (created on device). Takes no ownership of device.
+    DeviceOwned(VkDevice device, Handle handle) noexcept : m_device(device), m_handle(handle) {}
+
+    ~DeviceOwned()
+    {
+        reset();
+    }
+
+    DeviceOwned(const DeviceOwned &) = delete;
+    DeviceOwned & operator=(const DeviceOwned &) = delete;
+
+    DeviceOwned(DeviceOwned && other) noexcept
+        : m_device(std::exchange(other.m_device, VK_NULL_HANDLE)),
+          m_handle(std::exchange(other.m_handle, VK_NULL_HANDLE))
+    {
+    }
+
+    // Releases the current handle first, then takes the other one.
+    DeviceOwned & operator=(DeviceOwned && other) noexcept
+    {
+        if (this != &other)
+        {
+            reset();
+            m_device = std::exchange(other.m_device, VK_NULL_HANDLE);
+            m_handle = std::exchange(other.m_handle, VK_NULL_HANDLE);
+        }
+        return *this;
+    }
+
+    // Destroys the handle, if any, and leaves this owner empty.
+    void reset() noexcept
+    {
+        const VkDevice device = m_device;
+        const Handle handle = m_handle;
+        m_device = VK_NULL_HANDLE;
+        m_handle = VK_NULL_HANDLE;
+        if (handle != VK_NULL_HANDLE)
+        {
+            Destroy(device, handle, nullptr);
+        }
+    }
+
+    Handle get() const noexcept
+    {
+        return m_handle;
+    }
+
+    bool valid() const noexcept
+    {
+        return m_handle != VK_NULL_HANDLE;
+    }
+
+    explicit operator bool() const noexcept
+    {
+        return valid();
+    }
+
+    // Address of the stored handle, for pWaitSemaphores, vkWaitForFences and
+    // similar count-plus-array parameters.
+    const Handle * ptr() const noexcept
+    {
+        return &m_handle;
+    }
+
+  private:
+    VkDevice m_device = VK_NULL_HANDLE;
+    Handle m_handle = VK_NULL_HANDLE;
+};
+
+using OwnedFence = DeviceOwned<VkFence, &vkDestroyFence>;
+using OwnedSemaphore = DeviceOwned<VkSemaphore, &vkDestroySemaphore>;
+using OwnedCommandPool = DeviceOwned<VkCommandPool, &vkDestroyCommandPool>;
+
+// Throws std::runtime_error (via VK_CHECK) if creation fails.
+inline OwnedFence makeFence(VkDevice device, bool signaled)
+{
+    VkFenceCreateInfo info{};
+    info.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+    if (signaled)
+    {
+        info.flags = VK_FENCE_CREATE_SIGNALED_BIT;
+    }
+    VkFence fence = VK_NULL_HANDLE;
+    VK_CHECK(vkCreateFence(device, &info, nullptr, &fence), "Failed to create fence");
+    return OwnedFence(device, fence);
+}
+
+// Binary semaphore. Throws std::runtime_error (via VK_CHECK) if creation fails.
+inline OwnedSemaphore makeSemaphore(VkDevice device)
+{
+    VkSemaphoreCreateInfo info{};
+    info.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
+    VkSemaphore semaphore = VK_NULL_HANDLE;
+    VK_CHECK(vkCreateSemaphore(device, &info, nullptr, &semaphore),
+             "Failed to create semaphore");
+    return OwnedSemaphore(device, semaphore);
+}
+
+// Throws std::runtime_error (via VK_CHECK) if creation fails.
+inline OwnedCommandPool makeCommandPool(VkDevice device, uint32_t queueFamily,
+                                        VkCommandPoolCreateFlags flags)
+{
+    VkCommandPoolCreateInfo info{};
+    info.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
+    info.flags = flags;
+    info.queueFamilyIndex = queueFamily;
+    VkCommandPool pool = VK_NULL_HANDLE;
+    VK_CHECK(vkCreateCommandPool(device, &info, nullptr, &pool),
+             "Failed to create command pool");
+    return OwnedCommandPool(device, pool);
+}
+
+} // namespace sabercat
