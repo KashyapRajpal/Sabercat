@@ -1,0 +1,8 @@
+# Copyright 2026 Kashyap Rajpal
+# SPDX-License-Identifier: Apache-2.0
+#
+# SPIR-V manifest overlay for platform macos, Vulkan SDK 1.4.309.0. It lists
+# only the kernels whose SHA-256 differs from manifest-sdk-1.4.309.0.txt (or
+# new-in-1.2.txt) on this platform. Every other kernel uses the base hash. Regenerate
+# with -DRECORD_OVERLAY=1 -DPLATFORM=macos, as docs/building.md describes.
+202ddec717f0e824557d9ddac8da689ad9a55d76095afb440c69bdc1f54e3c92  fragment_binning.comp.spv
