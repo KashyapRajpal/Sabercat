@@ -75,6 +75,28 @@ foreach(_sabercat_t IN LISTS _sabercat_integration_tests)
     endif()
 endforeach()
 
+# The synchronization-validation runs: the borrowed and renderer checks again, with the Khronos
+# validation layer's synchronization validation switched on from the environment. The layer reads
+# VK_LAYER_ENABLES when the instance is created, so this covers both the owned and the borrowed
+# instance. A SYNC-HAZARD or any [validation] line fails the run.
+if(TARGET sabercat_borrowed_test)
+    add_test(NAME borrowed_test_syncval
+        COMMAND $<TARGET_FILE:sabercat_borrowed_test>
+        WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
+    set_tests_properties(borrowed_test_syncval PROPERTIES LABELS gpu TIMEOUT 900
+        FAIL_REGULAR_EXPRESSION "\\[validation\\]|SYNC-HAZARD"
+        ENVIRONMENT "VK_LAYER_ENABLES=VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT")
+endif()
+
+if(TARGET sabercat_renderer_test)
+    add_test(NAME renderer_test_syncval
+        COMMAND $<TARGET_FILE:sabercat_renderer_test>
+        WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
+    set_tests_properties(renderer_test_syncval PROPERTIES LABELS gpu TIMEOUT 900
+        FAIL_REGULAR_EXPRESSION "\\[validation\\]|SYNC-HAZARD"
+        ENVIRONMENT "VK_LAYER_ENABLES=VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT")
+endif()
+
 # The trainer example runs in well under 180 s on a Debug build, so a 300 s limit is enough.
 if(TARGET sabercat_trainer_example)
     set_tests_properties(trainer_example PROPERTIES TIMEOUT 300)

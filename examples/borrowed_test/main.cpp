@@ -26,6 +26,9 @@
 //  5. Every requirement Sabercat checks is enforced: each malformed context
 //     or scene throws std::invalid_argument and leaves the renderer as it was.
 //  6. setImageSize(): new imageView handle, last forward invalidated.
+//  7. Two queues of one family, presenting (needs a display; prints [SKIP] without
+//     one): the compute and graphics queues are distinct VkQueue handles, and frames,
+//     a double present and a resize run with no validation error.
 //
 // Validation messages are logged as "[validation]"; the run must have none.
 
@@ -48,6 +51,10 @@
 #include "sabercat/device.h"
 #include "sabercat/gaussian_cloud.h"
 #include "sabercat/renderer.h"
+
+#ifdef SABERCAT_BORROWED_TEST_GLFW
+#include <GLFW/glfw3.h>
+#endif
 
 using namespace sabercat;
 
@@ -220,7 +227,17 @@ VKAPI_ATTR VkBool32 VKAPI_CALL appDebugCallback(VkDebugUtilsMessageSeverityFlagB
                                                 const VkDebugUtilsMessengerCallbackDataEXT * data,
                                                 void *)
 {
-    if (severity >= VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT)
+    if (data != nullptr && data->pMessage != nullptr)
+    {
+        const std::string message = data->pMessage;
+        // Harmless implicit AMD layer warning at Vulkan 1.4 (same filter as src/renderer/device.cpp).
+        if (message.find("VK_LAYER_AMD_switchable_graphics") != std::string::npos &&
+            message.find("older than the application specified API version") != std::string::npos)
+        {
+            return VK_FALSE;
+        }
+    }
+    if (severity >= VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT && data != nullptr && data->pMessage != nullptr)
     {
         std::printf("[validation] %s\n", data->pMessage);
     }
@@ -556,6 +573,352 @@ std::string fmt(const char * f, double v)
     char buf[64];
     std::snprintf(buf, sizeof(buf), f, v);
     return buf;
+}
+
+// ---- 7. Two queues of one family, presenting ----
+
+#ifdef SABERCAT_BORROWED_TEST_GLFW
+
+constexpr int kWindowWidth = 320;
+constexpr int kWindowHeight = 200;
+
+// glfwInit() and glfwTerminate() as one object.
+class GlfwLibrary
+{
+  public:
+    GlfwLibrary() : m_ok(glfwInit() == GLFW_TRUE) {}
+    ~GlfwLibrary()
+    {
+        if (m_ok)
+        {
+            glfwTerminate();
+        }
+    }
+    GlfwLibrary(const GlfwLibrary &) = delete;
+    GlfwLibrary & operator=(const GlfwLibrary &) = delete;
+
+    bool ok() const
+    {
+        return m_ok;
+    }
+
+  private:
+    bool m_ok;
+};
+
+struct WindowDeleter
+{
+    void operator()(GLFWwindow * window) const
+    {
+        glfwDestroyWindow(window);
+    }
+};
+using WindowPtr = std::unique_ptr<GLFWwindow, WindowDeleter>;
+
+// Destroys the window surface unless it was handed to a renderer (attachSurface
+// takes over the destruction; the guard is then disowned).
+struct SurfaceGuard
+{
+    SurfaceGuard() = default;
+    ~SurfaceGuard()
+    {
+        if (surface != VK_NULL_HANDLE)
+        {
+            vkDestroySurfaceKHR(instance, surface, nullptr);
+        }
+    }
+    SurfaceGuard(const SurfaceGuard &) = delete;
+    SurfaceGuard & operator=(const SurfaceGuard &) = delete;
+
+    VkInstance instance = VK_NULL_HANDLE;
+    VkSurfaceKHR surface = VK_NULL_HANDLE;
+};
+
+// The application's own instance (with its validation messenger) and device. The
+// instance comes first because the window surface needs it; the device comes after
+// pickFamily() has found a family that can present to that surface. The destructor
+// releases whatever was created, in dependency order.
+struct OwnedVulkan
+{
+    explicit OwnedVulkan(const std::vector<const char *> & windowExtensions)
+    {
+        VkApplicationInfo appInfo{};
+        appInfo.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
+        appInfo.pApplicationName = "borrowed_test";
+        appInfo.apiVersion = kRequiredVulkanApiVersion;
+
+        std::vector<const char *> extensions = windowExtensions;
+        extensions.push_back(VK_EXT_DEBUG_UTILS_EXTENSION_NAME);
+        const char * layer = "VK_LAYER_KHRONOS_validation";
+
+        VkDebugUtilsMessengerCreateInfoEXT debugInfo{};
+        debugInfo.sType = VK_STRUCTURE_TYPE_DEBUG_UTILS_MESSENGER_CREATE_INFO_EXT;
+        debugInfo.messageSeverity = VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT
+                                    | VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT;
+        debugInfo.messageType = VK_DEBUG_UTILS_MESSAGE_TYPE_GENERAL_BIT_EXT
+                                | VK_DEBUG_UTILS_MESSAGE_TYPE_VALIDATION_BIT_EXT
+                                | VK_DEBUG_UTILS_MESSAGE_TYPE_PERFORMANCE_BIT_EXT;
+        debugInfo.pfnUserCallback = appDebugCallback;
+
+        VkInstanceCreateInfo ici{};
+        ici.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
+        ici.pApplicationInfo = &appInfo;
+        ici.enabledLayerCount = 1;
+        ici.ppEnabledLayerNames = &layer;
+        ici.enabledExtensionCount = static_cast<uint32_t>(extensions.size());
+        ici.ppEnabledExtensionNames = extensions.data();
+        ici.pNext = &debugInfo;
+        if (vkCreateInstance(&ici, nullptr, &instance) != VK_SUCCESS)
+        {
+            throw std::runtime_error("two-queue host: vkCreateInstance");
+        }
+        const auto createMessenger = reinterpret_cast<PFN_vkCreateDebugUtilsMessengerEXT>(
+            vkGetInstanceProcAddr(instance, "vkCreateDebugUtilsMessengerEXT"));
+        if (createMessenger != nullptr)
+        {
+            createMessenger(instance, &debugInfo, nullptr, &messenger);
+        }
+    }
+
+    ~OwnedVulkan()
+    {
+        if (device != VK_NULL_HANDLE)
+        {
+            vkDeviceWaitIdle(device);
+            vkDestroyDevice(device, nullptr);
+        }
+        if (messenger != VK_NULL_HANDLE)
+        {
+            const auto destroyMessenger = reinterpret_cast<PFN_vkDestroyDebugUtilsMessengerEXT>(
+                vkGetInstanceProcAddr(instance, "vkDestroyDebugUtilsMessengerEXT"));
+            destroyMessenger(instance, messenger, nullptr);
+        }
+        if (instance != VK_NULL_HANDLE)
+        {
+            vkDestroyInstance(instance, nullptr);
+        }
+    }
+    OwnedVulkan(const OwnedVulkan &) = delete;
+    OwnedVulkan & operator=(const OwnedVulkan &) = delete;
+
+    // The discrete GPU (as Application picks it) and the first family with graphics
+    // and compute, able to present to `surface`, that holds two queues. False when
+    // there is none.
+    bool pickFamily(VkSurfaceKHR surface)
+    {
+        uint32_t gpuCount = 0;
+        vkEnumeratePhysicalDevices(instance, &gpuCount, nullptr);
+        std::vector<VkPhysicalDevice> gpus(gpuCount);
+        vkEnumeratePhysicalDevices(instance, &gpuCount, gpus.data());
+        if (gpus.empty())
+        {
+            return false;
+        }
+        gpu = gpus.front();
+        for (VkPhysicalDevice candidate : gpus)
+        {
+            VkPhysicalDeviceProperties props{};
+            vkGetPhysicalDeviceProperties(candidate, &props);
+            if (props.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU)
+            {
+                gpu = candidate;
+                break;
+            }
+        }
+
+        uint32_t familyCount = 0;
+        vkGetPhysicalDeviceQueueFamilyProperties(gpu, &familyCount, nullptr);
+        std::vector<VkQueueFamilyProperties> families(familyCount);
+        vkGetPhysicalDeviceQueueFamilyProperties(gpu, &familyCount, families.data());
+        const VkQueueFlags needed = VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT;
+        for (uint32_t i = 0; i < familyCount; ++i)
+        {
+            VkBool32 presents = VK_FALSE;
+            vkGetPhysicalDeviceSurfaceSupportKHR(gpu, i, surface, &presents);
+            if ((families[i].queueFlags & needed) == needed && presents == VK_TRUE
+                && families[i].queueCount >= 2)
+            {
+                family = i;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // Two queues of `family`: index 0 is the compute queue, index 1 the graphics
+    // queue. The requirements are the ones the borrowed app host asks for.
+    void createDevice()
+    {
+        DeviceRequirements requirements(
+            gpu, DeviceRequirements::Options{DeviceRequirements::Need::IfSupported,
+                                             DeviceRequirements::Need::Required,
+                                             DeviceRequirements::Need::None,
+                                             DeviceRequirements::Need::IfSupported});
+        const float priorities[2] = {1.0f, 1.0f};
+        VkDeviceQueueCreateInfo qci{};
+        qci.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
+        qci.queueFamilyIndex = family;
+        qci.queueCount = 2;
+        qci.pQueuePriorities = priorities;
+        VkDeviceCreateInfo dci{};
+        dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
+        dci.pNext = requirements.featureChain();
+        dci.queueCreateInfoCount = 1;
+        dci.pQueueCreateInfos = &qci;
+        dci.enabledExtensionCount = static_cast<uint32_t>(requirements.deviceExtensions().size());
+        dci.ppEnabledExtensionNames = requirements.deviceExtensions().data();
+        if (vkCreateDevice(gpu, &dci, nullptr, &device) != VK_SUCCESS)
+        {
+            throw std::runtime_error("two-queue host: vkCreateDevice");
+        }
+        vkGetDeviceQueue(device, family, 0, &computeQueue);
+        vkGetDeviceQueue(device, family, 1, &graphicsQueue);
+        enabled = requirements.enabled();
+    }
+
+    VulkanContext context() const
+    {
+        VulkanContext c;
+        c.instance = instance;
+        c.physicalDevice = gpu;
+        c.device = device;
+        c.graphicsQueue = graphicsQueue;
+        c.graphicsFamily = family;
+        c.computeQueue = computeQueue;
+        c.computeFamily = family;
+        return c;
+    }
+
+    VkInstance instance = VK_NULL_HANDLE;
+    VkDebugUtilsMessengerEXT messenger = VK_NULL_HANDLE;
+    VkPhysicalDevice gpu = VK_NULL_HANDLE;
+    uint32_t family = UINT32_MAX;
+    VkDevice device = VK_NULL_HANDLE;
+    VkQueue computeQueue = VK_NULL_HANDLE;
+    VkQueue graphicsQueue = VK_NULL_HANDLE;
+    EnabledDeviceFeatures enabled{};
+};
+
+// Polls until the framebuffer reaches (w, h) or 100 polls pass.
+bool waitForFramebuffer(GLFWwindow * window, int w, int h)
+{
+    for (int i = 0; i < 100; ++i)
+    {
+        glfwWaitEventsTimeout(0.01);
+        int fbw = 0, fbh = 0;
+        glfwGetFramebufferSize(window, &fbw, &fbh);
+        if (fbw == w && fbh == h)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+#endif
+
+// The borrowed path with the graphics and compute queues on two different queues of
+// one family: the renderer submits forward/backward to the compute queue and presents
+// through the graphics queue. Self-contained: it makes its own instance and device,
+// and its own window surface, since Application has no surface extensions.
+void testTwoQueuePresent()
+{
+    std::printf("(7) borrowed two-queue present: one family, two queues, a hidden window\n");
+#ifndef SABERCAT_BORROWED_TEST_GLFW
+    std::printf("    [SKIP] built without GLFW\n");
+#else
+    GlfwLibrary glfw;
+    if (!glfw.ok())
+    {
+        std::printf("    [SKIP] no display: glfwInit failed\n");
+        return;
+    }
+    glfwWindowHint(GLFW_CLIENT_API, GLFW_NO_API);
+    glfwWindowHint(GLFW_VISIBLE, GLFW_FALSE);
+    WindowPtr window(
+        glfwCreateWindow(kWindowWidth, kWindowHeight, "sabercat borrowed_test", nullptr, nullptr));
+    if (!window || !glfwVulkanSupported())
+    {
+        std::printf("    [SKIP] no display: no hidden window with Vulkan\n");
+        return;
+    }
+
+    // Declared in destruction order: the renderer goes first, then the surface guard,
+    // the instance and device, the window, and finally glfwTerminate().
+    uint32_t extensionCount = 0;
+    const char ** extensions = glfwGetRequiredInstanceExtensions(&extensionCount);
+    OwnedVulkan host(std::vector<const char *>(extensions, extensions + extensionCount));
+
+    SurfaceGuard surface;
+    surface.instance = host.instance;
+    if (glfwCreateWindowSurface(host.instance, window.get(), nullptr, &surface.surface)
+        != VK_SUCCESS)
+    {
+        throw std::runtime_error("two-queue: glfwCreateWindowSurface failed");
+    }
+    if (!host.pickFamily(surface.surface))
+    {
+        std::printf("    [SKIP] no queue family with graphics, compute and presentation that holds "
+                    "two queues\n");
+        return;
+    }
+    host.createDevice();
+
+    Renderer r(kWidth, kHeight);
+    r.initializeBorrowed(host.context(), host.enabled, SHADER_DIR);
+    check(r.graphicsQueue() == host.graphicsQueue && r.computeQueue() == host.computeQueue
+              && host.graphicsQueue != host.computeQueue && r.graphicsQueueFamily() == host.family
+              && r.computeQueueFamily() == host.family,
+          "two queues: graphics and compute are different queues of one family");
+
+    const VkInstance instance = host.instance;
+    const VkSurfaceKHR handle = surface.surface;
+    r.attachSurface(handle, kWindowWidth, kWindowHeight,
+                    [instance, handle]() { vkDestroySurfaceKHR(instance, handle, nullptr); });
+    surface.surface = VK_NULL_HANDLE; // the renderer destroys it at shutdown()
+
+    const Scene scene = makeScene();
+    r.setGaussians(prefixInput(scene, kTotal));
+    const auto frame = [&r]()
+    {
+        r.setCamera(makeCamera(r.width(), r.height()));
+        r.forward();
+        r.present();
+    };
+
+    for (int i = 0; i < 60; ++i)
+    {
+        glfwPollEvents();
+        frame();
+    }
+    r.present(); // a second present with no forward in between
+    r.present();
+
+    // Resize: the renderer follows the window once the swapchain is rebuilt.
+    const int targetW = 300, targetH = 170;
+    glfwSetWindowSize(window.get(), targetW, targetH);
+    const bool framebufferResized = waitForFramebuffer(window.get(), targetW, targetH);
+    for (int i = 0; i < 50 && (r.width() != uint32_t(targetW) || r.height() != uint32_t(targetH));
+         ++i)
+    {
+        glfwPollEvents();
+        frame();
+    }
+    for (int i = 0; i < 10; ++i)
+    {
+        glfwPollEvents();
+        frame();
+    }
+    r.forward();
+    const std::vector<float> image = r.readImage();
+    const bool followed = framebufferResized && r.width() == uint32_t(targetW)
+                          && r.height() == uint32_t(targetH)
+                          && image.size() == size_t(targetW) * size_t(targetH) * 4;
+
+    r.shutdown(); // releases the surface through the callback given to attachSurface
+    check(followed, "borrowed two-queue present: 60 frames, double present, resize, shutdown "
+                    "without validation errors");
+#endif
 }
 
 } // namespace
@@ -937,6 +1300,8 @@ int main()
         b.shutdown();
         app.reset(); // the owner destroys its device after every borrower
         ref.shutdown();
+
+        testTwoQueuePresent();
     }
     catch (const std::exception & e)
     {

@@ -173,3 +173,16 @@ prove that a backward kernel change leaves every gradient unchanged: dump with t
 `SABERCAT_SHADER_DIR`, then compare.
 
 The F5 fixture (a dense 1600-Gaussian tile) probes every 4th pixel of tile 0 (64 probes): the full 256 would take the test past its time budget.
+
+## Synchronization validation runs
+
+Two ctest entries, `borrowed_test_syncval` and `renderer_test_syncval` (label `gpu`), run the
+borrowed and renderer checks again with the Khronos validation layer's synchronization validation
+switched on through `VK_LAYER_ENABLES`. The layer reads that variable when the instance is
+created, so the owned and the borrowed instance are both covered. A run fails on any `[validation]`
+line or any `SYNC-HAZARD` message.
+
+The borrowed test also has a two-queue present case (section 7): the program makes its own
+instance, device and hidden window, and puts the graphics and compute queues on two queues of one
+family. It prints `[SKIP]` without a display, or when no family with graphics, compute and
+presentation holds two queues.
