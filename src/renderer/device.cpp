@@ -12,6 +12,8 @@
 #include "sabercat/logger.h"
 #include "sabercat/vk_check.h"
 
+#include "queue_selection.h"
+
 namespace sabercat
 {
 
@@ -877,10 +879,11 @@ void Device::queryFeatures()
     m_features.samplerAnisotropy = features2.features.samplerAnisotropy;
     m_features.independentBlend = features2.features.independentBlend;
 
-    // The submit family is the compute family. Under adopt() the queues are
-    // already set, and submitQueueFamily() says which family they belong to.
-    // Otherwise (initialize(), before createLogicalDevice()) take the first
-    // compute family, which is how createLogicalDevice() selects it.
+    // The submit family is the owned-queue plan's family (queue_selection.h).
+    // Under adopt() the queues are already set, and submitQueueFamily() says
+    // which family they belong to. Otherwise (initialize(), before
+    // createLogicalDevice()) take the plan's compute family, which is how
+    // createLogicalDevice() selects it.
     const std::vector<VkQueueFamilyProperties> families = queueFamilies(m_context.physicalDevice);
     uint32_t submitFamily = UINT32_MAX;
     if (m_context.computeQueue != VK_NULL_HANDLE)
@@ -893,13 +896,14 @@ void Device::queryFeatures()
     }
     else
     {
-        for (uint32_t i = 0; i < families.size(); ++i)
+        try
         {
-            if ((families[i].queueFlags & VK_QUEUE_COMPUTE_BIT) != 0)
-            {
-                submitFamily = i;
-                break;
-            }
+            submitFamily = planOwnedQueues(families).computeFamily;
+        }
+        catch (const std::runtime_error &)
+        {
+            // A GPU without a graphics or compute family stays UINT32_MAX here;
+            // createLogicalDevice() reports it. queryFeatures() must not throw.
         }
     }
     m_submitQueueSupportsGraphics =
@@ -960,49 +964,28 @@ void Device::createLogicalDevice(bool enableValidation)
     std::vector<VkQueueFamilyProperties> families(count);
     vkGetPhysicalDeviceQueueFamilyProperties(m_context.physicalDevice, &count, families.data());
 
-    for (uint32_t i = 0; i < count; ++i)
-    {
-        if ((families[i].queueFlags & VK_QUEUE_GRAPHICS_BIT)
-            && m_context.graphicsFamily == UINT32_MAX)
-        {
-            m_context.graphicsFamily = i;
-        }
-        if ((families[i].queueFlags & VK_QUEUE_COMPUTE_BIT)
-            && m_context.computeFamily == UINT32_MAX)
-        {
-            m_context.computeFamily = i;
-        }
-    }
-
-    VK_VALIDATE(m_context.graphicsFamily != UINT32_MAX && m_context.computeFamily != UINT32_MAX,
-                "GPU lacks required graphics/compute queues");
-
-    // Prefer a compute family distinct from the graphics family (a true
-    // dedicated queue, e.g. AMD's async compute family). If the GPU only
-    // exposes one family that does both, fall back to a second queue *index*
-    // within that family so async compute (design rule 5) still has a queue
-    // of its own to submit to.
-    bool sameFamily = (m_context.computeFamily == m_context.graphicsFamily);
-    uint32_t sharedFamilyQueueCount =
-        sameFamily ? families[m_context.graphicsFamily].queueCount : 0;
-    bool secondQueueInSharedFamily = sameFamily && sharedFamilyQueueCount >= 2;
-    m_features.hasDedicatedComputeQueue = !sameFamily || secondQueueInSharedFamily;
+    // One queue for graphics and compute when a family has both bits (the
+    // plan's sameQueue case); otherwise one queue in each of two families.
+    // Shared with queryFeatures() through planOwnedQueues().
+    const OwnedQueuePlan plan = planOwnedQueues(families);
+    m_context.graphicsFamily = plan.graphicsFamily;
+    m_context.computeFamily = plan.computeFamily;
 
     std::vector<uint32_t> uniqueFamilies = {m_context.graphicsFamily};
-    if (!sameFamily)
+    if (!plan.sameQueue)
     {
         uniqueFamilies.push_back(m_context.computeFamily);
     }
 
-    float priorities[2] = {1.0f, 1.0f};
+    const float priority = 1.0f;
     std::vector<VkDeviceQueueCreateInfo> queueInfos;
     for (uint32_t family : uniqueFamilies)
     {
         VkDeviceQueueCreateInfo qi{};
         qi.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
         qi.queueFamilyIndex = family;
-        qi.queueCount = (family == m_context.graphicsFamily && secondQueueInSharedFamily) ? 2 : 1;
-        qi.pQueuePriorities = priorities;
+        qi.queueCount = 1;
+        qi.pQueuePriorities = &priority;
         queueInfos.push_back(qi);
     }
 
@@ -1059,14 +1042,22 @@ void Device::createLogicalDevice(bool enableValidation)
     VK_CHECK(vkCreateDevice(m_context.physicalDevice, &createInfo, nullptr, &m_context.device),
              "Failed to create logical device");
 
+    // With sameQueue both calls return the identical VkQueue.
     vkGetDeviceQueue(m_context.device, m_context.graphicsFamily, 0, &m_context.graphicsQueue);
-    vkGetDeviceQueue(m_context.device,
-                     m_context.computeFamily,
-                     secondQueueInSharedFamily ? 1 : 0,
-                     &m_context.computeQueue);
+    vkGetDeviceQueue(m_context.device, m_context.computeFamily, 0, &m_context.computeQueue);
+    m_features.hasDedicatedComputeQueue = m_context.computeQueue != m_context.graphicsQueue;
 
-    Logger::info(std::string("  dedicated compute queue: ")
-                 + (m_features.hasDedicatedComputeQueue ? "yes" : "no (shared, index 0)"));
+    if (plan.sameQueue)
+    {
+        Logger::info("  queues: one graphics+compute queue (family " + std::to_string(plan.graphicsFamily)
+                     + ")");
+    }
+    else
+    {
+        Logger::info("  queues: graphics family " + std::to_string(plan.graphicsFamily)
+                     + ", compute family " + std::to_string(plan.computeFamily)
+                     + " (no family has both)");
+    }
 }
 
 // Replaces the queryFeatures() support values of the bits DeviceRequirements

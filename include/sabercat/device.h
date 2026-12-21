@@ -71,9 +71,10 @@ struct DeviceFeatures
     bool hasCooperativeMatrix = false;
     bool hasCooperativeVector = false;
 
-    // True if the compute queue is a distinct queue from the graphics queue
-    // (own family, or a second queue index within a shared family) --
-    // required for the async compute overlap in design rule 5.
+    // True if the compute queue is a distinct VkQueue from the graphics queue.
+    // A device Sabercat creates uses one queue for both, so this is false
+    // there; it is true for a borrowed context that lends two queues, or an
+    // owned device whose GPU has no family with both graphics and compute.
     bool hasDedicatedComputeQueue = false;
 
     // Capability report (1.2). queryFeatures() fills it from the GPU; a

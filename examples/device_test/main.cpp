@@ -208,6 +208,29 @@ void testDeviceState(Device & device)
           "submitQueue must be the compute queue when there is one");
     check(f.hasDedicatedComputeQueue == (device.computeQueue() != device.graphicsQueue()),
           "hasDedicatedComputeQueue disagrees with the queue handles");
+    // An owned device on a GPU with a family that has both bits uses that one
+    // queue for graphics, compute and presentation (queue_selection.h).
+    bool hasGraphicsAndCompute = false;
+    for (const VkQueueFamilyProperties & family : families)
+    {
+        if (family.queueCount > 0
+            && hasBit(family.queueFlags, VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT))
+        {
+            hasGraphicsAndCompute = true;
+        }
+    }
+    if (hasGraphicsAndCompute)
+    {
+        check(device.graphicsQueue() == device.computeQueue(),
+              "owned device: graphics and compute must be one queue");
+        check(device.graphicsQueueFamily() == device.computeQueueFamily(),
+              "owned device: graphics and compute must be one family");
+        check(!f.hasDedicatedComputeQueue, "owned device: hasDedicatedComputeQueue must be false");
+        if (f.fragmentStoresAndAtomics && f.dynamicRendering)
+        {
+            check(f.meshRendering, "meshRendering must hold on a graphics+compute queue");
+        }
+    }
     check(device.allocator() != VK_NULL_HANDLE, "VMA allocator must be created");
 
     // Feature flags against the GPU's support. Model A enables every

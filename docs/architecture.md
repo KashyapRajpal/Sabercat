@@ -118,10 +118,14 @@ the GPU supports them. The kernels do not depend on them.
 
 ### Queues
 
-- One graphics queue, used for presentation.
-- One compute queue, `submitQueue()`, used for every other submission. It
-  has its own queue index when the GPU allows it.
-  `DeviceFeatures::hasDedicatedComputeQueue` reports which case applied.
+- An owned device creates ONE queue, from the first family with both graphics
+  and compute bits, and uses it for presentation and every other submission:
+  `graphicsQueue() == computeQueue() == submitQueue()`. So
+  `DeviceFeatures::hasDedicatedComputeQueue` is false there.
+- A borrowed context may lend two queues of one family. Presenting needs both
+  in one family.
+- When no family has both bits, the first graphics and the first compute
+  families are used. Headless work runs; presenting is refused.
 - `immediateSubmit()` is for load-time work only. It records on the transfer
   pool and submits to `submitQueue()`.
 
