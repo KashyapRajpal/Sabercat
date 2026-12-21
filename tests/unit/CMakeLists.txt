@@ -44,16 +44,34 @@ set_tests_properties(c_abi_layout_test PROPERTIES LABELS cpu TIMEOUT 60)
 # SABERCAT_SPIRV_MANIFEST_SDK names the SDK when SLANGC's path does not (CI passes
 # 1.4.309.0). SABERCAT_SPIRV_MANIFEST_REQUIRED turns a skip into a failure (CI sets it).
 # Both defaults keep the local behavior: detect the SDK, skip when no manifest applies.
+# SABERCAT_SPIRV_MANIFEST_PLATFORM picks the overlay (tests/spirv/manifest-sdk-<ver>.<platform>.txt)
+# that applies on top of the base manifest. Empty means the platform from CMAKE_SYSTEM_NAME.
 set(SABERCAT_SPIRV_MANIFEST_SDK "" CACHE STRING
     "SDK version for spirv_manifest_test when SLANGC's path does not name it, e.g. 1.4.309.0")
 option(SABERCAT_SPIRV_MANIFEST_REQUIRED
     "spirv_manifest_test fails, rather than skips, when no SPIR-V manifest applies" OFF)
+set(SABERCAT_SPIRV_MANIFEST_PLATFORM "" CACHE STRING
+    "Platform key for the SPIR-V manifest overlay: windows, linux or macos. Empty = from CMAKE_SYSTEM_NAME")
+if(SABERCAT_SPIRV_MANIFEST_PLATFORM STREQUAL "")
+    if(CMAKE_SYSTEM_NAME STREQUAL "Windows")
+        set(spirvManifestPlatform windows)
+    elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        set(spirvManifestPlatform linux)
+    elseif(CMAKE_SYSTEM_NAME STREQUAL "Darwin")
+        set(spirvManifestPlatform macos)
+    else()
+        string(TOLOWER "${CMAKE_SYSTEM_NAME}" spirvManifestPlatform)
+    endif()
+else()
+    set(spirvManifestPlatform "${SABERCAT_SPIRV_MANIFEST_PLATFORM}")
+endif()
 add_test(NAME spirv_manifest_test COMMAND ${CMAKE_COMMAND}
         -DSABERCAT_SHADER_DIR=${SABERCAT_SHADER_DIR}
         -DMANIFEST_DIR=${PROJECT_SOURCE_DIR}/tests/spirv
         -DSLANGC=${SLANGC}
         -DSDK_VERSION=${SABERCAT_SPIRV_MANIFEST_SDK}
         -DREQUIRE_MANIFEST=${SABERCAT_SPIRV_MANIFEST_REQUIRED}
+        -DPLATFORM=${spirvManifestPlatform}
         -P ${PROJECT_SOURCE_DIR}/tests/spirv/check_spirv_manifest.cmake)
 set_tests_properties(spirv_manifest_test PROPERTIES LABELS cpu TIMEOUT 60
     SKIP_REGULAR_EXPRESSION "\\[SKIP\\]")
