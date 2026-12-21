@@ -189,6 +189,54 @@ before you change the library.
 The tests use their own fixtures. A few also run an extra check on a local
 scene under `assets\` when one is present, and skip it otherwise.
 
+## SPIR-V manifests per platform
+
+`tests/spirv/manifest-sdk-<ver>.txt` holds the SHA-256 of every shipped kernel
+for one Vulkan SDK. It is the Windows build. Linux uses the same file: the CI
+Linux job runs `spirv_manifest_test` against it and passes, so its kernels are
+byte-identical to the base. `spirv_manifest_test` (`cpu` label) checks each
+kernel against the base and fails on drift.
+
+A platform whose compiler output differs has an overlay,
+`tests/spirv/manifest-sdk-<ver>.<platform>.txt`. It uses the same line format
+and lists only the kernels whose hash differs on that platform. An overlay hash
+replaces the base hash (or the `new-in-1.2.txt` hash) for that kernel. Every
+other kernel keeps its base hash. A platform with no overlay is checked against
+the base alone. An overlay name must be in the base or in `new-in-1.2.txt`, and
+its `optional` marker must match that entry.
+
+The platform key is `windows`, `linux` or `macos`. The unit test derives it from
+`CMAKE_SYSTEM_NAME` (`Windows`, `Linux`, `Darwin` as `macos`, anything else in
+lowercase). Set `SABERCAT_SPIRV_MANIFEST_PLATFORM` to override it. Overlays are
+per platform, not per architecture: x64 and arm64 macOS produce identical bytes,
+so one `macos` overlay serves both. If an architecture ever differs, add a
+`<platform>-<arch>` key in the same way.
+
+To record an overlay, build the shaders on that platform with the same SDK, then
+run the script with `RECORD_OVERLAY`:
+
+```sh
+cmake -DRECORD_OVERLAY=1 -DPLATFORM=macos -DSDK_VERSION=1.4.309.0 \
+      -DSABERCAT_SHADER_DIR=build/shaders -DMANIFEST_DIR=tests/spirv \
+      -DSLANGC=<path to slangc> -P tests/spirv/check_spirv_manifest.cmake
+```
+
+`RECORD_OVERLAY` never edits the base, and it ignores `RECORD`. It writes only the
+kernels that differ from the base. With no difference it writes no file and says
+so, and the base applies. Check the file, then commit it with the base untouched.
+
+To add a platform, such as Android:
+
+1. Build the shaders on that platform with SDK 1.4.309.0 (or the SDK of the
+   manifest in use).
+2. Run the `RECORD_OVERLAY` command above with `-DPLATFORM=android`. If the
+   platform matches the base, no file is written and nothing needs committing.
+3. If `CMAKE_SYSTEM_NAME` does not give the key you want, add the mapping in
+   `tests/unit/CMakeLists.txt` (the block that sets `spirvManifestPlatform`).
+   The default is the lowercase system name, so `Android` already gives `android`.
+4. Commit `manifest-sdk-<ver>.android.txt` and run `ctest -L cpu` on that
+   platform to confirm the check passes.
+
 ## Troubleshooting
 
 | Symptom | Cause and fix |

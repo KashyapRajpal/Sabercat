@@ -327,7 +327,7 @@ The release script runs the 46 GPU tests: 44 programs from `examples/` (each bui
 Each one runs in Debug and Release and must exit 0 with no `[validation]`
 line in its output.
 
-The `cpu` label has 9 tests, and CI runs them. One of them is `spirv_manifest_test`, which checks the SHA-256 of each shipped kernel against `tests/spirv/manifest-sdk-<version>.txt` for the installed Vulkan SDK. A kernel that is new in a release is listed in `tests/spirv/new-in-<release>.txt`, with its hash when one is recorded, so the legacy manifest is never edited to hide a change. The 1.2 list is `tests/spirv/new-in-1.2.txt`.
+The `cpu` label has 9 tests, and CI runs them. One of them is `spirv_manifest_test`, which checks the SHA-256 of each shipped kernel against `tests/spirv/manifest-sdk-<version>.txt` for the installed Vulkan SDK. On a platform with an overlay (`manifest-sdk-<version>.<platform>.txt`, see [building.md](building.md#spir-v-manifests-per-platform)), the overlay's hashes replace the base hashes for the kernels it lists. A kernel that is new in a release is listed in `tests/spirv/new-in-<release>.txt`, with its hash when one is recorded, so the legacy manifest is never edited to hide a change. The 1.2 list is `tests/spirv/new-in-1.2.txt`.
 
 They need a GPU with Vulkan 1.3. They are not run in CI. The CI workflow
 (`.github/workflows/build.yml`) builds, runs the `cpu` tests and checks the install step.
