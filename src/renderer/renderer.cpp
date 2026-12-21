@@ -2596,8 +2596,12 @@ void Renderer::present()
     toTransferDst.subresourceRange = range;
     toTransferDst.srcAccessMask = 0;
     toTransferDst.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    // The acquire semaphore (imageAvailable) is waited at TRANSFER (see
+    // waitStage below), and this barrier's srcStageMask must equal that stage
+    // so the layout transition chains to the wait. TOP_OF_PIPE would not
+    // chain and races the presentation engine.
     vkCmdPipelineBarrier(frame.cmd,
-                         VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                         VK_PIPELINE_STAGE_TRANSFER_BIT,
                          VK_PIPELINE_STAGE_TRANSFER_BIT,
                          0,
                          0,
@@ -2715,6 +2719,8 @@ void Renderer::present()
 
     VK_CHECK(vkEndCommandBuffer(frame.cmd), "Failed to end per-frame command buffer");
 
+    // This must stay equal to the srcStageMask of the first (toTransferDst)
+    // barrier above.
     VkPipelineStageFlags waitStage = VK_PIPELINE_STAGE_TRANSFER_BIT;
     VkSubmitInfo submitInfo{};
     submitInfo.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
