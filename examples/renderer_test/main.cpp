@@ -1406,6 +1406,21 @@ void partI()
         r.forward();
         r.present();
     };
+    // present() returns void and throws on failure. This runs a frame and reports a
+    // failed one as false, so the rebuild and the frames after it can be required.
+    const auto frameOk = [&frame]() -> bool
+    {
+        try
+        {
+            frame();
+            return true;
+        }
+        catch (const std::exception & e)
+        {
+            std::printf("    frame failed: %s\n", e.what());
+            return false;
+        }
+    };
 
     int fbw = 0, fbh = 0;
     glfwGetFramebufferSize(window, &fbw, &fbh);
@@ -1446,11 +1461,11 @@ void partI()
         r.setUiRenderCallback({});
     };
     expectThrowingPresent("(I) present() did not throw for a throwing UI callback");
-    frame(); // the rebuild: must not throw
+    require(frameOk(), "(I) the rebuild present() after the throwing UI callback failed");
     for (int i = 0; i < 10; ++i)
     {
         glfwPollEvents();
-        frame();
+        require(frameOk(), "(I) present() failed on a frame after the throwing UI callback");
     }
     const std::vector<float> afterThrow = render(r);
     require(std::any_of(afterThrow.begin(), afterThrow.end(), [](float v) { return v != 0.0f; }),
@@ -1462,11 +1477,11 @@ void partI()
     // flags a wrong oldLayout in the _syncval run otherwise).
     r.setDebugView(DebugView::Alpha);
     expectThrowingPresent("(I) present() did not throw for a throwing UI callback in a debug view");
-    frame(); // the rebuild: must not throw
+    require(frameOk(), "(I) the rebuild present() in a debug view failed");
     for (int i = 0; i < 10; ++i)
     {
         glfwPollEvents();
-        frame();
+        require(frameOk(), "(I) present() failed in a debug view after the throwing UI callback");
     }
     r.setDebugView(DebugView::Final);
     std::printf("    throwing UI callback in a debug view: recovered\n");

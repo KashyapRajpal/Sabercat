@@ -971,23 +971,25 @@ void testTwoQueuePresent()
     // present() returns void and throws on failure: count the throws so the test fails
     // on its own assertions, not only on validation output.
     int presentFailures = 0;
-    const auto present = [&r, &presentFailures]()
+    const auto present = [&r, &presentFailures]() -> bool
     {
         try
         {
             r.present();
+            return true;
         }
         catch (const std::exception & e)
         {
             ++presentFailures;
             std::printf("    present() threw: %s\n", e.what());
+            return false;
         }
     };
-    const auto frame = [&r, &present]()
+    const auto frame = [&r, &present]() -> bool
     {
         r.setCamera(makeCamera(r.width(), r.height()));
         r.forward();
-        present();
+        return present();
     };
 
     for (int i = 0; i < 60; ++i)
@@ -1014,12 +1016,14 @@ void testTwoQueuePresent()
     }
     check(threw, "present() throws for a throwing UI callback");
     r.setUiRenderCallback({});
-    present(); // the rebuild, counted like any other present
+    check(present(), "present() rebuilds and succeeds after a throwing UI callback");
+    bool recovered = true;
     for (int i = 0; i < 10; ++i)
     {
         glfwPollEvents();
-        frame();
+        recovered = frame() && recovered;
     }
+    check(recovered, "each of the 10 frames after the throwing UI callback presents");
     r.forward();
     const std::vector<float> afterThrow = r.readImage();
     bool afterThrowNonZero = false;

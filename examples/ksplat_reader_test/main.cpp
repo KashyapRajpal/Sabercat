@@ -32,10 +32,12 @@
 #include <cstdio>
 #include <cstring>
 #include <exception>
+#include <filesystem>
 #include <fstream>
 #include <functional>
 #include <iostream>
 #include <string>
+#include <system_error>
 #include <vector>
 
 #include "../common/compressed_scene_fixture.h"
@@ -380,6 +382,40 @@ int testSplatTransformFile(Device & device)
     return 0;
 }
 
+// The loader opens the file through its UTF-8 path. A plain std::ifstream on the
+// same string fails under the ANSI code page on Windows. The file is the 4-Gaussian
+// splat-transform .ksplat, copied under a non-ASCII directory; it must decode exactly
+// as the same bytes read from their ASCII path.
+int testNonAsciiPath(Device & device)
+{
+    namespace fs = std::filesystem;
+    // "ksplat_t\u00e9st_\u65e5\u672c" as explicit UTF-8 bytes, in the scratch folder.
+    const std::string dirName = "ksplat_t\xC3\xA9st_\xE6\x97\xA5\xE6\x9C\xAC";
+    const std::string utf8File = dirName + "/scene.ksplat";
+    const std::string asciiFile = kFixtureDir + "/splat_transform_minimal.ksplat";
+    const std::vector<uint8_t> bytes = readBytes(asciiFile);
+    CHECK(!bytes.empty(), "non-ASCII path: fixture missing");
+
+    std::error_code ec;
+    fs::create_directories(fs::u8path(dirName), ec);
+    CHECK(!ec && fs::is_directory(fs::u8path(dirName)), "non-ASCII path: directory was not created");
+    {
+        std::ofstream file(fs::u8path(utf8File), std::ios::binary | std::ios::trunc);
+        file.write(reinterpret_cast<const char *>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+    }
+    CHECK(fs::file_size(fs::u8path(utf8File), ec) == bytes.size() && !ec,
+          "non-ASCII path: test file was not written");
+
+    auto fromUtf8 = loadScene(device, utf8File);
+    auto fromAscii = loadScene(device, asciiFile);
+    CHECK(fromUtf8->count() == 4, "non-ASCII path: expected 4 Gaussians, got " + std::to_string(fromUtf8->count()));
+    CHECK(fromUtf8->count() == fromAscii->count()
+              && std::memcmp(fromUtf8->positions().data(), fromAscii->positions().data(),
+                             fromAscii->count() * sizeof(glm::vec4)) == 0,
+          "non-ASCII path: positions differ from the ASCII path");
+    return 0;
+}
+
 int main(int argc, char * argv[])
 {
     if (argc == 3 && std::string(argv[1]) == "--write-source-ply")
@@ -421,6 +457,11 @@ int main(int argc, char * argv[])
         {
             std::cout << "a second tool's file:" << std::endl;
             result = testSplatTransformFile(device);
+        }
+        if (result == 0)
+        {
+            std::cout << "a non-ASCII UTF-8 path:" << std::endl;
+            result = testNonAsciiPath(device);
         }
         if (result == 0)
         {
