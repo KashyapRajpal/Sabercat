@@ -158,3 +158,18 @@ machine's output, so do not copy it between machines.
 `assets/` is git-ignored, so a suite there, with its `baseline.json`, stays out of the repository.
 If you keep a suite anywhere else, keep it out of git yourself. The repository's `.gitignore` does
 not cover other folders.
+
+## The backward regression test
+
+`examples/backward_regression_test` (the `backward_regression_test` entry in ctest, label `gpu`)
+hashes every gradient buffer of the backward pass, probe by probe, over seeded fixtures. Each of
+its 50 rows (fixture and depth mode) runs twice on fresh passes, and the two runs must agree bit for
+bit. On the reference device the hashes are also compared with `kExpected` in `main.cpp`. A row
+with the placeholder 0x0 fails until its hash is recorded with `--print` on that device.
+
+`--dump DIR` writes each row's raw float streams and an `index.txt`. `--compare A B` checks two
+dumps bit for bit and reports the first differing probe, buffer, Gaussian and slot. Use the pair to
+prove that a backward kernel change leaves every gradient unchanged: dump with the old and the new
+`SABERCAT_SHADER_DIR`, then compare.
+
+The F5 fixture (a dense 1600-Gaussian tile) probes every 4th pixel of tile 0 (64 probes): the full 256 would take the test past its time budget.

@@ -12,6 +12,7 @@
 
 set(_sabercat_integration_tests
     backward_test
+    backward_regression_test
     borrowed_test
     c_api_test
     cloud_v1_reader_test
