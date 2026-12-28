@@ -4,9 +4,11 @@
 name: build
 
 # Builds Sabercat on Windows (build) and Linux (linux), runs the CPU unit tests and
-# checks that the install step works. The GPU tests are not run here: hosted GitHub
-# runners have no GPU, and the examples/*_test programs (registered with CTest in
-# tests/integration) need a Vulkan 1.4 device. Run them locally with:
+# checks that the install step works. The build and linux jobs do not run the GPU tests:
+# hosted GitHub runners have no GPU, and the examples/*_test programs (registered with
+# CTest in tests/integration) need a Vulkan 1.4 device. The linux-sanitize and
+# windows-asan jobs run them on Mesa lavapipe (software Vulkan 1.4) under the
+# sanitizers. Run them locally on a GPU with:
 #   ctest --test-dir build -C Release -L gpu --output-on-failure
 
 on:
@@ -136,6 +138,173 @@ jobs:
             ctest.log
             build/CMakeFiles/CMakeOutput.log
             build/CMakeFiles/CMakeError.log
+            build/Testing/Temporary/LastTest.log
+          if-no-files-found: warn
+          retention-days: 14
+
+  # AddressSanitizer + UndefinedBehaviorSanitizer on Linux. Runs the CPU tests and,
+  # on Mesa lavapipe (software Vulkan 1.4), the GPU tests. Sanitizer builds are for CI
+  # only and are never packaged. Suppressions and exclusions live in tools/sanitizers/
+  # and tests/sanitizer-excluded.txt (and tests/lavapipe-excluded.txt, when present).
+  linux-sanitize:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    env:
+      ASAN_OPTIONS: detect_leaks=1:abort_on_error=1:halt_on_error=1:detect_stack_use_after_return=1:check_initialization_order=1:strict_init_order=1:symbolize=1
+      UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1:suppressions=${{ github.workspace }}/tools/sanitizers/ubsan.supp
+      LSAN_OPTIONS: suppressions=${{ github.workspace }}/tools/sanitizers/lsan.supp:print_suppressions=1
+    steps:
+      - name: Checkout (with submodules)
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          submodules: recursive
+
+      - name: Install Vulkan SDK
+        uses: jakoch/install-vulkan-sdk-action@37effcfa045411f8bfbbda26df2fd1b3bf3436fa # v1.6.0
+        with:
+          vulkan_version: 1.4.309.0
+
+      - name: Install packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build pkg-config zlib1g-dev libgl-dev \
+            libx11-dev libxrandr-dev libxinerama-dev libxcursor-dev libxi-dev \
+            libxkbcommon-dev libwayland-dev wayland-protocols xvfb clang llvm
+
+      # Exports VK_DRIVER_FILES and VK_ICD_FILENAMES for the later steps.
+      - name: Set up lavapipe
+        uses: ./.github/actions/setup-lavapipe
+
+      - name: Configure
+        env:
+          CC: clang
+          CXX: clang++
+        run: >-
+          cmake -S . -B build -G Ninja
+          -DCMAKE_BUILD_TYPE=RelWithDebInfo
+          -DSABERCAT_SANITIZE=address,undefined
+          -DSABERCAT_SPIRV_MANIFEST_SDK=1.4.309.0
+          -DSABERCAT_SPIRV_MANIFEST_REQUIRED=ON
+          -DCMAKE_DISABLE_FIND_PACKAGE_glfw3=ON
+          -DCMAKE_DISABLE_FIND_PACKAGE_zstd=ON
+          -DCMAKE_DISABLE_FIND_PACKAGE_glm=ON
+
+      - name: Build
+        run: cmake --build build --parallel 2>&1 | tee build.log
+
+      - name: Unit tests
+        run: ctest --test-dir build -L cpu --output-on-failure 2>&1 | tee ctest-cpu.log
+
+      # The GPU tests run on lavapipe under Xvfb. The Wayland variables are blanked so the
+      # windowed tests open their window on the X11 display that Xvfb provides. studio_selftest, compare_selftest and
+      # scene_suite_test are excluded; the rest come from the exclusion files.
+      - name: GPU tests
+        env:
+          WAYLAND_DISPLAY: ''
+          XDG_RUNTIME_DIR: ''
+        run: |
+          excl=$(cat tests/sanitizer-excluded.txt tests/lavapipe-excluded.txt 2>/dev/null \
+            | sed 's/#.*//; s/[[:space:]]//g' | grep . | paste -sd'|' || true)
+          regex="^(studio_selftest|compare_selftest|scene_suite_test${excl:+|$excl})\$"
+          echo "excluded: $regex"
+          xvfb-run -a ctest --test-dir build -L gpu -E "$regex" --output-on-failure 2>&1 | tee ctest-gpu.log
+
+      - name: Upload logs on failure
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: linux-sanitize-logs
+          path: |
+            build.log
+            ctest-cpu.log
+            ctest-gpu.log
+            vulkaninfo-summary.txt
+            build/Testing/Temporary/LastTest.log
+          if-no-files-found: warn
+          retention-days: 14
+
+  # MSVC AddressSanitizer on Windows. MSVC ASan has no UBSan and no LeakSanitizer.
+  # The GPU tests run on the MSVC build of Mesa lavapipe, pinned by release and SHA-256.
+  windows-asan:
+    runs-on: windows-2022
+    timeout-minutes: 60
+    env:
+      MESA_VERSION: 26.3.3
+      MESA_SHA256: 13e1eac06eae95235d9fc539479e76249aae620073db2a9f3724c25a4d92f48c
+      ASAN_OPTIONS: halt_on_error=1:abort_on_error=1:symbolize=1
+    steps:
+      - name: Checkout (with submodules)
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          submodules: recursive
+
+      # Provides slangc, the Vulkan headers, the loader (vulkan-1.dll) and the validation layer.
+      - name: Install Vulkan SDK
+        uses: jakoch/install-vulkan-sdk-action@37effcfa045411f8bfbbda26df2fd1b3bf3436fa # v1.6.0
+        with:
+          vulkan_version: 1.4.309.0
+
+      # The ASan runtime DLL sits in the MSVC bin folder, which is not on PATH.
+      - name: Add the ASan runtime to PATH
+        shell: pwsh
+        run: |
+          # The toolset the build uses is the default one of the newest Visual Studio, so take
+          # the runtime from that folder and not from the first older toolset that has one.
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $install = & $vswhere -latest -property installationPath
+          $version = (Get-Content (Join-Path $install 'VC\Auxiliary\Build\Microsoft.VCToolsVersion.default.txt') -TotalCount 1).Trim()
+          $bin = Join-Path $install "VC\Tools\MSVC\$version\bin\Hostx64\x64"
+          if (-not (Test-Path (Join-Path $bin 'clang_rt.asan_dynamic-x86_64.dll'))) { throw "clang_rt.asan_dynamic-x86_64.dll not found in $bin" }
+          $bin | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+
+      # The MSVC build of Mesa, so the CRT matches the ASan process. The download is checked
+      # against the pinned SHA-256 before it is extracted.
+      - name: Install lavapipe (mesa-dist-win)
+        shell: pwsh
+        run: |
+          $name = "mesa3d-$env:MESA_VERSION-release-msvc.7z"
+          Invoke-WebRequest -Uri "https://github.com/pal1000/mesa-dist-win/releases/download/$env:MESA_VERSION/$name" -OutFile $name
+          $hash = (Get-FileHash $name -Algorithm SHA256).Hash.ToLower()
+          if ($hash -ne $env:MESA_SHA256) { throw "mesa SHA-256 mismatch: $hash" }
+          7z x $name -omesa x64/lvp_icd.x86_64.json x64/vulkan_lvp.dll -y
+          if ($LASTEXITCODE -ne 0) { throw '7z extraction failed' }
+          $icd = (Resolve-Path 'mesa\x64\lvp_icd.x86_64.json').Path
+          "VK_DRIVER_FILES=$icd" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "VK_ICD_FILENAMES=$icd" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          $env:VK_DRIVER_FILES = $icd
+          vulkaninfo --summary | Tee-Object -FilePath vulkaninfo-summary.txt
+          if (-not (Select-String -Path vulkaninfo-summary.txt -Pattern 'apiVersion\s*=\s*1\.[4-9]')) { throw 'lavapipe is below the Vulkan 1.4 floor' }
+
+      - name: Configure
+        run: cmake -S . -B build -G "Visual Studio 17 2022" -A x64 -DSABERCAT_SANITIZE=address
+
+      - name: Build
+        run: cmake --build build --config RelWithDebInfo --parallel
+
+      - name: Unit tests
+        run: ctest --test-dir build -C RelWithDebInfo -L cpu --output-on-failure
+
+      - name: GPU tests
+        shell: pwsh
+        run: |
+          $names = Get-Content tests/sanitizer-excluded.txt, tests/lavapipe-excluded.txt -ErrorAction SilentlyContinue |
+            ForEach-Object { ($_ -replace '#.*', '').Trim() } | Where-Object { $_ }
+          $all = @('studio_selftest', 'compare_selftest', 'scene_suite_test') + @($names)
+          $regex = '^(' + ($all -join '|') + ')$'
+          Write-Host "excluded: $regex"
+          ctest --test-dir build -C RelWithDebInfo -L gpu -E $regex --output-on-failure
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Upload logs on failure
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: windows-asan-logs
+          path: |
+            vulkaninfo-summary.txt
             build/Testing/Temporary/LastTest.log
           if-no-files-found: warn
           retention-days: 14

@@ -1,0 +1,47 @@
+# Copyright 2026 Kashyap Rajpal
+# SPDX-License-Identifier: Apache-2.0
+
+name: Set up lavapipe
+description: >-
+  Installs the Mesa lavapipe software Vulkan driver (Ubuntu 24.04) and the Vulkan tools,
+  then exports VK_DRIVER_FILES and VK_ICD_FILENAMES so only lavapipe is used. Fails the job
+  if lavapipe does not report Vulkan 1.4 or newer.
+
+outputs:
+  icd:
+    description: Absolute path of the lavapipe ICD JSON file.
+    value: ${{ steps.find.outputs.icd }}
+
+runs:
+  using: composite
+  steps:
+    # mesa-vulkan-drivers holds lavapipe (libvulkan_lvp.so). noble-updates carries a Mesa
+    # new enough for Vulkan 1.4 (25.x).
+    - name: Install lavapipe
+      shell: bash
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y mesa-vulkan-drivers vulkan-tools libvulkan1
+
+    - name: Select the lavapipe ICD
+      id: find
+      shell: bash
+      run: |
+        icd=$(ls /usr/share/vulkan/icd.d/lvp_icd*.json | head -n 1)
+        test -f "$icd"
+        echo "icd=$icd" >> "$GITHUB_OUTPUT"
+        echo "VK_DRIVER_FILES=$icd" >> "$GITHUB_ENV"
+        echo "VK_ICD_FILENAMES=$icd" >> "$GITHUB_ENV"
+
+    # The floor is Vulkan 1.4. The vulkaninfo summary is kept in the log.
+    - name: Check the Vulkan version
+      shell: bash
+      run: |
+        VK_DRIVER_FILES="${{ steps.find.outputs.icd }}" VK_ICD_FILENAMES="${{ steps.find.outputs.icd }}" \
+          vulkaninfo --summary | tee vulkaninfo-summary.txt
+        api=$(grep -m1 apiVersion vulkaninfo-summary.txt | sed -E 's/.*= *([0-9]+\.[0-9]+).*/\1/')
+        echo "lavapipe apiVersion: $api"
+        case "$api" in
+          1.4|1.5|1.6|1.7|1.8|1.9) ;;
+          *) echo "lavapipe reports $api, below the Vulkan 1.4 floor"; exit 1 ;;
+        esac

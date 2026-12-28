@@ -1,0 +1,19 @@
+# Copyright 2026 Kashyap Rajpal
+# SPDX-License-Identifier: Apache-2.0
+
+# LeakSanitizer suppressions for the Linux sanitizer CI job (linux-sanitize).
+# Module-scoped entries only: an entry is added after a run shows a leak whose
+# allocating frames are entirely inside that module. Never add an entry that
+# matches Sabercat code or a dependency fetched and built from source.
+# Used through LSAN_OPTIONS=suppressions=<this file>:print_suppressions=1.
+
+# Mesa lavapipe (the software Vulkan driver, loaded by the Vulkan loader). It is not
+# built with sanitizers and keeps process-lifetime allocations that it does not free
+# at exit.
+leak:libvulkan_lvp.so
+
+# LLVM, which lavapipe uses as its JIT. Its global state is never torn down.
+leak:libLLVM
+
+# The Vulkan loader (libvulkan.so.1) keeps process-lifetime driver and layer tables.
+leak:libvulkan.so.1

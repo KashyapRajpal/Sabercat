@@ -1,0 +1,7 @@
+# Copyright 2026 Kashyap Rajpal
+# SPDX-License-Identifier: Apache-2.0
+
+# UndefinedBehaviorSanitizer suppressions for the Linux sanitizer CI job (linux-sanitize).
+# Starts empty. Entries take the form <check>:<function or file pattern>, and each one
+# carries a short plain reason and either "to be fixed before 1.2.1" or "tracked in ROADMAP for 1.3".
+# Used through UBSAN_OPTIONS=suppressions=<this file>.

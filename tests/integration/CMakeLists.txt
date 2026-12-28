@@ -3,8 +3,9 @@
 
 # Integration tests: the GPU-backed examples/*_test programs, registered with
 # CTest. Each one exits 0 on success and prints "[validation]" lines on any
-# Vulkan validation-layer error. Hosted CI runners have no GPU, so these run
-# locally only (see .github/workflows/build.yml).
+# Vulkan validation-layer error. Hosted CI runners have no GPU: the build job runs
+# only the cpu tests, and the sanitizer jobs run these on Mesa lavapipe, a software
+# Vulkan 1.4 driver (see .github/workflows/build.yml).
 #
 # Requires SABERCAT_BUILD_EXAMPLES. A target that is not built is skipped
 # silently (guarded by if(TARGET)), so the list below can name optional
