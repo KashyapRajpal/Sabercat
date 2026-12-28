@@ -11,20 +11,23 @@
 // it without re-running the forward blend.
 //
 // Per (pixel, Gaussian j) contribution, with T_j the transmittance in front
-// of j and C_behind the color composited behind j:
+// of j and B_j the color composited behind j (compositeBehind). The pixel
+// color is C = sum_j c_j alpha_j T_j with T_j = prod_{k<j} (1 - alpha_k)
+// (Kerbl et al. 2023, eq. 3). Behind the last contributor B = 0, and folding
+// contributor j in gives B_{j-1} = alpha_j c_j + (1 - alpha_j) B_j, so:
 //
 //     dRGB/dcolor_j  = alpha_j T_j
-//     dRGB/dalpha_j  = T_j (color_j - C_behind)
+//     dRGB/dalpha_j  = T_j (color_j - B_j)
 //     dA/dalpha_j    = T_final / (1 - alpha_j)        (A = 1 - T_final)
 //
 // With a depth gradient (D = sum_j T_j alpha_j z_j, z_j the camera depth),
 // the same pair gains:
 //
 //     dD/dz_j        = alpha_j T_j
-//     dD/dalpha_j    = T_j (z_j - D_behind)
+//     dD/dalpha_j    = T_j (z_j - D_j)
 //
-// where D_behind is the same recurrence as C_behind over z. The z-term
-// lands in slot 9 even for alpha-clamped Gaussians, whose alpha is constant.
+// where D_j (depthCompositeBehind) is built the same way as B_j, over z. The
+// z-term lands in slot 9 even for alpha-clamped Gaussians, whose alpha is constant.
 //
 // and through alpha_j = min(opacity_j * G, MAX_ALPHA), G = exp(-q/2),
 // q = delta^T conic delta, delta = pixel - center, into dL/d(center, conic,
@@ -34,7 +37,8 @@
 //
 // The image gradient is RGBA: the alpha channel is the coverage the forward
 // writes, so a trainer can composite its own background outside the renderer
-// (the reference trainer adds one) and still get correct gradients.
+// (for example, a trainer that adds a background color) and still get correct
+// gradients.
 
 #include "forward_common.slangh"
 
@@ -121,11 +125,10 @@ void main(uint3 groupId : SV_GroupID, uint3 localId : SV_GroupThreadID)
     uint walkCount = tileContributors; // uniform across the workgroup
 
     float transmittance = finalTransmittance;
-    float3 colorBehind = float3(0.0f, 0.0f, 0.0f);
-    float lastAlpha = 0.0f;
-    float3 lastColor = float3(0.0f, 0.0f, 0.0f);
-    float depthBehind = 0.0f;
-    float lastDepth = 0.0f;
+    // B_j, the color composited from everything behind the contributor being
+    // differentiated (zero behind the last one), and the same over camera depth.
+    float3 compositeBehind = float3(0.0f, 0.0f, 0.0f);
+    float depthCompositeBehind = 0.0f;
 
     // Batches of the tile's relative range [0, walkCount), last batch first.
     for (uint batchEnd = walkCount; batchEnd > 0;)
@@ -185,26 +188,31 @@ void main(uint3 groupId : SV_GroupID, uint3 localId : SV_GroupThreadID)
                     accumulate(base, 9, weight * dPixelDepth);
                 }
 
-                // Alpha: RGB through the "behind" color, plus coverage.
-                colorBehind = lastAlpha * lastColor + (1.0f - lastAlpha) * colorBehind;
-                if (depthGradient)
-                {
-                    depthBehind = lastAlpha * lastDepth + (1.0f - lastAlpha) * depthBehind;
-                    lastDepth = batchDepth[i];
-                }
-                lastAlpha = alpha;
-                lastColor = color;
-                float dAlpha = transmittance * dot(color - colorBehind, dPixel.xyz)
+                // Alpha: RGB through the color composited behind j, plus coverage.
+                float dAlpha = transmittance * dot(color - compositeBehind, dPixel.xyz)
                                + dPixel.w * finalTransmittance / oneMinusAlpha;
                 if (depthGradient)
                 {
-                    // dD/dalpha_j = T_j (z_j - D_behind).
-                    dAlpha += transmittance * (batchDepth[i] - depthBehind) * dPixelDepth;
+                    // dD/dalpha_j = T_j (z_j - D_j), D_j = depthCompositeBehind.
+                    dAlpha += transmittance * (batchDepth[i] - depthCompositeBehind) * dPixelDepth;
                 }
 
-                // Clamped at MAX_ALPHA: alpha is constant there, so neither
-                // G nor the opacity receives gradient (gsplat's choice; the
-                // INRIA reference passes it straight through instead).
+                // Fold j in, so the accumulators describe everything behind the next
+                // contributor the walk visits (the one in front of j):
+                //     B_{j-1} = alpha_j c_j + (1 - alpha_j) B_j.
+                // After every read of B_j above, and before the clamp exit below, so
+                // alpha-clamped contributors are folded in too.
+                compositeBehind = alpha * color + (1.0f - alpha) * compositeBehind;
+                if (depthGradient)
+                {
+                    // fma pins the rounding of the depth fold (one fused multiply-add).
+                    depthCompositeBehind = fma(1.0f - alpha, depthCompositeBehind, alpha * batchDepth[i]);
+                }
+
+                // Clamped at MAX_ALPHA (0.99): alpha is constant there, so the clamped-alpha
+                // gradient is zero by choice: neither G nor the opacity receives gradient.
+                // The color and depth terms above still apply, and the fold above already
+                // included this contributor.
                 if (clamped)
                 {
                     continue;
