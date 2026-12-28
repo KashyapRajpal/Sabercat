@@ -78,7 +78,9 @@ endforeach()
 # The synchronization-validation runs: the borrowed and renderer checks again, with the Khronos
 # validation layer's synchronization validation switched on from the environment. The layer reads
 # VK_LAYER_ENABLES when the instance is created, so this covers both the owned and the borrowed
-# instance. A SYNC-HAZARD or any [validation] line fails the run.
+# instance. A SYNC-HAZARD or any [validation] line fails the run. A missing validation layer also
+# fails the run: the owned instance would otherwise continue without validation. borrowed_test_syncval
+# fails closed on its own: its instance requests VK_LAYER_KHRONOS_validation, so vkCreateInstance fails.
 if(TARGET sabercat_borrowed_test)
     add_test(NAME borrowed_test_syncval
         COMMAND $<TARGET_FILE:sabercat_borrowed_test>
@@ -93,7 +95,7 @@ if(TARGET sabercat_renderer_test)
         COMMAND $<TARGET_FILE:sabercat_renderer_test>
         WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
     set_tests_properties(renderer_test_syncval PROPERTIES LABELS "gpu;syncval" TIMEOUT 900
-        FAIL_REGULAR_EXPRESSION "\\[validation\\]|SYNC-HAZARD"
+        FAIL_REGULAR_EXPRESSION "\\[validation\\]|SYNC-HAZARD|Validation layer requested but not available"
         ENVIRONMENT "VK_LAYER_ENABLES=VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT")
 endif()
 
