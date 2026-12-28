@@ -1517,10 +1517,11 @@ int main()
             e = enabled;
             e.swapchain = true;
             rejects(good, e, "no graphics queue", "a swapchain without a graphics queue");
-            // This device never enabled VK_KHR_fragment_shading_rate, so declaring it is a lie.
+            // This device never enabled VK_KHR_fragment_shading_rate, so declaring it is a lie. A GPU
+            // without the extension refuses the declaration earlier, with the same prefix.
             EnabledDeviceFeatures shading = enabled;
             shading.fragmentShadingRate = true;
-            rejects(good, shading, "vkCmdSetFragmentShadingRateKHR",
+            rejects(good, shading, "fragmentShadingRate declared enabled",
                     "a declared fragment shading rate the device has no extension for");
             c = good;
             if (app->families[app->family].queueFlags & VK_QUEUE_GRAPHICS_BIT)

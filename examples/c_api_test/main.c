@@ -3142,10 +3142,21 @@ static void testMeshFrames(const SabercatRendererDesc * base)
     settings.transparency_mode = SABERCAT_MESH_TRANSPARENCY_SORTED_LISTS;
     settings.msaa_samples = 4;
     CHECK(sabercat_renderer_set_mesh_render_settings(r, &settings) == SABERCAT_OK, "set MSAA 4");
-    CHECK(sabercat_renderer_forward(r) == SABERCAT_OK
-              && sabercat_renderer_read_image(r, image, MESH_PIXELS * 4) == SABERCAT_OK
-              && centerIsGreen(image),
-          "MSAA 4 mesh frame: center pixel");
+    /* A device without the depth MAX resolve mode (software Vulkan, for example) refuses the
+     * MSAA 4 mesh frame with a named error: skip the frame there, but never on a device that
+     * has the mode. */
+    const int msaa4Result = sabercat_renderer_forward(r);
+    if (msaa4Result != SABERCAT_OK && strstr(sabercat_last_error(), "depth MAX resolve") != NULL)
+    {
+        printf("[SKIP] MSAA 4 mesh frame: %s\n", sabercat_last_error());
+    }
+    else
+    {
+        CHECK(msaa4Result == SABERCAT_OK
+                  && sabercat_renderer_read_image(r, image, MESH_PIXELS * 4) == SABERCAT_OK
+                  && centerIsGreen(image),
+              "MSAA 4 mesh frame: center pixel");
+    }
     settings.msaa_samples = 1;
     CHECK(sabercat_renderer_set_mesh_render_settings(r, &settings) == SABERCAT_OK, "set MSAA 1");
 
