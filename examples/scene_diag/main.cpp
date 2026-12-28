@@ -213,7 +213,7 @@ int main(int argc, char * argv[])
         // Per-pixel CPU composite of the projected Gaussians (same alpha rules
         // as tile_rasterize.slang): WHERE does each pixel's color come from?
         // "offscreen" = center outside the image, "near" = depth < 0.2 (the
-        // reference rasterizer's near cull), "subject" = inside focus sphere.
+        // renderer's near cull), "subject" = inside focus sphere.
         std::printf("-- per-pixel composite (weight = T * alpha) --\n");
         const glm::vec2 samplePixels[] = {
             {kWidth * 0.5f, kHeight * 0.5f}, {kWidth * 0.25f, kHeight * 0.25f},

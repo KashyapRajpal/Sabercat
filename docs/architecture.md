@@ -710,10 +710,11 @@ pixel-exact after the refactor.
   conic inverse, the covariance products, the scale and rotation, and the
   projection. Culled Gaussians get exact zeros.
 
-The gradients are exact derivatives of the forward model. Two deliberate
-differences from the INRIA reference:
+The gradients are exact derivatives of the forward model, with two deliberate
+choices:
 
-- Alpha clamped at 0.99 has **zero** gradient.
+- Alpha clamped at 0.99 has **zero** gradient: alpha is constant there, so its
+  gradient is zero by choice.
 - In the frustum-clamped region, the depth term is kept. The x derivative is
   zero.
 
@@ -721,8 +722,9 @@ differences from the INRIA reference:
 
 The depth output (section 7) has its own backward terms. They run only when a
 depth gradient is supplied. For a contributing Gaussian `j` at a pixel, with
-`T_j` its transmittance before blending, and `D_behind` the same "behind"
-recurrence that the color uses (`C_behind`), taken over depth:
+`T_j` its transmittance before blending, and `D_behind` the depth composited
+behind `j`, built the same way as the color
+(`B_{j-1} = alpha_j x_j + (1 - alpha_j) B_j`):
 
 - `dD/dz_j = alpha_j * T_j`
 - `dD/dalpha_j = T_j * (z_j - D_behind)`
@@ -780,9 +782,9 @@ are not affected.
 - On `racoonfamily.spz`, median stored opacity 0.808 becomes effective alpha
   0.021. The 99th percentile stays at 0.804.
 
-Dilation is 0.25. The INRIA 3DGS reference and gsplat use 0.3. Public
-pretrained scenes are therefore rendered with a slightly narrower low-pass
-filter than they were trained with. Changing the value must be done in
+Dilation is 0.25. Many public pretrained scenes were trained with 0.3, so they
+are rendered with a slightly narrower low-pass filter than they were trained
+with. Changing the value must be done in
 `shaders/config.slangh` and in every trainer that matches it.
 
 ### Verification

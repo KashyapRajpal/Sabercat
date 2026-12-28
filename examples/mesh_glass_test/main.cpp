@@ -1454,7 +1454,7 @@ void caseSharedDiagonal()
                 compare(last, "repeated");
             }
             // The seam must really hold equal-depth fragments, or the case checks nothing. At MSAA 1
-            // no pixel centre is covered by both triangles, so the check is for MSAA 4 only.
+            // no pixel center is covered by both triangles, so the check is for MSAA 4 only.
             const FragmentSet frags = readFragments(*renderer);
             std::vector<float> depthsAt(static_cast<size_t>(kWidth) * kHeight, -1.0f);
             size_t equalDepthPixels = 0;

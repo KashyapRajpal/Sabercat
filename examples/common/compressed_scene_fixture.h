@@ -43,7 +43,7 @@ namespace fixture
 
 // --- The synthetic source scene ---
 
-// One 3DGS .ply vertex, in file order (the reference trainer's property
+// One 3DGS .ply vertex, in file order (the standard 3DGS .ply property
 // order, normals included so converters see a typical file).
 struct PlyVertex
 {

@@ -80,8 +80,7 @@ struct RelightBufferViews
 //   means          dL/d(world xyz)
 //   scales         dL/d(linear std-dev)          -> log-space: multiply by scale
 //   rotations      dL/d(stored xyzw), through the rotation-matrix formula
-//                  applied to the 4 values as-is (no normalization inside the
-//                  renderer, same as the reference CUDA rasterizer)
+//                  applied to the 4 values as-is (the renderer does not normalize them)
 //                                                -> trainer chains its normalize
 //   opacity        dL/d(opacity in [0,1])        -> logit: multiply by o(1-o)
 //   shCoefficients dL/d(raw coefficient), band-ascending, 16 per Gaussian;
