@@ -320,17 +320,49 @@ int main(int argc, char * argv[])
         currentScenePath = availableScenes[0];
     }
 
-    // App owns the window.
-    glfwInit();
+    // App owns the window. Each start-up failure logs one named error (and the
+    // same text on stderr) and exits 1. There is no dialog yet; WP-19 routes
+    // these through its fatal dialog later.
+    if (!glfwInit())
+    {
+        Logger::error("Sabercat Viewer: GLFW could not start");
+        std::cerr << "Sabercat Viewer: GLFW could not start\n";
+        return 1;
+    }
+    if (!glfwVulkanSupported())
+    {
+        const std::string message = "Sabercat Viewer: no Vulkan loader or driver was found "
+                                    "(glfwVulkanSupported is false)";
+        Logger::error(message);
+        std::cerr << message << '\n';
+        glfwTerminate();
+        return 1;
+    }
     glfwWindowHint(GLFW_CLIENT_API, GLFW_NO_API);
     const std::string windowTitle = std::string("Sabercat Viewer ") + sabercat::kVersionString;
     GLFWwindow * window = glfwCreateWindow(1280, 720, windowTitle.c_str(), nullptr, nullptr);
+    if (window == nullptr)
+    {
+        Logger::error("Sabercat Viewer: the window could not be created");
+        std::cerr << "Sabercat Viewer: the window could not be created\n";
+        glfwTerminate();
+        return 1;
+    }
     setWindowIconFromResource(window);
     glfwSetDropCallback(window, onDrop);
 
     // App tells the renderer which instance extensions its windowing layer needs.
     uint32_t glfwExtCount = 0;
     const char ** glfwExts = glfwGetRequiredInstanceExtensions(&glfwExtCount);
+    if (glfwExts == nullptr || glfwExtCount == 0)
+    {
+        const std::string message = "Sabercat Viewer: GLFW reports no Vulkan instance extensions for presenting";
+        Logger::error(message);
+        std::cerr << message << '\n';
+        glfwDestroyWindow(window);
+        glfwTerminate();
+        return 1;
+    }
     std::vector<const char *> instanceExtensions(glfwExts, glfwExts + glfwExtCount);
 
     const std::string shaderDir = resolveShaderDir();

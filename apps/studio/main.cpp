@@ -201,10 +201,34 @@ int main(int argc, char * argv[])
 
     std::cout << std::endl << "=== Sabercat Studio Starting ===" << std::endl;
 
-    glfwInit();
+    // Each start-up failure logs one named error (and the same text on stderr)
+    // and exits 1. The --selftest path returns above, so it never reaches these
+    // checks or a dialog; WP-19 routes these errors through its fatal dialog later.
+    if (!glfwInit())
+    {
+        Logger::error("Sabercat Studio: GLFW could not start");
+        std::cerr << "Sabercat Studio: GLFW could not start\n";
+        return 1;
+    }
+    if (!glfwVulkanSupported())
+    {
+        const std::string message = "Sabercat Studio: no Vulkan loader or driver was found "
+                                    "(glfwVulkanSupported is false)";
+        Logger::error(message);
+        std::cerr << message << '\n';
+        glfwTerminate();
+        return 1;
+    }
     glfwWindowHint(GLFW_CLIENT_API, GLFW_NO_API);
     const std::string baseTitle = std::string("Sabercat Studio ") + sabercat::kVersionString;
     GLFWwindow * window = glfwCreateWindow(1280, 720, baseTitle.c_str(), nullptr, nullptr);
+    if (window == nullptr)
+    {
+        Logger::error("Sabercat Studio: the window could not be created");
+        std::cerr << "Sabercat Studio: the window could not be created\n";
+        glfwTerminate();
+        return 1;
+    }
     setWindowIconFromResource(window);
     glfwSetDropCallback(window, onDrop);
     glfwSetWindowFocusCallback(window, onWindowFocus);
@@ -213,6 +237,15 @@ int main(int argc, char * argv[])
     // its windowing layer needs.
     uint32_t glfwExtCount = 0;
     const char ** glfwExts = glfwGetRequiredInstanceExtensions(&glfwExtCount);
+    if (glfwExts == nullptr || glfwExtCount == 0)
+    {
+        const std::string message = "Sabercat Studio: GLFW reports no Vulkan instance extensions for presenting";
+        Logger::error(message);
+        std::cerr << message << '\n';
+        glfwDestroyWindow(window);
+        glfwTerminate();
+        return 1;
+    }
     const std::vector<const char *> instanceExtensions(glfwExts, glfwExts + glfwExtCount);
 
     // Always ownership model B: the Studio creates the device and the renderer
