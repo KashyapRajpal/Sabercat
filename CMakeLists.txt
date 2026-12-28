@@ -66,6 +66,40 @@ if(NOT WIN32)
         "$<$<COMPILE_LANG_AND_ID:CXX,GNU,Clang,AppleClang>:-ffile-prefix-map=${CMAKE_BINARY_DIR}=.>")
 endif()
 
+# Sanitizer builds, for CI and local diagnosis only (never packages: the release
+# scripts refuse a build tree that sets this). Empty, the default, adds nothing, so a
+# normal configure is unchanged. It sits before every FetchContent and
+# add_subdirectory so that each dependency built from source gets the same flags
+# and the same CRT. GCC and Clang take address, undefined or address,undefined;
+# MSVC takes address only (it has no UBSan and no LeakSanitizer).
+set(SABERCAT_SANITIZE "" CACHE STRING
+    "Sanitizers: address, undefined or address,undefined (GCC/Clang); address (MSVC). Empty = off. Not for packages.")
+if(SABERCAT_SANITIZE)
+    if(MSVC)
+        if(NOT SABERCAT_SANITIZE STREQUAL "address")
+            message(FATAL_ERROR "SABERCAT_SANITIZE: MSVC supports only 'address'")
+        endif()
+        add_compile_options(/fsanitize=address /Zi)
+        add_link_options(/DEBUG /INCREMENTAL:NO)
+        # /RTC* and /ZI (edit and continue) are incompatible with /fsanitize=address:
+        # strip them from every Debug flag set.
+        foreach(_sabercat_v CMAKE_C_FLAGS_DEBUG CMAKE_CXX_FLAGS_DEBUG)
+            string(REGEX REPLACE "/RTC[1csu]*" "" ${_sabercat_v} "${${_sabercat_v}}")
+            string(REGEX REPLACE "/ZI" "/Zi" ${_sabercat_v} "${${_sabercat_v}}")
+        endforeach()
+    elseif(SABERCAT_SANITIZE MATCHES "^(address|undefined|address,undefined)$")
+        add_compile_options(-fsanitize=${SABERCAT_SANITIZE} -fno-omit-frame-pointer
+                            -fno-sanitize-recover=all -g)
+        add_link_options(-fsanitize=${SABERCAT_SANITIZE})
+    else()
+        message(FATAL_ERROR "SABERCAT_SANITIZE: unsupported value '${SABERCAT_SANITIZE}'")
+    endif()
+    message(STATUS "Sabercat: sanitizers enabled (${SABERCAT_SANITIZE}); not for packages")
+    # One guard for every packaging route (release.ps1 and package_posix.py both run
+    # cmake --install): a sanitizer build is never installed.
+    install(CODE "message(FATAL_ERROR \"SABERCAT_SANITIZE is set (${SABERCAT_SANITIZE}): sanitizer builds are never installed or packaged\")")
+endif()
+
 # Consumer helpers (sabercat_copy_runtime_dlls); also installed for
 # find_package(Sabercat). Functions are global, so an add_subdirectory()
 # consumer can call them too.
