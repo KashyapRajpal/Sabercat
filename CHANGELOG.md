@@ -9,6 +9,28 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ### Added
 
 - `DebugVisualizer::discardRecordedLayout(frameIndex)`: marks a frame slot's debug-view image as not yet transitioned, so a frame dropped by a failed `present()` does not leave a stale layout. It is a non-virtual, ABI-compatible addition.
+- CI builds Sabercat and runs the CPU tests and the GPU tests, on Mesa lavapipe, under AddressSanitizer on Linux (with UBSan) and on Windows (MSVC, which has no UBSan or LeakSanitizer). The C ABI test (`c_api_test`) is among them. The `SABERCAT_SANITIZE` CMake option turns the sanitizers on for a local build. It is off by default, and `cmake --install` refuses a sanitizer build, so one is never packaged. The tests that lavapipe cannot run are listed in `tests/sanitizer-excluded.txt`.
+- A Linux CPU job in CI, and a POSIX package script that writes a `.tar.gz` with a `manifest.json`. The SPIR-V manifest check takes a per-platform overlay for kernels whose bytes differ.
+- `Renderer::attachSurface()` refuses a graphics queue family that differs from the family of the queue Sabercat submits to, because presentation across families is not supported. It throws, and the renderer stays unattached.
+
+### Changed
+
+- **Vulkan 1.4 is the minimum.** The owned device, borrowed contexts and the C ABI need Vulkan 1.4 (SDK 1.4.303 or newer headers). A borrowed context or `SabercatDeviceInfo` below 1.4 is rejected with an error that names both versions. The owned device picks a discrete GPU first, then an integrated one, then a CPU device.
+- **One queue on a Sabercat-created device.** It creates one queue, from the first family that has graphics and compute, and uses it for presentation and every other submission. `computeQueue()`, `graphicsQueue()` and `submitQueue()` return the same queue, and `DeviceFeatures::hasDedicatedComputeQueue` is false there. A GPU with no such family falls back to the first graphics family and the first compute family; headless work runs and presenting is refused.
+- **Borrowed contexts with two queues.** When a context lends separate graphics (present) and compute queues of one family, `present()` signals a semaphore and a small submit on the compute queue waits on it, so work submitted after `present()` runs after the present. With one queue no extra objects are created.
+- `present()` is asynchronous: its GPU work runs on `graphicsQueue()`, and every later submission to `computeQueue()` is ordered after it.
+- `Logger` is documented as thread-safe: log timestamps use `localtime_s` or `localtime_r`. Call `Logger::setLevel()` before other threads log.
+- The apps close their file dialogs before teardown, so a dialog still open at exit no longer outlives the window it belongs to. The Browse button is hidden where native dialogs are not available (anywhere but Windows). The Viewer and Studio check GLFW start-up and report a named error instead of continuing.
+- Vulkan debug callbacks in the library and the apps no longer throw and tolerate a missing message. The known-harmless AMD switchable-graphics layer warning is no longer printed.
+- Reader and shader files open through UTF-8 paths on Windows (`.ply`, `.splat`, `.ksplat`, OBJ and shader files), so a non-ASCII folder name works. The installed shader folder is resolved the same way.
+
+### Fixed
+
+- A `present()` that failed between acquiring a swapchain image and submitting no longer leaves the frame in a half-updated state: the fence is reset only just before the submit, and the frames are rebuilt on the next `present()`. A failed swapchain recreation also rebuilds the frames.
+- A `present()` that drops a recorded frame resets that frame's debug-view slot (`DebugVisualizer::discardRecordedLayout`).
+- A failed `attachSurface()` leaves the renderer unattached, with the caller still owning the surface and `onSurfaceRelease` never called.
+- The first swapchain barrier now chains to the image-acquire wait, which synchronization validation had reported as a hazard.
+- A compute-only borrowed context (a compute queue and no graphics queue) now reports `hasDedicatedComputeQueue` as false. It was true before, because a missing graphics queue counted as different from the compute queue.
 
 ## [1.2.0] - 2026-12-16
 
