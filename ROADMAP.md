@@ -179,6 +179,25 @@ section of [docs/studio-design.md](docs/studio-design.md).
 
 - **Occlusion culling** in the forward pass. Deferred when the frustum and
   LOD culling landed.
+- **Threading and scheduling follow-ups.** The 1.2.1 release fixes the
+  queue and teardown lifetime risks found in a threading audit. What it
+  leaves is listed here. The items for 1.3 and later are recommendations
+  and wait for measurements.
+  - 1.3: present fences through `VK_EXT_swapchain_maintenance1` on devices
+    Sabercat creates, so the presentation engine's use of the per-image
+    semaphores and the swapchain is waited on formally. Borrowed contexts
+    would need a new feature declaration.
+  - 1.3: background parse and decode for Viewer load, Studio import and
+    Compare image open (uploads and scene replacement stay on the owner
+    thread), and Studio save and export from an immutable snapshot.
+  - 1.3: fewer host waits inside a frame, with the public synchronous
+    contract unchanged.
+  - 1.4: a resumable visibility bake with progress and cancellation.
+  - After 1.3, with measurements: parallel secondary-buffer recording and
+    async compute on a second queue. Timeline semaphores come with async
+    compute, because borrowed contexts would need a new feature declaration.
+    Compare video decode and prefetch belong to the Compare app. A UI and
+    render thread split is not planned.
 - **Linux.** Not planned for 1.x; possible later (Vulkan keeps the door open). Only Windows is built, tested and packaged today.
 
 ## Formats
