@@ -68,7 +68,12 @@ std::string environmentUtf8(const char * name)
 std::string currentStamp()
 {
     const std::time_t now = std::time(nullptr);
-    const std::tm local = *std::localtime(&now);
+    std::tm local{};
+#ifdef _WIN32
+    localtime_s(&local, &now);
+#else
+    localtime_r(&now, &local);
+#endif
     std::ostringstream stamp;
     stamp << std::put_time(&local, "%Y%m%d-%H%M%S");
     return stamp.str();

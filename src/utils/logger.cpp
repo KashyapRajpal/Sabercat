@@ -88,7 +88,14 @@ void Logger::log(Level level, const std::string & message)
 
     auto now = std::chrono::system_clock::now();
     auto time = std::chrono::system_clock::to_time_t(now);
-    auto tm = *std::localtime(&time);
+    // localtime_s / localtime_r fill the caller's struct, so concurrent log() calls
+    // do not share the static buffer that std::localtime returns.
+    std::tm tm{};
+#ifdef _WIN32
+    localtime_s(&tm, &time);
+#else
+    localtime_r(&time, &tm);
+#endif
 
     std::string level_str;
     std::ostream * output = &std::cout;

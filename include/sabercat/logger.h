@@ -10,6 +10,8 @@
 namespace sabercat
 {
 
+// Logger is thread-safe: log() may be called from any thread (timestamps use
+// localtime_s/localtime_r). Call setLevel() before other threads log.
 class Logger
 {
   public:
