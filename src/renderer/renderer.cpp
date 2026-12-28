@@ -766,7 +766,9 @@ void Renderer::Impl::createFrameContexts()
             frame.bridgeFence = makeFence(device.handle(), true, "present bridge fence");
 
             // The bridge batch has no work of its own. Recorded once and
-            // resubmitted, so it carries no ONE_TIME_SUBMIT flag.
+            // resubmitted, so it carries no ONE_TIME_SUBMIT flag. The global
+            // barrier is redundant with the presentDone wait (see present());
+            // it is kept until a release submits the bridge with no command buffer.
             frame.bridgeCmd->begin(0);
             Device::recordGlobalBarrier(frame.bridgeCmd->getHandle());
             frame.bridgeCmd->end();
@@ -2777,15 +2779,19 @@ void Renderer::present()
         // Present bridge (two queues only). The present batch runs on
         // graphicsQueue(), while the other Sabercat work runs on submitQueue().
         // This batch waits presentDone, which the graphics submit signals, so
-        // it cannot start until the present batch has finished. The wait's
-        // second scope (ALL_COMMANDS) covers every command later in submission
-        // order on submitQueue(), so all later submissions are ordered after the
-        // present batch, and the global barrier makes its writes visible. It
-        // carries that barrier and nothing else. presentDone is consumed here exactly
-        // once, with no CPU wait. bridgeFence is waited at the top of this
-        // slot's next use, so presentDone is unsignaled again before the next
-        // graphics submit signals it. Only this success path resets the fence
-        // and submits, so the early returns above leave the bridge untouched.
+        // it cannot start until the present batch has finished. The semaphore
+        // wait is what orders every later submission on submitQueue() after the
+        // present batch: for vkQueueSubmit, the wait's second synchronization
+        // scope, limited to the ALL_COMMANDS wait stage, includes all commands
+        // later in submission order, and the wait's second access scope makes
+        // the present batch's writes visible to them. The global barrier in
+        // bridgeCmd is redundant but harmless; it stays in 1.2.1 (a later
+        // release may submit the bridge with no command buffer). presentDone is
+        // consumed here exactly once, with no CPU wait. bridgeFence is waited at
+        // the top of this slot's next use, so presentDone is unsignaled again
+        // before the next graphics submit signals it. Only this success path
+        // resets the fence and submits, so the early returns above leave the
+        // bridge untouched.
         VK_CHECK(vkResetFences(dev, 1, frame.bridgeFence.ptr()),
                  "Failed to reset present bridge fence");
 
