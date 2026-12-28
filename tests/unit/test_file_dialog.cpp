@@ -287,6 +287,95 @@ void testAsyncDestroyWhilePending(Context & ctx)
     releaser.join();
 }
 
+void testAsyncDrainIdle(Context & ctx)
+{
+    // With nothing pending, drain returns at once and never runs the pump.
+    app::AsyncFileDialog dialog([](const app::DialogRequest &) -> std::optional<std::string>
+                                { return std::nullopt; });
+    int pumps = 0;
+    dialog.drain([&pumps] { ++pumps; });
+    UNIT_CHECK(ctx, pumps == 0);
+    UNIT_CHECK(ctx, !dialog.pending());
+    UNIT_CHECK(ctx, !dialog.poll().has_value());
+}
+
+void testAsyncDrainWhileOpen(Context & ctx)
+{
+    // The runner stands in for a dialog that stays open until the pump has run
+    // three times. It gives up after five seconds, so a broken drain fails the
+    // checks below rather than hanging the test.
+    std::atomic<bool> release{false};
+    std::atomic<bool> gaveUp{false};
+    app::AsyncFileDialog dialog([&](const app::DialogRequest &) -> std::optional<std::string>
+                                {
+                                    const auto giveUp = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+                                    while (!release.load())
+                                    {
+                                        if (std::chrono::steady_clock::now() >= giveUp)
+                                        {
+                                            gaveUp = true;
+                                            break;
+                                        }
+                                        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                                    }
+                                    return kPath;
+                                });
+    UNIT_CHECK(ctx, dialog.startOpen(nullptr, kFilters, "Open", "test.open"));
+
+    int pumps = 0;
+    dialog.drain([&] {
+        ++pumps;
+        if (pumps == 3)
+        {
+            release = true;
+        }
+    });
+    UNIT_CHECK(ctx, !gaveUp.load());
+    UNIT_CHECK(ctx, pumps >= 3);
+    UNIT_CHECK(ctx, !dialog.pending());
+    UNIT_CHECK(ctx, !dialog.poll().has_value());
+}
+
+void testAsyncDrainUnpolled(Context & ctx)
+{
+    // A result that is ready but was never polled is discarded by drain.
+    std::atomic<bool> ran{false};
+    app::AsyncFileDialog dialog([&ran](const app::DialogRequest &) -> std::optional<std::string>
+                                {
+                                    ran = true;
+                                    return kPath;
+                                });
+    UNIT_CHECK(ctx, dialog.startOpen(nullptr, kFilters, "Open", "test.open"));
+
+    const auto giveUp = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (!ran.load() && std::chrono::steady_clock::now() < giveUp)
+    {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    UNIT_CHECK(ctx, ran.load());
+
+    dialog.drain(nullptr);
+    UNIT_CHECK(ctx, !dialog.pending());
+    UNIT_CHECK(ctx, !dialog.poll().has_value());
+}
+
+void testAsyncStartAfterDrain(Context & ctx)
+{
+    // The runner echoes the title, so the second delivered path shows that the
+    // second dialog ran.
+    app::AsyncFileDialog dialog([](const app::DialogRequest & request) -> std::optional<std::string>
+                                { return request.title; });
+    UNIT_CHECK(ctx, dialog.startOpen(nullptr, kFilters, "First", "test.open"));
+    dialog.drain(nullptr);
+    UNIT_CHECK(ctx, !dialog.pending());
+
+    UNIT_CHECK(ctx, dialog.startOpen(nullptr, kFilters, "Second", "test.open"));
+    const std::optional<std::optional<std::string>> delivered = pollUntilDelivered(dialog);
+    UNIT_CHECK(ctx, delivered && delivered->has_value());
+    UNIT_CHECK(ctx, delivered && delivered->has_value() && **delivered == "Second");
+    UNIT_CHECK(ctx, !dialog.pending());
+}
+
 } // namespace
 
 void testFileDialog(Context & ctx)
@@ -304,6 +393,10 @@ void testFileDialog(Context & ctx)
     testAsyncCancelDelivered(ctx);
     testAsyncFailureDelivered(ctx);
     testAsyncDestroyWhilePending(ctx);
+    testAsyncDrainIdle(ctx);
+    testAsyncDrainWhileOpen(ctx);
+    testAsyncDrainUnpolled(ctx);
+    testAsyncStartAfterDrain(ctx);
 }
 
 } // namespace sabercat::unit

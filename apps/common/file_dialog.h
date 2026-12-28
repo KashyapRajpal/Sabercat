@@ -97,10 +97,12 @@ struct DialogRequest
 // Runs one native dialog at a time on a worker thread, so the owner window keeps
 // rendering while the dialog is open. The dialog is modal to the owner window
 // (its HWND), so the user cannot touch the window meanwhile; the owner must
-// stay alive until the result is polled or the object is destroyed.
+// stay alive until the result is polled or drain() has returned.
 //
 // Usage: start one with startOpen() or startSave(); call poll() every frame
 // until it delivers the result. A start while a result is pending is refused.
+// Owners tear down with drain() (see below) before the owner window is destroyed.
+// A start that fails to create the worker thread throws, and pending() stays false.
 class AsyncFileDialog
 {
 public:
@@ -112,8 +114,8 @@ public:
     // Runs `runner` instead of the native dialogs (the unit-test seam).
     explicit AsyncFileDialog(Runner runner);
 
-    // Joins the worker. A dialog still open holds the destructor until the user
-    // closes it, since the window it is modal to is the caller's.
+    // Joins the worker with a plain join. Owners call drain() first, so a dialog
+    // still open at this point is the owner's bug.
     ~AsyncFileDialog();
 
     AsyncFileDialog(const AsyncFileDialog &) = delete;
@@ -136,6 +138,14 @@ public:
     // result, delivered once: an engaged inner optional is the chosen path, a
     // disengaged one means the user canceled (or the dialog could not be shown).
     std::optional<std::optional<std::string>> poll();
+
+    // With nothing pending, returns at once. Otherwise calls pumpEvents() repeatedly
+    // until the dialog's result is ready, discards the result (one info log line),
+    // then joins the worker. Owners call this first in teardown, with a pump that
+    // keeps the window's event loop running (for example a short
+    // glfwWaitEventsTimeout), because on Windows the dialog's owner window must
+    // keep pumping messages until the dialog closes.
+    void drain(const std::function<void()> & pumpEvents);
 
 private:
     bool start(DialogRequest request);

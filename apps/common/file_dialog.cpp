@@ -509,9 +509,11 @@ bool AsyncFileDialog::start(DialogRequest request)
         return false;
     }
     // A worker whose result was delivered has already been joined in poll().
+    // The future stays local until the thread exists, so a failed thread start
+    // leaves pending() false and the exception reaches the caller.
     std::promise<std::optional<std::string>> promise;
-    result_ = promise.get_future();
-    worker_ = std::thread(
+    std::future<std::optional<std::string>> future = promise.get_future();
+    std::thread thread(
         [runner = runner_, request = std::move(request), promise = std::move(promise)]() mutable
         {
             try
@@ -529,6 +531,8 @@ bool AsyncFileDialog::start(DialogRequest request)
                 promise.set_value(std::nullopt);
             }
         });
+    worker_ = std::move(thread);
+    result_ = std::move(future);
     return true;
 }
 
@@ -550,6 +554,36 @@ std::optional<std::optional<std::string>> AsyncFileDialog::poll()
     }
     std::optional<std::optional<std::string>> delivered(std::in_place, std::move(chosen));
     return delivered;
+}
+
+void AsyncFileDialog::drain(const std::function<void()> & pumpEvents)
+{
+    if (!result_.valid())
+    {
+        if (worker_.joinable())
+        {
+            worker_.join();
+        }
+        return;
+    }
+    while (result_.wait_for(std::chrono::seconds(0)) != std::future_status::ready)
+    {
+        if (pumpEvents)
+        {
+            pumpEvents();
+        }
+        else
+        {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+    }
+    // The worker always sets a value, so get() only retires the future.
+    result_.get();
+    Logger::info("File dialog: discarded a pending result while shutting down");
+    if (worker_.joinable())
+    {
+        worker_.join();
+    }
 }
 
 } // namespace sabercat::app
