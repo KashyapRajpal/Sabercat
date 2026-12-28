@@ -10,7 +10,7 @@ a prebuilt package, see [consuming.md](consuming.md). For the file formats,
 see [formats.md](formats.md).
 
 Everything is in namespace `sabercat`. Include headers as `sabercat/<name>.h`.
-The library needs C++20 and Vulkan 1.3. See [building.md](building.md) for the
+The library needs C++20 and Vulkan 1.4. See [building.md](building.md) for the
 toolchain.
 
 ## Contents
@@ -1312,7 +1312,7 @@ Checked by `initializeBorrowed()` and by `validateBorrowedContext()` in
 | `instance`, `physicalDevice`, `device` are non-null | Rejected |
 | At least one queue: compute or graphics, each with its family index | Rejected |
 | Compute queue's family has compute; graphics queue's family has graphics | Rejected |
-| GPU supports Vulkan 1.3 or later | Rejected |
+| GPU and instance support Vulkan 1.4 or later | Rejected |
 | At least 256 compute invocations per workgroup | Rejected |
 | Declared `shaderBufferFloat32AtomicAdd` is supported | Rejected |
 | Declared `swapchain` has the extension enabled and a graphics queue | Rejected |
@@ -1331,22 +1331,37 @@ device, the messenger belongs to the owner. Sabercat installs none.
 This contract applies when your code and Sabercat share a device and
 buffers. It is the rule set for both owned and borrowed devices.
 
-- **Every Sabercat call is synchronous.** `forward()`, `backward()`,
+- **Every Sabercat call is synchronous, except `present()`.** `forward()`, `backward()`,
   `setGaussians()`, `reserveGaussians()`, `readImage()`, `readGradients()`
   and `readGaussians()` return only after their GPU work has completed. Between
   calls, the application may read or write any parameter or gradient buffer.
-- **One queue.** Sabercat submits to `computeQueue()`. Each submission starts
-  and ends with a full memory barrier. Submit your own work that touches
-  Sabercat's buffers to `computeQueue()` too. No fences, waits or barriers
-  are needed on either side.
+- **One queue.** Sabercat submits to `computeQueue()` (also `submitQueue()`).
+  Each submission starts and ends with a full memory barrier. Submit your own
+  work that touches Sabercat's buffers to `computeQueue()` too. No fences,
+  waits or barriers are needed on either side. A device Sabercat creates has
+  one queue, so `graphicsQueue()` and `computeQueue()` are the same queue.
 - **Other queues need a host wait.** If your work uses a different queue, wait
   for it on the host before calling Sabercat. Sabercat's completion covers
   the other direction.
 - **Exclusive sharing.** Sabercat's buffers use `VK_SHARING_MODE_EXCLUSIVE`.
   Queue family ownership transfers are not part of this contract.
-- **External synchronization.** `VkQueue` is externally synchronized. Do not
-  submit to `computeQueue()` from another thread while a Sabercat call runs. A
-  renderer is single-threaded.
+- **External synchronization.** `VkQueue` is externally synchronized, and
+  `graphicsQueue()` and `computeQueue()` may be the same queue. Do not submit
+  to either from another thread during any Sabercat call, including
+  `present()`, which submits to both when they differ.
+- **No thread affinity.** A Sabercat call may come from any thread, but one
+  call at a time per renderer, and per set of renderers sharing a queue.
+  Keep GLFW and your UI on their own required thread. `Logger` is
+  thread-safe; call `Logger::setLevel()` before other threads log.
+- **`present()` is asynchronous.** Unlike the other calls it can return before
+  its GPU work finishes. That work runs on `graphicsQueue()`, and every later
+  submission to `computeQueue()`, Sabercat's or yours, is ordered after it.
+  When the two queues differ (a borrowed context with two queues of one
+  family), `present()` signals a semaphore and a small submit on the compute
+  queue waits on it. With one queue nothing extra is created.
+- **Presentation needs one queue family.** `attachSurface()` throws when the
+  graphics queue's family differs from the submit queue's family, and the
+  renderer stays unattached.
 - **Zero-copy loss.** `imageView()` holds the last differentiable forward's
   image. A loss kernel on `computeQueue()` can read it right after `forward()`
   returns. Its dL/d(image) output goes to `backward(const BufferView &)` with no
@@ -1376,7 +1391,7 @@ that the swapchain extension is enabled.
 | Method | Use |
 |---|---|
 | `instance()` | Create the surface from this instance |
-| `attachSurface(surface, width, height, onSurfaceRelease)` | Builds the swapchain. The application destroys the surface when `onSurfaceRelease` fires during `shutdown()`. |
+| `attachSurface(surface, width, height, onSurfaceRelease)` | Builds the swapchain. The application destroys the surface when `onSurfaceRelease` fires during `shutdown()`. It throws, leaving the renderer unattached and the surface yours, when presentation would cross queue families. |
 | `present()` | Blits the last forward to the swapchain |
 | `setUiRenderCallback(fn)` | Records extra draw commands after the blit. Needs dynamic rendering. Pass an empty function to remove it. |
 | `setDebugView(DebugView)` | What `present()` shows: `Final`, `Alpha`, `Depth`, `TileDensity` or `SHDegree`. Does not re-run forward. |

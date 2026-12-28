@@ -98,7 +98,7 @@ or fill a `SabercatDeviceInfo` yourself.
 |---|---|
 | `instance`, `physical_device`, `device` | Vulkan handles, as `void *` |
 | `compute_queue`, `compute_queue_family` | The queue all Sabercat work runs on |
-| `vulkan_api_version` | The instance's API version. Must be at least 1.3. |
+| `vulkan_api_version` | The instance's API version. Must be at least 1.4. |
 | `float32_atomic_add` | Whether `shaderBufferFloat32AtomicAdd` was enabled. Needed for backward. |
 | `ray_query` | Whether ray query was enabled. Read only when `struct_size` covers the field. |
 | `reserved0` | Written as 0, never read. |
@@ -188,7 +188,10 @@ non-dispatchable handles and `void *` for dispatchable ones.
 
 A renderer handle is not thread-safe. Call it from one thread at a time. The
 `compute_queue` in `SabercatDeviceInfo` is externally synchronized. Do not submit
-to it from another thread while a `sabercat_*` call runs.
+to it from another thread while a `sabercat_*` call runs. There is no thread
+affinity: any thread may call, one call at a time per renderer and per set of
+renderers sharing a queue. `compute_queue` is the queue every Sabercat
+submission goes to, and a device Sabercat creates has just that one queue.
 
 Views and the image handle follow the rules in
 [library.md](library.md#ownership-and-synchronization). In short: a Sabercat
