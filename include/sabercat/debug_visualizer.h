@@ -62,6 +62,11 @@ class DebugVisualizer
     void record(VkCommandBuffer cmd, DebugView mode, const ForwardPass & forward,
                 float depthScale, float densityScale, uint32_t frameIndex);
 
+    // Marks the frame slot's display image as never used, so the next record()
+    // for it transitions from UNDEFINED. Call when a recorded command buffer
+    // was dropped without being submitted.
+    void discardRecordedLayout(uint32_t frameIndex);
+
     // Must be the same frameIndex just passed to record().
     const Image & displayImage(uint32_t frameIndex) const
     {

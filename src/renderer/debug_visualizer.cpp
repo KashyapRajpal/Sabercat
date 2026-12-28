@@ -127,6 +127,14 @@ void DebugVisualizer::record(VkCommandBuffer cmd, DebugView mode, const ForwardP
                *m_displayImages[frameIndex], m_firstUse[frameIndex]);
 }
 
+void DebugVisualizer::discardRecordedLayout(uint32_t frameIndex)
+{
+    if (frameIndex < kMaxFramesInFlight)
+    {
+        m_firstUse[frameIndex] = true;
+    }
+}
+
 const Buffer & DebugVisualizer::renderHeadless(DebugView mode, const ForwardPass & forward,
                                                float depthScale, float densityScale,
                                                VkImageLayout outputLayout)

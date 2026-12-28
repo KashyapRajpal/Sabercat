@@ -2924,6 +2924,11 @@ void Renderer::present()
         if (stage == Stage::Acquired)
         {
             m_impl->outputInTransferSrc = outputInTransferSrcBefore;
+            // The recorded transition never ran; the next record() must start from UNDEFINED.
+            if (m_impl->debugVisualizer)
+            {
+                m_impl->debugVisualizer->discardRecordedLayout(m_impl->currentFrame);
+            }
         }
         else
         {

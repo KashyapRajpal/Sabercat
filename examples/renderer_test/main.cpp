@@ -1430,18 +1430,22 @@ void partI()
 
     // A UI callback that throws makes present() throw mid-recording. The next present()
     // rebuilds the swapchain and frame contexts, and frames after that render normally.
-    r.setUiRenderCallback([](VkCommandBuffer) { throw std::runtime_error("injected UI failure"); });
-    bool threw = false;
-    try
+    const auto expectThrowingPresent = [&r, &frame](const std::string & what)
     {
-        frame();
-    }
-    catch (const std::exception &)
-    {
-        threw = true;
-    }
-    require(threw, "(I) present() did not throw for a throwing UI callback");
-    r.setUiRenderCallback({});
+        r.setUiRenderCallback([](VkCommandBuffer) { throw std::runtime_error("injected UI failure"); });
+        bool threw = false;
+        try
+        {
+            frame();
+        }
+        catch (const std::exception &)
+        {
+            threw = true;
+        }
+        require(threw, what);
+        r.setUiRenderCallback({});
+    };
+    expectThrowingPresent("(I) present() did not throw for a throwing UI callback");
     frame(); // the rebuild: must not throw
     for (int i = 0; i < 10; ++i)
     {
@@ -1452,6 +1456,20 @@ void partI()
     require(std::any_of(afterThrow.begin(), afterThrow.end(), [](float v) { return v != 0.0f; }),
             "(I) render after the throwing UI callback is all zero");
     std::printf("    throwing UI callback: present() threw, recovered, 10 frames rendered\n");
+
+    // Debug view: the Alpha slot's first use was dropped, so its display image is still
+    // UNDEFINED. The next Alpha present must transition it from UNDEFINED (validation
+    // flags a wrong oldLayout in the _syncval run otherwise).
+    r.setDebugView(DebugView::Alpha);
+    expectThrowingPresent("(I) present() did not throw for a throwing UI callback in a debug view");
+    frame(); // the rebuild: must not throw
+    for (int i = 0; i < 10; ++i)
+    {
+        glfwPollEvents();
+        frame();
+    }
+    r.setDebugView(DebugView::Final);
+    std::printf("    throwing UI callback in a debug view: recovered\n");
 
     // Resize: width()/height() must follow the window once the swapchain is recreated.
     const int targetW = 300, targetH = 170;
