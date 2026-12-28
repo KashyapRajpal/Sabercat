@@ -246,6 +246,24 @@ int main(int argc, char * argv[])
     AboutLogo aboutLogo;
     StudioState state;
     UiState ui;
+    // Drains a pending Browse dialog when main leaves by an exception that the catch below
+    // does not handle (anything that is not a std::exception). Declared after ui, so it runs
+    // before ui is destroyed. A no-op after the explicit drain below.
+    struct DialogDrain
+    {
+        app::AsyncFileDialog & dialog;
+        ~DialogDrain()
+        {
+            try
+            {
+                dialog.drain([] { glfwWaitEventsTimeout(0.05); });
+            }
+            catch (...)
+            {
+                // Destructors do not throw; a failed drain cannot be reported from here.
+            }
+        }
+    } dialogDrain{ui.dialog};
     ui.window = window; // owns the native file dialogs
     ui.exePath = app::currentExecutablePath(); // for Help > Register .sabercat files
     // Help > About and the session log's system block: the device is up now.
@@ -434,10 +452,12 @@ int main(int argc, char * argv[])
         result = 1;
     }
 
-    // ImGui's Vulkan backend holds device resources, so it goes first. Then the
-    // scene's clouds (they point into the device), then the renderer, then the
-    // borrowed device last of all. The About logo is registered with ImGui's
+    // A Browse dialog may still be open (after the loop or after a throw out of it): drain it
+    // first, while the window is alive. Then ImGui's Vulkan backend holds device resources, so
+    // it goes next. Then the scene's clouds (they point into the device), then the renderer,
+    // then the borrowed device last of all. The About logo is registered with ImGui's
     // backend, so it goes before ImGui does.
+    ui.dialog.drain([] { glfwWaitEventsTimeout(0.05); });
     aboutLogo.destroy();
     ui.aboutLogo = 0;
     imgui.shutdown(renderer);

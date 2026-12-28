@@ -675,9 +675,27 @@ int main(int argc, char * argv[])
             pathMessage.clear();
         };
         // The Browse dialog runs on a worker thread, so the window keeps
-        // rendering while it is open. Declared before the loop so it is joined
-        // before the window is destroyed.
+        // rendering while it is open. Declared before the loop; dialogDrain below
+        // drains it before the window is destroyed.
         AsyncFileDialog openDialog;
+        // Drains a pending Browse dialog when the try block ends, whether the loop
+        // finished or threw. The block ends before the catch and before ImGui, the
+        // renderer and the window are torn down, so the drain runs first.
+        struct DialogDrain
+        {
+            AsyncFileDialog & dialog;
+            ~DialogDrain()
+            {
+                try
+                {
+                    dialog.drain([] { glfwWaitEventsTimeout(0.05); });
+                }
+                catch (...)
+                {
+                    // Destructors do not throw; a failed drain cannot be reported from here.
+                }
+            }
+        } dialogDrain{openDialog};
 
         // Startup: the scene named on the command line, or the first asset. loadPath frames it.
         if (!currentScenePath.empty())

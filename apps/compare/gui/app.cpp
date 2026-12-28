@@ -809,6 +809,29 @@ int runApp(const LaunchDecision & decision)
     std::unique_ptr<Compositor> compositor;
     std::unique_ptr<CompareState> state;
     std::unique_ptr<CompareUi> ui;
+    // Drains a pending Browse dialog when the function is left by an exception that the
+    // catch below does not handle (anything that is not a std::exception). Declared last
+    // among the owners, so it runs before the UI and the rest are destroyed. A no-op after
+    // the explicit drain in the teardown below.
+    struct DialogDrain
+    {
+        std::unique_ptr<app::AsyncFileDialog> & dialogs;
+        ~DialogDrain()
+        {
+            if (!dialogs)
+            {
+                return;
+            }
+            try
+            {
+                dialogs->drain([] { glfwWaitEventsTimeout(0.05); });
+            }
+            catch (...)
+            {
+                // Destructors do not throw; a failed drain cannot be reported from here.
+            }
+        }
+    } dialogDrain{dialogs};
     app::SystemInfoFacts facts;
     int result = 0;
     bool frameOpen = false;
@@ -1017,8 +1040,13 @@ int runApp(const LaunchDecision & decision)
         result = 1;
     }
 
-    // Teardown. The GPU may still hold work (or be lost): wait, then release everything that
-    // holds a device object, then ImGui, then the renderer and the borrowed device.
+    // Teardown. A Browse dialog may still be open: drain it first, while the window and the
+    // UI are alive. Then the GPU may still hold work (or be lost): wait, then release
+    // everything that holds a device object, then ImGui, then the renderer and the borrowed device.
+    if (dialogs)
+    {
+        dialogs->drain([] { glfwWaitEventsTimeout(0.05); });
+    }
     if (renderer.device() != VK_NULL_HANDLE)
     {
         vkDeviceWaitIdle(renderer.device());
