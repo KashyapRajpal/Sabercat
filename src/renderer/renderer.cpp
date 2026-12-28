@@ -1021,6 +1021,20 @@ void Renderer::attachSurface(VkSurfaceKHR surface, uint32_t width, uint32_t heig
     VK_VALIDATE(m_impl->device.graphicsQueue() != VK_NULL_HANDLE,
                 "Renderer::attachSurface: no graphics queue to present on (a borrowed "
                 "compute-only context is headless)");
+    // Refused before any state change below: a refusal leaves nothing set, so the
+    // caller still owns the surface and onSurfaceRelease is never called.
+    if (m_impl->device.graphicsQueueFamily() != m_impl->device.submitQueueFamily())
+    {
+        throw std::runtime_error(
+            "Renderer::attachSurface: presenting needs the graphics queue in the submit queue's "
+            "family, but the graphics queue is in family "
+            + std::to_string(m_impl->device.graphicsQueueFamily())
+            + " and the submit (compute) queue in family "
+            + std::to_string(m_impl->device.submitQueueFamily())
+            + " (Sabercat's images are exclusive to family "
+            + std::to_string(m_impl->device.submitQueueFamily())
+            + "); headless rendering still works");
+    }
     // `surface` is a non-dispatchable handle (an opaque pointer-sized
     // value under the hood) -- copying it is already as cheap as a move,
     // there's no owned resource to steal. onSurfaceRelease is the part

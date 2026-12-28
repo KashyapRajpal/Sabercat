@@ -29,6 +29,9 @@
 //  7. Two queues of one family, presenting (needs a display; prints [SKIP] without
 //     one): the compute and graphics queues are distinct VkQueue handles, and frames,
 //     a double present and a resize run with no validation error.
+//  8. Mixed queue families (needs a display and a second compute-capable family):
+//     attachSurface() throws and leaves the surface with the caller, and headless
+//     rendering still works on that device.
 //
 // Validation messages are logged as "[validation]"; the run must have none.
 
@@ -697,10 +700,8 @@ struct OwnedVulkan
     OwnedVulkan(const OwnedVulkan &) = delete;
     OwnedVulkan & operator=(const OwnedVulkan &) = delete;
 
-    // The discrete GPU (as Application picks it) and the first family with graphics
-    // and compute, able to present to `surface`, that holds two queues. False when
-    // there is none.
-    bool pickFamily(VkSurfaceKHR surface)
+    // The discrete GPU, as Application picks it. False when the instance has none.
+    bool chooseGpu()
     {
         uint32_t gpuCount = 0;
         vkEnumeratePhysicalDevices(instance, &gpuCount, nullptr);
@@ -721,6 +722,18 @@ struct OwnedVulkan
                 break;
             }
         }
+        return true;
+    }
+
+    // The discrete GPU (as Application picks it) and the first family with graphics
+    // and compute, able to present to `surface`, that holds two queues. False when
+    // there is none.
+    bool pickFamily(VkSurfaceKHR surface)
+    {
+        if (!chooseGpu())
+        {
+            return false;
+        }
 
         uint32_t familyCount = 0;
         vkGetPhysicalDeviceQueueFamilyProperties(gpu, &familyCount, nullptr);
@@ -739,6 +752,84 @@ struct OwnedVulkan
             }
         }
         return false;
+    }
+
+    // Family `family` is the first with graphics and compute that can present to
+    // `surface`; family `computeFamily` is the first other family with compute. One
+    // queue of each. False when there is no such pair.
+    bool pickCrossFamily(VkSurfaceKHR surface)
+    {
+        if (!chooseGpu())
+        {
+            return false;
+        }
+
+        uint32_t familyCount = 0;
+        vkGetPhysicalDeviceQueueFamilyProperties(gpu, &familyCount, nullptr);
+        std::vector<VkQueueFamilyProperties> families(familyCount);
+        vkGetPhysicalDeviceQueueFamilyProperties(gpu, &familyCount, families.data());
+        const VkQueueFlags needed = VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT;
+        for (uint32_t i = 0; i < familyCount; ++i)
+        {
+            VkBool32 presents = VK_FALSE;
+            vkGetPhysicalDeviceSurfaceSupportKHR(gpu, i, surface, &presents);
+            if ((families[i].queueFlags & needed) == needed && presents == VK_TRUE
+                && families[i].queueCount >= 1)
+            {
+                family = i;
+                break;
+            }
+        }
+        if (family == UINT32_MAX)
+        {
+            return false;
+        }
+        for (uint32_t i = 0; i < familyCount; ++i)
+        {
+            if (i != family && (families[i].queueFlags & VK_QUEUE_COMPUTE_BIT) != 0
+                && families[i].queueCount >= 1)
+            {
+                computeFamily = i;
+                return true;
+            }
+        }
+        family = UINT32_MAX;
+        return false;
+    }
+
+    // One queue of `family` (graphics) and one of `computeFamily` (compute), both at
+    // priority 1. The requirements are the same as createDevice().
+    void createCrossFamilyDevice()
+    {
+        DeviceRequirements requirements(
+            gpu, DeviceRequirements::Options{DeviceRequirements::Need::IfSupported,
+                                             DeviceRequirements::Need::Required,
+                                             DeviceRequirements::Need::None,
+                                             DeviceRequirements::Need::IfSupported});
+        const float priority = 1.0f;
+        VkDeviceQueueCreateInfo queues[2]{};
+        queues[0].sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
+        queues[0].queueFamilyIndex = family;
+        queues[0].queueCount = 1;
+        queues[0].pQueuePriorities = &priority;
+        queues[1].sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
+        queues[1].queueFamilyIndex = computeFamily;
+        queues[1].queueCount = 1;
+        queues[1].pQueuePriorities = &priority;
+        VkDeviceCreateInfo dci{};
+        dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
+        dci.pNext = requirements.featureChain();
+        dci.queueCreateInfoCount = 2;
+        dci.pQueueCreateInfos = queues;
+        dci.enabledExtensionCount = static_cast<uint32_t>(requirements.deviceExtensions().size());
+        dci.ppEnabledExtensionNames = requirements.deviceExtensions().data();
+        if (vkCreateDevice(gpu, &dci, nullptr, &device) != VK_SUCCESS)
+        {
+            throw std::runtime_error("cross-family host: vkCreateDevice");
+        }
+        vkGetDeviceQueue(device, family, 0, &graphicsQueue);
+        vkGetDeviceQueue(device, computeFamily, 0, &computeQueue);
+        enabled = requirements.enabled();
     }
 
     // Two queues of `family`: index 0 is the compute queue, index 1 the graphics
@@ -781,7 +872,7 @@ struct OwnedVulkan
         c.graphicsQueue = graphicsQueue;
         c.graphicsFamily = family;
         c.computeQueue = computeQueue;
-        c.computeFamily = family;
+        c.computeFamily = computeFamily != UINT32_MAX ? computeFamily : family;
         return c;
     }
 
@@ -789,6 +880,8 @@ struct OwnedVulkan
     VkDebugUtilsMessengerEXT messenger = VK_NULL_HANDLE;
     VkPhysicalDevice gpu = VK_NULL_HANDLE;
     uint32_t family = UINT32_MAX;
+    // Set only by pickCrossFamily(); UINT32_MAX means the compute queue shares `family`.
+    uint32_t computeFamily = UINT32_MAX;
     VkDevice device = VK_NULL_HANDLE;
     VkQueue computeQueue = VK_NULL_HANDLE;
     VkQueue graphicsQueue = VK_NULL_HANDLE;
@@ -971,6 +1064,105 @@ void testTwoQueuePresent()
 #endif
 }
 
+// (8) Presenting needs the graphics queue in the submit (compute) queue's family, so a
+// borrowed device whose graphics and compute queues are in different families cannot
+// take a surface. The refusal leaves the surface with the caller, and headless rendering
+// still works. Self-contained, like testTwoQueuePresent.
+void testCrossFamilyAttach()
+{
+    std::printf("(8) borrowed mixed families: attachSurface is refused\n");
+#ifndef SABERCAT_BORROWED_TEST_GLFW
+    std::printf("    [SKIP] built without GLFW\n");
+#else
+    GlfwLibrary glfw;
+    if (!glfw.ok())
+    {
+        std::printf("    [SKIP] no display: glfwInit failed\n");
+        return;
+    }
+    glfwWindowHint(GLFW_CLIENT_API, GLFW_NO_API);
+    glfwWindowHint(GLFW_VISIBLE, GLFW_FALSE);
+    WindowPtr window(
+        glfwCreateWindow(kWindowWidth, kWindowHeight, "sabercat borrowed_test", nullptr, nullptr));
+    if (!window || !glfwVulkanSupported())
+    {
+        std::printf("    [SKIP] no display: no hidden window with Vulkan\n");
+        return;
+    }
+
+    // Declared in destruction order: the renderer goes first, then the release flag it
+    // may reference, the surface guard, the instance and device, and the window.
+    uint32_t extensionCount = 0;
+    const char ** extensions = glfwGetRequiredInstanceExtensions(&extensionCount);
+    OwnedVulkan host(std::vector<const char *>(extensions, extensions + extensionCount));
+
+    SurfaceGuard surface;
+    surface.instance = host.instance;
+    if (glfwCreateWindowSurface(host.instance, window.get(), nullptr, &surface.surface)
+        != VK_SUCCESS)
+    {
+        throw std::runtime_error("cross-family: glfwCreateWindowSurface failed");
+    }
+    if (!host.pickCrossFamily(surface.surface))
+    {
+        std::printf("    [SKIP] no second compute-capable queue family\n");
+        return;
+    }
+    host.createCrossFamilyDevice();
+
+    bool released = false;
+    Renderer r(kWidth, kHeight);
+    r.initializeBorrowed(host.context(), host.enabled, SHADER_DIR);
+
+    bool refused = false;
+    std::string what;
+    try
+    {
+        r.attachSurface(surface.surface, kWindowWidth, kWindowHeight,
+                        [&released]() { released = true; });
+    }
+    catch (const std::exception & e)
+    {
+        refused = true;
+        what = e.what();
+    }
+    std::printf("    attachSurface threw: %s\n", what.c_str());
+    check(refused, "attachSurface refuses mixed queue families");
+    const std::string graphicsPart = "graphics queue is in family " + std::to_string(host.family);
+    const std::string computePart =
+        "submit (compute) queue in family " + std::to_string(host.computeFamily);
+    check(what.find(graphicsPart) != std::string::npos && what.find(computePart) != std::string::npos,
+          "the refusal names both queue families (" + std::to_string(host.family) + " and "
+              + std::to_string(host.computeFamily) + ")");
+    check(!released, "the refused surface's release callback was not called");
+
+    // Headless rendering still works on the mixed-family device.
+    const Scene scene = makeScene();
+    r.setGaussians(prefixInput(scene, kTotal));
+    r.setCamera(makeCamera(r.width(), r.height()));
+    r.forward();
+    const std::vector<float> img = r.readImage();
+    bool anyNonZero = false;
+    for (size_t i = 0; i < img.size() && !anyNonZero; ++i)
+    {
+        anyNonZero = img[i] != 0.0f;
+    }
+    check(!img.empty() && anyNonZero, "headless rendering works after the refused attach");
+
+    bool presentThrew = false;
+    try
+    {
+        r.present(); // no surface attached: a no-op, not an error
+    }
+    catch (const std::exception &)
+    {
+        presentThrew = true;
+    }
+    check(!presentThrew, "present() with no surface attached does not throw");
+    // The renderer did not take the surface: the guard above destroys it.
+#endif
+}
+
 } // namespace
 
 int main()
@@ -991,6 +1183,7 @@ int main()
         // Section 7 owns its own instance and device, so it runs whether or not the
         // device has fp32 buffer atomics (the early return below skips the rest).
         testTwoQueuePresent();
+        testCrossFamilyAttach();
         if (!ref.backwardSupported())
         {
             std::printf("[SKIP] device lacks fp32 buffer atomics\n");
