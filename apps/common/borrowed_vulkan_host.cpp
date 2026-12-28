@@ -22,9 +22,18 @@ VKAPI_ATTR VkBool32 VKAPI_CALL BorrowedVulkanHost::onMessage(
     {
         return VK_FALSE;
     }
-    if (severity >= VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT)
+    const char * const text = (data != nullptr && data->pMessage != nullptr) ? data->pMessage : "(no message)";
+    try
     {
-        Logger::error(std::string("[validation] ") + data->pMessage);
+        if (severity >= VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT)
+        {
+            Logger::error(std::string("[validation] ") + text);
+        }
+    }
+    catch (...)
+    {
+        // Intentionally empty: an exception must never propagate into the Vulkan
+        // loader, and a failed log line has nowhere else to be reported.
     }
     return VK_FALSE;
 }

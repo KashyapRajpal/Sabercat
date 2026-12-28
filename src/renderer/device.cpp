@@ -32,13 +32,22 @@ VKAPI_ATTR VkBool32 VKAPI_CALL debugCallback(VkDebugUtilsMessageSeverityFlagBits
     {
         return VK_FALSE;
     }
-    if (severity >= VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT)
+    const char * const text = (data != nullptr && data->pMessage != nullptr) ? data->pMessage : "(no message)";
+    try
     {
-        Logger::error(std::string("[validation] ") + data->pMessage);
+        if (severity >= VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT)
+        {
+            Logger::error(std::string("[validation] ") + text);
+        }
+        else if (severity >= VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT)
+        {
+            Logger::warning(std::string("[validation] ") + text);
+        }
     }
-    else if (severity >= VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT)
+    catch (...)
     {
-        Logger::warning(std::string("[validation] ") + data->pMessage);
+        // Intentionally empty: an exception must never propagate into the Vulkan
+        // loader, and a failed log line has nowhere else to be reported.
     }
     return VK_FALSE;
 }
