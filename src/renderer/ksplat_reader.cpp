@@ -7,6 +7,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <limits>
 #include <string>
@@ -282,7 +283,7 @@ std::vector<SectionLayout> parseSections(const uint8_t * data, uint64_t fileSize
 
 std::shared_ptr<GaussianCloud> KsplatReader::read(Device & device, const std::string & path)
 {
-    std::ifstream file(path, std::ios::binary | std::ios::ate);
+    std::ifstream file(std::filesystem::u8path(path), std::ios::binary | std::ios::ate);
     VK_VALIDATE(file.is_open(), "KsplatReader: failed to open " + path);
     const std::streamsize streamSize = file.tellg();
     file.seekg(0, std::ios::beg);

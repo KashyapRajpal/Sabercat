@@ -143,6 +143,7 @@ add_executable(sabercat_unit_test
     test_mesh_placement.cpp
     test_orbit_camera.cpp
     test_queue_selection.cpp
+    test_shader_load.cpp
     test_studio_state.cpp
     test_surface_format.cpp
     test_system_info.cpp

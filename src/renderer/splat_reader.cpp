@@ -7,6 +7,7 @@
 
 #include <cmath>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <stdexcept>
 #include <vector>
@@ -112,7 +113,7 @@ void validateDecodedPrefix(const char * data, size_t recordCount, const std::str
 
 std::shared_ptr<GaussianCloud> SplatReader::read(Device & device, const std::string & path)
 {
-    std::ifstream file(path, std::ios::binary | std::ios::ate);
+    std::ifstream file(std::filesystem::u8path(path), std::ios::binary | std::ios::ate);
     VK_VALIDATE(file.is_open(), "SplatReader: failed to open " + path);
 
     const std::streamsize fileSize = file.tellg();

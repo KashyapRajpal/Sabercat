@@ -19,6 +19,7 @@
 #include <cstdio>
 #include <cstring>
 #include <exception>
+#include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <string>
@@ -534,6 +535,46 @@ int testCrossFormat(Device & device)
 
 } // namespace
 
+// --- Fixture 4: a non-ASCII UTF-8 path. Windows must open the file through the
+// UTF-8 path, not the ANSI code page, so a plain std::ofstream/ifstream on the
+// string would fail here.
+int testNonAsciiPath(Device & device)
+{
+    namespace fs = std::filesystem;
+    // "splat_t\u00e9st_\u65e5\u672c" as explicit UTF-8 bytes, created in the scratch folder.
+    const std::string dirName = "splat_t\xC3\xA9st_\xE6\x97\xA5\xE6\x9C\xAC";
+    const std::string utf8File = dirName + "/scene.splat";
+    std::error_code ec;
+    fs::create_directories(fs::u8path(dirName), ec);
+    CHECK(!ec && fs::is_directory(fs::u8path(dirName)), "non-ASCII path: directory was not created");
+
+    SplatRecord record{};
+    record.x = 0.5f;
+    record.y = -0.25f;
+    record.z = 1.0f;
+    record.sx = 1.0f;
+    record.sy = 1.0f;
+    record.sz = 1.0f;
+    record.r = 128;
+    record.g = 128;
+    record.b = 128;
+    record.a = 255;
+    record.qw = 255;
+    record.qx = 128;
+    record.qy = 128;
+    record.qz = 128;
+    {
+        std::ofstream file(fs::u8path(utf8File), std::ios::binary | std::ios::trunc);
+        file.write(reinterpret_cast<const char *>(&record), sizeof(SplatRecord));
+    }
+    CHECK(fs::file_size(fs::u8path(utf8File), ec) == kRecordSize, "non-ASCII path: test file was not written");
+
+    auto cloud = loadScene(device, utf8File);
+    CHECK(cloud->count() == 1, "non-ASCII path: wrong Gaussian count");
+    CHECK(approxEqual(cloud->positions()[0].x, record.x), "non-ASCII path: position x mismatch");
+    return 0;
+}
+
 int main()
 {
     // Scratch files go to a temp folder, not the directory the test runs from.
@@ -554,6 +595,10 @@ int main()
         if (result == 0)
         {
             result = testCrossFormat(device);
+        }
+        if (result == 0)
+        {
+            result = testNonAsciiPath(device);
         }
 
         if (result == 0)

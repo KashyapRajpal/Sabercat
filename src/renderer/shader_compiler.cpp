@@ -3,6 +3,7 @@
 
 #include "sabercat/shader_compiler.h"
 
+#include <filesystem>
 #include <fstream>
 
 #include "sabercat/vk_check.h"
@@ -20,7 +21,7 @@ ShaderCompiler::~ShaderCompiler()
 
 std::vector<uint32_t> ShaderCompiler::loadSPIRV(const std::string & path)
 {
-    std::ifstream file(path, std::ios::binary | std::ios::ate);
+    std::ifstream file(std::filesystem::u8path(path), std::ios::binary | std::ios::ate);
     if (!file.is_open())
     {
         throw std::runtime_error("Failed to open SPIR-V file: " + path);
