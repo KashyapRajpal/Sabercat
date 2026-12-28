@@ -333,9 +333,10 @@ class Renderer
     // during shutdown(), after the swapchain built from the surface is torn
     // down but before the renderer's VkInstance is destroyed (surfaces must
     // die before the instance that created them).
-    // Throws without taking the surface if presenting is impossible (no swapchain
-    // support, no graphics queue, or the graphics and submit queues are in different
-    // families); the caller then still owns the surface and must destroy it.
+    // Any throw (no swapchain support, no graphics queue, graphics and submit queues in
+    // different families, a surface that cannot present, or a failed swapchain or
+    // frame-context creation) leaves the renderer unattached: the caller still owns the
+    // surface and must destroy it, and onSurfaceRelease is never called.
     void attachSurface(VkSurfaceKHR surface, uint32_t width, uint32_t height,
                        std::function<void()> onSurfaceRelease);
 

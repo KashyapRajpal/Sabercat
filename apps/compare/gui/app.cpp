@@ -842,11 +842,20 @@ int runApp(const LaunchDecision & decision)
         VkSurfaceKHR surface = VK_NULL_HANDLE;
         VK_CHECK(glfwCreateWindowSurface(renderer.instance(), window, nullptr, &surface),
                  "Failed to create window surface");
-        renderer.attachSurface(surface,
-                               kSwapchainWidth,
-                               kSwapchainHeight,
-                               [&renderer, surface]()
-                               { vkDestroySurfaceKHR(renderer.instance(), surface, nullptr); });
+        try
+        {
+            renderer.attachSurface(surface,
+                                   kSwapchainWidth,
+                                   kSwapchainHeight,
+                                   [&renderer, surface]()
+                                   { vkDestroySurfaceKHR(renderer.instance(), surface, nullptr); });
+        }
+        catch (...)
+        {
+            // attachSurface throws without taking the surface: destroy it here
+            vkDestroySurfaceKHR(renderer.instance(), surface, nullptr);
+            throw;
+        }
 
         imgui.init(window, renderer);
         // No imgui.ini in the working directory: the window keeps no layout between runs.

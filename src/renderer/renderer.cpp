@@ -1043,6 +1043,14 @@ void Renderer::attachSurface(VkSurfaceKHR surface, uint32_t width, uint32_t heig
             + std::to_string(m_impl->device.submitQueueFamily())
             + "); headless rendering still works");
     }
+    // The logical device (and its queues) was already created headlessly in
+    // initialize(), before this surface existed, so we couldn't select a
+    // present-capable queue family up front. Validate the assumption that
+    // the graphics family also presents (true for every desktop GPU/driver
+    // this renderer targets) instead of picking a separate present queue.
+    VK_VALIDATE(m_impl->device.supportsPresent(surface),
+                "Graphics queue family does not support presenting to this surface");
+
     // `surface` is a non-dispatchable handle (an opaque pointer-sized
     // value under the hood) -- copying it is already as cheap as a move,
     // there's no owned resource to steal. onSurfaceRelease is the part
@@ -1052,20 +1060,75 @@ void Renderer::attachSurface(VkSurfaceKHR surface, uint32_t width, uint32_t heig
     m_impl->surface = surface;
     m_impl->onSurfaceRelease = std::move(onSurfaceRelease);
 
-    // The logical device (and its queues) was already created headlessly in
-    // initialize(), before this surface existed, so we couldn't select a
-    // present-capable queue family up front. Validate the assumption that
-    // the graphics family also presents (true for every desktop GPU/driver
-    // this renderer targets) instead of picking a separate present queue.
-    VK_VALIDATE(m_impl->device.supportsPresent(surface),
-                "Graphics queue family does not support presenting to this surface");
-
-    m_impl->createSwapchain(width, height);
-    // The swapchain extent is the size of the image: on Win32 it is the
-    // window's real size whatever was requested here.
-    m_width = m_impl->swapchainExtent.width;
-    m_height = m_impl->swapchainExtent.height;
-    m_impl->createFrameContexts();
+    const uint32_t previousWidth = m_width;
+    const uint32_t previousHeight = m_height;
+    bool swapchainBuilt = false;
+    try
+    {
+        m_impl->createSwapchain(width, height);
+        // createSwapchain's last statements resize forwardPass, meshPass and
+        // debugVisualizer to the swapchain size, and it does not throw after them,
+        // so from here on the catch has to roll those passes back.
+        swapchainBuilt = true;
+        // The swapchain extent is the size of the image: on Win32 it is the
+        // window's real size whatever was requested here.
+        m_width = m_impl->swapchainExtent.width;
+        m_height = m_impl->swapchainExtent.height;
+        m_impl->createFrameContexts();
+    }
+    catch (...)
+    {
+        // Undo the attach: the caller still owns the surface and onSurfaceRelease is
+        // dropped uncalled. Frame contexts may be partly built, so wait before tearing
+        // them down. The wait result is ignored because this path must not throw.
+        vkDeviceWaitIdle(m_impl->device.handle());
+        m_impl->destroyFrameContexts();
+        m_impl->destroySwapchain();
+        m_impl->framesNeedRebuild = false;
+        m_impl->surface = VK_NULL_HANDLE;
+        m_impl->onSurfaceRelease = nullptr;
+        if (swapchainBuilt)
+        {
+            // Roll the passes back to the pre-attach size and drop rendered state,
+            // because createSwapchain already resized them to the swapchain. A failure
+            // while resizing back is swallowed so the original exception propagates.
+            // The swapchain size then stays as the headless size, so the renderer
+            // and its passes agree.
+            bool restored = true;
+            try
+            {
+                if (m_impl->forwardPass)
+                {
+                    m_impl->forwardPass->resize(previousWidth, previousHeight);
+                }
+                if (m_impl->meshPass)
+                {
+                    m_impl->meshPass->releaseTargets();
+                }
+                if (m_impl->debugVisualizer)
+                {
+                    m_impl->debugVisualizer->resize(previousWidth, previousHeight);
+                }
+            }
+            catch (...)
+            {
+                restored = false;
+            }
+            m_impl->meshFrameActive = false;
+            m_impl->differentiableGeneration = UINT64_MAX;
+            m_impl->hasRenderedFrame = false;
+            m_impl->hasLitFrame = false;
+            m_width = restored ? previousWidth : m_impl->swapchainExtent.width;
+            m_height = restored ? previousHeight : m_impl->swapchainExtent.height;
+        }
+        else
+        {
+            // createSwapchain threw before its resizes, so the passes were never touched.
+            m_width = previousWidth;
+            m_height = previousHeight;
+        }
+        throw;
+    }
 }
 
 void Renderer::loadScene(const char * path)

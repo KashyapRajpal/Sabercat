@@ -424,11 +424,20 @@ int main(int argc, char * argv[])
         VK_CHECK(glfwCreateWindowSurface(renderer.instance(), window, nullptr, &surface),
                  "Failed to create window surface");
 
-        renderer.attachSurface(surface,
-                               1280,
-                               720,
-                               [&renderer, surface]()
-                               { vkDestroySurfaceKHR(renderer.instance(), surface, nullptr); });
+        try
+        {
+            renderer.attachSurface(surface,
+                                   1280,
+                                   720,
+                                   [&renderer, surface]()
+                                   { vkDestroySurfaceKHR(renderer.instance(), surface, nullptr); });
+        }
+        catch (...)
+        {
+            // attachSurface throws without taking the surface: destroy it here
+            vkDestroySurfaceKHR(renderer.instance(), surface, nullptr);
+            throw;
+        }
 
         imgui.init(window, renderer);
         aboutLogo.create(renderer.sabercatDevice());
