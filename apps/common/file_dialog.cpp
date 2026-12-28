@@ -420,8 +420,9 @@ std::optional<std::string> saveFileDialog(GLFWwindow * owner, const std::vector<
 
 #else // !_WIN32
 
-// The apps are Windows programs; elsewhere the dialogs are unavailable and the
-// conversions are empty. The path box still works.
+// The apps are Windows programs. Off Windows the dialogs are unavailable: they
+// return nothing, the conversions are empty, and the callers hide their Browse
+// buttons. The path box still works.
 
 std::wstring utf8ToWide(const std::string &)
 {

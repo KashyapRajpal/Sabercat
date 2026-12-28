@@ -15,6 +15,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cfloat>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -836,7 +837,11 @@ int main(int argc, char * argv[])
                                        && selectedSceneIndex < static_cast<int>(scenePaths.size());
             if (scenePaths.empty())
             {
+#ifdef _WIN32
                 ImGui::TextDisabled("No scene files in assets/. Browse for one or type a path below.");
+#else
+                ImGui::TextDisabled("No scene files in assets/. Type a path below, or drop a file on the window.");
+#endif
             }
             // No visible labels on either row: the list and the path box fill the
             // width left after their button, so the button always stays in view.
@@ -880,17 +885,27 @@ int main(int argc, char * argv[])
 
             // Row 2: the path box. Enter adds the typed path to the list, selects
             // it and loads it; a missing file shows an error and loads nothing.
-            // Browse loads the chosen file the same way. Both wait while a dialog
-            // is open.
+            // Browse (Windows only) loads the chosen file the same way. Both wait while a dialog
+            // is open. Off Windows there is no Browse button, so the box takes the whole row.
+#ifdef _WIN32
             ImGui::SetNextItemWidth(-(buttonWidth("Browse...") + style.ItemSpacing.x));
+#else
+            ImGui::SetNextItemWidth(-FLT_MIN);
+#endif
             const bool enterPressed = ImGui::InputTextWithHint("##path", "Path to a scene file", pathBuffer,
                                                                sizeof(pathBuffer),
                                                                ImGuiInputTextFlags_EnterReturnsTrue);
             if (ImGui::IsItemHovered())
             {
+#ifdef _WIN32
                 ImGui::SetTooltip("Path to a scene file, a cloud-v1 manifest.json or a .sabercat project. "
                                   "Press Enter to load it, or use Browse... to pick a file.");
+#else
+                ImGui::SetTooltip("Path to a scene file, a cloud-v1 manifest.json or a .sabercat project. "
+                                  "Type a path, or drop a file on the window.");
+#endif
             }
+#ifdef _WIN32
             ImGui::SameLine();
             ImGui::BeginDisabled(dialogOpen);
             if (ImGui::Button("Browse..."))
@@ -898,6 +913,7 @@ int main(int argc, char * argv[])
                 openDialog.startOpen(window, viewerOpenFilters(), "Open scene", "viewer.openScene");
             }
             ImGui::EndDisabled();
+#endif
             if (enterPressed && !dialogOpen && pathBuffer[0] != '\0')
             {
                 std::error_code ec;

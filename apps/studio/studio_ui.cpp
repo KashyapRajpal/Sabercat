@@ -3034,11 +3034,14 @@ void drawDialogs(StudioState & state, Renderer & renderer, UiState & ui)
                                             ImGuiInputTextFlags_EnterReturnsTrue);
         ImGui::SameLine();
         ImGui::BeginDisabled(busy);
+#ifdef _WIN32
+        // Browse is a Windows control: the native dialogs are unavailable elsewhere.
         if (ImGui::Button("Browse...", ImVec2(110.0f, 0.0f)))
         {
             startDialogFor(state, ui, ui.pathPurpose, DialogUse::PathBox);
         }
         ImGui::SameLine();
+#endif
         const bool ok = (ImGui::Button("OK", ImVec2(110.0f, 0.0f)) || enter) && !busy;
         ImGui::EndDisabled();
         ImGui::SameLine();
