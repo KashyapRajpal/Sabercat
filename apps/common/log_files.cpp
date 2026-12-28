@@ -33,36 +33,8 @@ constexpr const char * kLogSuffix = ".log";
 
 #ifdef _WIN32
 constexpr char kSeparator = '\\';
-
-// The value of an environment variable as UTF-8 ("" when unset).
-std::string environmentUtf8(const wchar_t * name)
-{
-    const DWORD length = GetEnvironmentVariableW(name, nullptr, 0);
-    if (length == 0)
-    {
-        return {};
-    }
-    std::wstring wide(length, L'\0');
-    const DWORD written = GetEnvironmentVariableW(name, wide.data(), length);
-    wide.resize(written);
-    const int bytes = WideCharToMultiByte(CP_UTF8, 0, wide.data(), static_cast<int>(wide.size()),
-                                          nullptr, 0, nullptr, nullptr);
-    std::string utf8(bytes > 0 ? static_cast<size_t>(bytes) : 0, '\0');
-    if (bytes > 0)
-    {
-        WideCharToMultiByte(CP_UTF8, 0, wide.data(), static_cast<int>(wide.size()), utf8.data(),
-                            bytes, nullptr, nullptr);
-    }
-    return utf8;
-}
 #else
 constexpr char kSeparator = '/';
-
-std::string environmentUtf8(const char * name)
-{
-    const char * value = std::getenv(name);
-    return value != nullptr ? value : "";
-}
 #endif
 
 std::string currentStamp()
@@ -133,13 +105,40 @@ std::vector<std::string> logNamesToPrune(const std::vector<std::string> & names,
     return prune;
 }
 
-std::string defaultLogDirectory()
+std::string environmentUtf8(const char * name)
 {
 #ifdef _WIN32
-    const std::string localAppData = environmentUtf8(L"LOCALAPPDATA");
+    std::wstring wideName;
+    for (const char * c = name; *c != '\0'; ++c)
+    {
+        wideName.push_back(static_cast<wchar_t>(static_cast<unsigned char>(*c)));
+    }
+    const DWORD length = GetEnvironmentVariableW(wideName.c_str(), nullptr, 0);
+    if (length == 0)
+    {
+        return {};
+    }
+    std::wstring wide(length, L'\0');
+    const DWORD written = GetEnvironmentVariableW(wideName.c_str(), wide.data(), length);
+    wide.resize(written);
+    const int bytes = WideCharToMultiByte(CP_UTF8, 0, wide.data(), static_cast<int>(wide.size()),
+                                          nullptr, 0, nullptr, nullptr);
+    std::string utf8(bytes > 0 ? static_cast<size_t>(bytes) : 0, '\0');
+    if (bytes > 0)
+    {
+        WideCharToMultiByte(CP_UTF8, 0, wide.data(), static_cast<int>(wide.size()), utf8.data(),
+                            bytes, nullptr, nullptr);
+    }
+    return utf8;
 #else
-    const std::string localAppData = environmentUtf8("LOCALAPPDATA");
+    const char * value = std::getenv(name);
+    return value != nullptr ? value : "";
 #endif
+}
+
+std::string defaultLogDirectory()
+{
+    const std::string localAppData = environmentUtf8("LOCALAPPDATA");
     if (localAppData.empty())
     {
         return {};

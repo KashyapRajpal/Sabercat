@@ -30,6 +30,7 @@ void testQueueSelection(Context & ctx);
 void testKnownVulkanMessages(Context & ctx);
 void testBlueNoise(Context & ctx);
 void testShaderLoadUtf8Path(Context & ctx);
+void testShaderDirUtf8(Context & ctx);
 #ifdef SABERCAT_HAVE_SORT_STUDY
 void testSortReference(Context & ctx);
 void testSortMetrics(Context & ctx);
@@ -77,6 +78,7 @@ int main()
         {"known harmless Vulkan messages", sabercat::unit::testKnownVulkanMessages},
         {"blue noise ranks, frame offset, hash", sabercat::unit::testBlueNoise},
         {"SPIR-V load from a non-ASCII UTF-8 path", sabercat::unit::testShaderLoadUtf8Path},
+        {"Shader folder resolution with a non-ASCII UTF-8 path", sabercat::unit::testShaderDirUtf8},
 #ifdef SABERCAT_HAVE_SORT_STUDY
         {"sort study reference renderer", sabercat::unit::testSortReference},
         {"sort study metrics", sabercat::unit::testSortMetrics},

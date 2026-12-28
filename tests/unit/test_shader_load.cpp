@@ -7,16 +7,25 @@
 // fails there. No Vulkan device is needed: the loader only reads the file.
 #include "unit_test.h"
 
+#include "log_files.h"
+#include "shader_dir.h"
 #include "sabercat/shader_compiler.h"
 
 #include <chrono>
 #include <cstdint>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <stdexcept>
 #include <string>
 #include <system_error>
 #include <vector>
+
+#ifdef _WIN32
+#define NOMINMAX
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h> // SetEnvironmentVariableW
+#endif
 
 namespace sabercat::unit
 {
@@ -44,6 +53,38 @@ std::string utf8Text(const fs::path & path)
     const std::u8string text = path.u8string();
     return std::string(reinterpret_cast<const char *>(text.data()), text.size());
 }
+
+// Sets an environment variable to a UTF-8 value; an empty value removes it.
+void setEnvironmentUtf8(const std::string & name, const std::string & value)
+{
+#ifdef _WIN32
+    const std::wstring wideName = fs::u8path(name).wstring();
+    const std::wstring wideValue = fs::u8path(value).wstring();
+    SetEnvironmentVariableW(wideName.c_str(), value.empty() ? nullptr : wideValue.c_str());
+#else
+    if (value.empty())
+    {
+        unsetenv(name.c_str());
+    }
+    else
+    {
+        setenv(name.c_str(), value.c_str(), 1);
+    }
+#endif
+}
+
+// Puts an environment variable back to its earlier value ("" when it was unset)
+// on every exit path of the test.
+struct EnvironmentGuard
+{
+    std::string name;
+    std::string previous;
+
+    ~EnvironmentGuard()
+    {
+        setEnvironmentUtf8(name, previous);
+    }
+};
 
 } // namespace
 
@@ -107,6 +148,53 @@ void testShaderLoadUtf8Path(Context & ctx)
     }
     UNIT_CHECK(ctx, threwForMissing);
     UNIT_CHECK(ctx, messageKeepsPath);
+}
+
+void testShaderDirUtf8(Context & ctx)
+{
+    // Same naming as testShaderLoadUtf8Path: a non-ASCII root with a time stamp.
+    const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+    const std::string dirName = std::string("sabercat_t\xC3\xA9st_\xE6\x97\xA5\xE6\x9C\xAC_")
+                                + std::to_string(stamp);
+    const fs::path root = fs::temp_directory_path() / fs::u8path(dirName);
+    DirectoryGuard guard{root};
+
+    const fs::path shaders = root / "share" / "sabercat" / "shaders";
+    const fs::path exeDir = root / "bin" / "Release";
+    const fs::path bareExeDir = root / "bare" / "bin" / "Release";
+    std::error_code ec;
+    fs::create_directories(shaders, ec);
+    fs::create_directories(exeDir, ec);
+    fs::create_directories(bareExeDir, ec);
+    UNIT_CHECK(ctx, fs::is_directory(shaders, ec) && fs::is_directory(exeDir, ec));
+    if (!fs::is_directory(shaders, ec) || !fs::is_directory(exeDir, ec))
+    {
+        return;
+    }
+
+    // (a) The install layout resolves to the UTF-8 path of share/sabercat/shaders.
+    bool exists = false;
+    const std::string installed = sabercat::app::installedShaderDir(exeDir, exists);
+    UNIT_CHECK(ctx, exists);
+    UNIT_CHECK(ctx, installed.find(dirName) != std::string::npos);
+    const fs::path installedPath = fs::u8path(installed);
+    UNIT_CHECK(ctx, fs::is_directory(installedPath, ec) && fs::equivalent(installedPath, shaders, ec));
+
+    // A layout without share/sabercat/shaders is not an install.
+    bool bareExists = true;
+    const std::string bare = sabercat::app::installedShaderDir(bareExeDir, bareExists);
+    UNIT_CHECK(ctx, !bareExists && bare.empty());
+
+    // (b) $SABERCAT_SHADER_DIR with a non-ASCII UTF-8 value is returned as given.
+    const std::string envName = "SABERCAT_SHADER_DIR";
+    EnvironmentGuard restore{envName, sabercat::app::environmentUtf8(envName.c_str())};
+    const std::string envValue = utf8Text(root) + "/env_\xC3\xA9_\xE6\x97\xA5";
+    setEnvironmentUtf8(envName, envValue);
+    UNIT_CHECK(ctx, sabercat::app::environmentUtf8(envName.c_str()) == envValue);
+    UNIT_CHECK(ctx, sabercat::app::resolveShaderDir() == envValue);
+
+    // An unset variable reads as "".
+    UNIT_CHECK(ctx, sabercat::app::environmentUtf8("SABERCAT_TEST_NO_SUCH_VARIABLE").empty());
 }
 
 } // namespace sabercat::unit

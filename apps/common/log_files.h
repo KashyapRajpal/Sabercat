@@ -27,6 +27,9 @@ std::string sessionLogFileName(const std::string & app, const std::string & stam
 std::vector<std::string> logNamesToPrune(const std::vector<std::string> & names,
                                          const std::string & app, std::size_t keep);
 
+// The value of an environment variable as UTF-8; "" when unset or empty. `name` is ASCII.
+std::string environmentUtf8(const char * name);
+
 // %LOCALAPPDATA%\Sabercat\logs as UTF-8. Empty when LOCALAPPDATA is not set.
 std::string defaultLogDirectory();
 
