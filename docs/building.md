@@ -86,6 +86,7 @@ them:
 | `SABERCAT_BUILD_TESTS` | `ON` when Sabercat is the top-level project | Builds the tests and registers them with CTest. |
 | `SABERCAT_FETCH_HEADER_DEPS` | `OFF` | Fetches the pinned GLM and VMA even when an installed package (GLM) or the Vulkan SDK provides them. Use it for reproducible builds. |
 | `SABERCAT_STUDIO_INSTANCE_EDITING` | `ON` | Studio only. `ON` builds the editing of single mesh instances: the instance list's transform and visibility fields, Reset to file, and their undo steps. `OFF` removes that UI and those commands from Studio. Projects with instance edits still load, render and save with the edits kept. The Viewer and the library do not read this option. |
+| `SABERCAT_SANITIZE` | empty (off) | Builds with sanitizers, for local diagnosis and CI. See [Sanitizer builds](#sanitizer-builds). |
 
 To build only the library, for example:
 
@@ -165,6 +166,26 @@ The Vulkan validation layer (`VK_LAYER_KHRONOS_validation`) is set like this:
 If the layer is not installed, the app logs a warning and runs without it.
 Install the layer from the Vulkan SDK to use it. The flags are accepted by
 `sabercat_viewer`, `sabercat_studio` and `sabercat_compare` (window only).
+
+## Sanitizer builds
+
+`SABERCAT_SANITIZE` builds the library, the apps and the tests with sanitizers, to
+find memory errors and undefined behavior. It is empty (off) by default, and then it
+changes nothing. Set it when you configure a fresh build folder:
+
+- GCC and Clang: `address`, `undefined` or `address,undefined`.
+- MSVC: `address` only. MSVC has no UndefinedBehaviorSanitizer or LeakSanitizer.
+
+```powershell
+cmake -S . -B build-asan -G "Visual Studio 17 2022" -A x64 -DSABERCAT_SANITIZE=address
+cmake --build build-asan --config RelWithDebInfo
+```
+
+A sanitizer build is for diagnosis and CI only, never for packages: `cmake --install`
+refuses it. On Windows, put the folder of `clang_rt.asan_dynamic-x86_64.dll` (in the
+Visual Studio `VC\Tools\MSVC\<version>\bin\Hostx64\x64` folder) on `PATH` before you
+run the tests. CI runs both builds on Mesa lavapipe; the tests it skips are listed in
+`tests/sanitizer-excluded.txt`.
 
 ## Tests
 
