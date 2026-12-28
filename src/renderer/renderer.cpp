@@ -570,8 +570,8 @@ class Renderer::Impl
     void rebuildFrames(uint32_t width, uint32_t height);
 
     // Waits out in-flight GPU work and tears down everything attachSurface()
-    // built. Called from both shutdown() and the destructor so a caller that
-    // forgets to call shutdown() explicitly still gets a clean teardown.
+    // built. Called from shutdown(). A Renderer destroyed without shutdown() does
+    // not run it (see docs/plans/1.2.2-plan.md, S1).
     void teardownSurfaceResources();
 };
 
