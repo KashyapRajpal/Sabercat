@@ -740,7 +740,8 @@ void Renderer::Impl::createFrameContexts()
     {
         frame.pool = makeCommandPool(device.handle(),
                                      device.graphicsQueueFamily(),
-                                     VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT);
+                                     VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT,
+                                     "per-frame command pool");
 
         VkCommandBufferAllocateInfo cmdInfo{};
         cmdInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
@@ -750,18 +751,19 @@ void Renderer::Impl::createFrameContexts()
         VK_CHECK(vkAllocateCommandBuffers(device.handle(), &cmdInfo, &frame.cmd),
                  "Failed to allocate per-frame command buffer");
 
-        frame.imageAvailable = makeSemaphore(device.handle());
+        frame.imageAvailable = makeSemaphore(device.handle(), "imageAvailable semaphore");
         // Created signaled so the first wait() doesn't block forever.
-        frame.inFlight = makeFence(device.handle(), true);
+        frame.inFlight = makeFence(device.handle(), true, "in-flight fence");
 
         if (bridgeEnabled)
         {
-            frame.presentDone = makeSemaphore(device.handle());
-            frame.bridgePool = makeCommandPool(device.handle(), device.submitQueueFamily(), 0);
+            frame.presentDone = makeSemaphore(device.handle(), "presentDone semaphore");
+            frame.bridgePool = makeCommandPool(device.handle(), device.submitQueueFamily(), 0,
+                                               "present bridge command pool");
             frame.bridgeCmd = std::make_unique<CommandBuffer>(device.handle(),
                                                               frame.bridgePool.get());
             // Created signaled for the same reason as inFlight.
-            frame.bridgeFence = makeFence(device.handle(), true);
+            frame.bridgeFence = makeFence(device.handle(), true, "present bridge fence");
 
             // The bridge batch has no work of its own. Recorded once and
             // resubmitted, so it carries no ONE_TIME_SUBMIT flag.

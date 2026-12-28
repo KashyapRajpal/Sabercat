@@ -19,6 +19,7 @@
 #include <vulkan/vulkan.h>
 
 #include <cstdint>
+#include <string>
 #include <utility>
 
 #include "sabercat/vk_check.h"
@@ -109,8 +110,9 @@ using OwnedFence = DeviceOwned<VkFence, &vkDestroyFence>;
 using OwnedSemaphore = DeviceOwned<VkSemaphore, &vkDestroySemaphore>;
 using OwnedCommandPool = DeviceOwned<VkCommandPool, &vkDestroyCommandPool>;
 
-// Throws std::runtime_error (via VK_CHECK) if creation fails.
-inline OwnedFence makeFence(VkDevice device, bool signaled)
+// Throws std::runtime_error (via VK_CHECK) if creation fails. The message is
+// "Failed to create " followed by `what`, so `what` names the object for the error.
+inline OwnedFence makeFence(VkDevice device, bool signaled, const char * what)
 {
     VkFenceCreateInfo info{};
     info.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
@@ -119,24 +121,27 @@ inline OwnedFence makeFence(VkDevice device, bool signaled)
         info.flags = VK_FENCE_CREATE_SIGNALED_BIT;
     }
     VkFence fence = VK_NULL_HANDLE;
-    VK_CHECK(vkCreateFence(device, &info, nullptr, &fence), "Failed to create fence");
+    VK_CHECK(vkCreateFence(device, &info, nullptr, &fence),
+             std::string("Failed to create ") + what);
     return OwnedFence(device, fence);
 }
 
-// Binary semaphore. Throws std::runtime_error (via VK_CHECK) if creation fails.
-inline OwnedSemaphore makeSemaphore(VkDevice device)
+// Binary semaphore. Throws std::runtime_error (via VK_CHECK) if creation fails;
+// the message is "Failed to create " followed by `what`.
+inline OwnedSemaphore makeSemaphore(VkDevice device, const char * what)
 {
     VkSemaphoreCreateInfo info{};
     info.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
     VkSemaphore semaphore = VK_NULL_HANDLE;
     VK_CHECK(vkCreateSemaphore(device, &info, nullptr, &semaphore),
-             "Failed to create semaphore");
+             std::string("Failed to create ") + what);
     return OwnedSemaphore(device, semaphore);
 }
 
-// Throws std::runtime_error (via VK_CHECK) if creation fails.
+// Throws std::runtime_error (via VK_CHECK) if creation fails; the message is
+// "Failed to create " followed by `what`.
 inline OwnedCommandPool makeCommandPool(VkDevice device, uint32_t queueFamily,
-                                        VkCommandPoolCreateFlags flags)
+                                        VkCommandPoolCreateFlags flags, const char * what)
 {
     VkCommandPoolCreateInfo info{};
     info.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
@@ -144,7 +149,7 @@ inline OwnedCommandPool makeCommandPool(VkDevice device, uint32_t queueFamily,
     info.queueFamilyIndex = queueFamily;
     VkCommandPool pool = VK_NULL_HANDLE;
     VK_CHECK(vkCreateCommandPool(device, &info, nullptr, &pool),
-             "Failed to create command pool");
+             std::string("Failed to create ") + what);
     return OwnedCommandPool(device, pool);
 }
 
