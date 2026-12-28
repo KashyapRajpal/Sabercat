@@ -1245,6 +1245,8 @@ int main()
         b.initializeBorrowed(app->context(), app->requirements->enabled(), SHADER_DIR);
         check(!b.ownsDevice() && b.device() == app->device && b.computeQueue() == app->queue,
               "borrowed renderer runs on the application's device and queue");
+        check(!b.deviceFeatures().hasDedicatedComputeQueue,
+              "compute-only borrowed context: hasDedicatedComputeQueue is false");
         check(b.backwardSupported(), "declared fp32 atomics enable backward()");
         b.setCamera(makeCamera(kWidth, kHeight));
         b.borrowGaussians(describe(params, pl, &grads, &gl, kTotal));

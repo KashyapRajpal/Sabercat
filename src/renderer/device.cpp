@@ -1167,8 +1167,9 @@ void Device::adopt(const VulkanContext & context, const EnabledDeviceFeatures & 
     // BDA is part of the rayQuery declaration, not declared alone.
     m_features.bufferDeviceAddress = enabled.rayQuery;
     m_features.rayQuery = enabled.rayQuery;
-    m_features.hasDedicatedComputeQueue =
-        m_context.computeQueue != VK_NULL_HANDLE && m_context.computeQueue != m_context.graphicsQueue;
+    // Both queues must be given: a compute-only context has no graphics queue to differ from.
+    m_features.hasDedicatedComputeQueue = m_context.graphicsQueue != VK_NULL_HANDLE
+        && m_context.computeQueue != VK_NULL_HANDLE && m_context.computeQueue != m_context.graphicsQueue;
     m_enabled = enabled;
     reportEnabledFeatures(enabled);
 

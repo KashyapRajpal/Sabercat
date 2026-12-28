@@ -75,6 +75,7 @@ struct DeviceFeatures
     // A device Sabercat creates uses one queue for both, so this is false
     // there; it is true for a borrowed context that lends two queues, or an
     // owned device whose GPU has no family with both graphics and compute.
+    // False for a compute-only borrowed context, which has no graphics queue to be distinct from.
     bool hasDedicatedComputeQueue = false;
 
     // Capability report (1.2). queryFeatures() fills it from the GPU; a
