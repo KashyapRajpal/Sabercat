@@ -551,7 +551,8 @@ class Renderer::Impl
     // Set when present() fails after a successful acquire (the acquire semaphore may be
     // signaled with no waiter) or after the graphics submit but before the bridge/present
     // completed. The next present() rebuilds the swapchain and frame contexts before
-    // touching any fence.
+    // touching any fence. Also set while recreateSwapchain() runs, so a failed swapchain
+    // recreation is rebuilt by the next present().
     bool framesNeedRebuild = false;
 
     bool surfaceAttached() const
@@ -806,9 +807,16 @@ void Renderer::Impl::destroyFrameContexts()
 
 void Renderer::Impl::recreateSwapchain(uint32_t width, uint32_t height)
 {
+    // Between destroySwapchain() and a successful createSwapchain() the swapchain is null.
+    // Mark the frames for rebuild so that a throw in createSwapchain() makes the next
+    // present() rebuild instead of acquiring on a null swapchain. A rebuild that was
+    // already pending stays pending.
+    const bool rebuildPending = framesNeedRebuild;
+    framesNeedRebuild = true;
     vkDeviceWaitIdle(device.handle());
     destroySwapchain();
     createSwapchain(width, height);
+    framesNeedRebuild = rebuildPending;
 }
 
 void Renderer::Impl::rebuildFrames(uint32_t width, uint32_t height)
