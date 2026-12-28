@@ -84,8 +84,8 @@ struct InstanceDispatch
     uint pad1;
 };
 
-// Rotation matrix from a normalized xyzw quaternion. Matches the reference
-// implementation's quaternion_xyzw_to_matrix.
+// Rotation matrix from a quaternion stored as xyzw (w is the scalar part), for
+// a unit quaternion.
 float3x3 quaternionToMatrix(float4 q)
 {
     float x = q.x, y = q.y, z = q.z, w = q.w;
@@ -258,8 +258,8 @@ bool evaluateSplat(float2 pixelPosition, float2 center, float3 conic, float opac
 // appearance LOD. `dir` must be a normalized world-space direction from the
 // camera toward the Gaussian.
 //
-// The +0.5 offset and [0,1] clamp match the reference rasterizer: SH stores
-// color centered on zero, and the DC term alone is a mid-gray offset.
+// SH stores color centered on zero, so the sum is offset by +0.5 and clamped
+// to [0, 1]; the DC term alone is a mid-gray offset.
 //
 // Split in two for the backward pass: evaluateSHRaw is the bare basis sum, which
 // backward_project also needs (to know which channels the clamp cut off).

@@ -103,7 +103,7 @@ void main(uint3 groupId : SV_GroupID, uint3 localId : SV_GroupThreadID)
     uint2 pixel = uint2(groupId.x * SABERCAT_TILE_SIZE + localId.x,
                         groupId.y * SABERCAT_TILE_SIZE + localId.y);
 
-    // Pixel centers are at integer coordinates, matching the reference rasterizer's grid.
+    // Pixel centers are at integer coordinates, the same grid tile_rasterize uses.
     float2 pixelPosition = float2(pixel);
 
     uint2 range = tileRanges[tileId];

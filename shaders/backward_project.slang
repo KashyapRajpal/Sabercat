@@ -21,10 +21,11 @@
 //   center     =  projection of the local mean
 //   local mean =  W * world mean + t
 //
-// Exact derivatives of the forward this renderer actually runs (that is what
-// the finite-difference check holds it to). Where that differs from the INRIA
-// reference -- the 0.99 alpha clamp (handled in backward_rasterize) and the
-// depth term of a frustum-clamped Jacobian -- see architecture.md, backward pass.
+// Exact derivatives of the forward this renderer runs, which the finite-difference
+// check holds it to. Two choices follow: the gradient through an alpha clamped at
+// 0.99 is zero (backward_rasterize), and a frustum-clamped Jacobian keeps its depth
+// term while the clamped x/z or y/z gets a zero derivative. See architecture.md,
+// backward pass.
 
 #include "forward_common.slangh"
 

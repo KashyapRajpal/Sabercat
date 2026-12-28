@@ -33,31 +33,31 @@
 #define SABERCAT_SCAN_ITEMS_PER_THREAD 8
 #define SABERCAT_SCAN_BLOCK (SABERCAT_SCAN_ITEMS_PER_THREAD * SABERCAT_WORKGROUP_SIZE)
 
-// Gaussians are culled when closer than this to the camera plane; matches
-// the reference rasterizer's in_frustum() (p_view.z <= 0.2). Was 1e-4, which
-// let a scene's own Gaussians sitting at the lens (depth ~0.003 on
-// racoonfamily.spz framed from inside its sky shell) project to 1e8 px
-// footprints and paint an opaque wall over 100% of the image.
+// A Gaussian is culled when its camera-space depth is not greater than this
+// (cull at depth <= 0.2; a NaN depth is culled too). A limit of 1e-4 let a
+// scene's own Gaussians sitting at the lens (depth ~0.003 on racoonfamily.spz
+// framed from inside its sky shell) project to 1e8 px footprints and paint an
+// opaque wall over 100% of the image.
 #define SABERCAT_MIN_DEPTH 0.2f
 
-// The projection Jacobian is evaluated with x/z and y/z clamped to this
-// multiple of the half-FOV tangent, as in the reference computeCov2D().
-// Without it, Gaussians far outside the frustum near the camera plane get
-// unbounded screen covariances and smear across the whole image. The CENTRE
-// is still projected unclamped; only the covariance uses the clamped point.
+// The projection Jacobian is evaluated at x/z and y/z clamped to
+// +/-1.3 * tan(half-FOV), that is to +/-1.3 * (width/2)/fx and
+// +/-1.3 * (height/2)/fy. Without the clamp, Gaussians far outside the frustum
+// near the camera plane get unbounded screen covariances and smear across the
+// whole image. The center is projected unclamped; only the covariance uses the
+// clamped point.
 #define SABERCAT_FRUSTUM_CLAMP 1.3f
 
 // Isotropic dilation added to the 2D covariance -- a low-pass filter that
 // keeps sub-pixel Gaussians from vanishing between sample points. Must match
 // the rasterizer a scene is TRAINED against, or alpha differs everywhere.
 //
-// 0.25 matches the reference rasterizer (reference/rasterizer.py and
-// render/torch_reference.py's minimum_variance) -- the oracle Sabercat is
-// verified against and the forward model scenes are trained through. It does
-// NOT match the INRIA 3DGS rasterizer or gsplat (both modes), which use 0.3,
-// so public pretrained scenes render with a slightly narrower low-pass than
-// they were trained with. Deliberately not changed: aligning to 0.3
-// must happen in Sabercat and the training code together, or the two stop agreeing.
+// The dilation is 0.25, the value the training code this renderer is verified
+// against uses, so scenes trained there render with the low-pass they were
+// trained with. Many public pretrained scenes were trained with 0.3, so they
+// render with a slightly narrower low-pass than they were trained with.
+// Deliberately not changed: a new value must be set here and in the training
+// code together, or the two stop agreeing.
 #define SABERCAT_COVARIANCE_DILATION 0.25f
 
 // CameraUniforms::renderFlags bits.
