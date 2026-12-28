@@ -933,7 +933,12 @@ int main(int argc, char * argv[])
 #else
             ImGui::SetNextItemWidth(-FLT_MIN);
 #endif
-            const bool enterPressed = ImGui::InputTextWithHint("##path", "Path to a scene file", pathBuffer,
+#ifdef _WIN32
+            const char * const pathHint = "Path to a scene file";
+#else
+            const char * const pathHint = "Type a path, or drop a file on the window";
+#endif
+            const bool enterPressed = ImGui::InputTextWithHint("##path", pathHint, pathBuffer,
                                                                sizeof(pathBuffer),
                                                                ImGuiInputTextFlags_EnterReturnsTrue);
             if (ImGui::IsItemHovered())

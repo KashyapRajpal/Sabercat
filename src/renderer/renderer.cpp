@@ -866,8 +866,10 @@ Renderer::Renderer(uint32_t width, uint32_t height, DepthLayout depthLayout)
 
 Renderer::~Renderer()
 {
-    // Impl's destructor (implicitly invoked here) tears down surface
-    // resources; Device's own destructor then shuts the device down.
+    // Impl has no destructor of its own and does not call
+    // teardownSurfaceResources(). A Renderer destroyed without shutdown() does
+    // not tear down the swapchain and frame contexts; see docs/plans/1.2.2-plan.md
+    // S1. Device's own destructor then shuts the device down.
 }
 
 bool Renderer::initialize(const std::vector<const char *> & instanceExtensions,
@@ -2660,9 +2662,6 @@ void Renderer::present()
     {
         return;
     }
-    // Recreates the swapchain and adopts its extent as the renderer's size.
-    // The image the app just rendered is at the old size and is gone, so
-    // the frame is not presented; the next forward() uses the new size.
     // Adopts the swapchain's extent as the renderer's size and drops what was
     // rendered at the old size. Shared by a plain recreate and a frame rebuild.
     const auto adoptSwapchainExtent = [this]()
@@ -2673,6 +2672,9 @@ void Renderer::present()
         m_impl->hasRenderedFrame = false;
         m_impl->hasLitFrame = false;
     };
+    // Recreates the swapchain and adopts its extent. The image the app just
+    // rendered is at the old size and is gone, so the frame is not presented;
+    // the next forward() uses the new size.
     const auto recreate = [this, &adoptSwapchainExtent]()
     {
         m_impl->recreateSwapchain(m_width, m_height);
