@@ -548,6 +548,11 @@ class Renderer::Impl
     // True when graphicsQueue() and submitQueue() are different queues, so
     // present() must order submitQueue() work after its present batch.
     bool bridgeEnabled = false;
+    // Set when present() fails after a successful acquire (the acquire semaphore may be
+    // signaled with no waiter) or after the graphics submit but before the bridge/present
+    // completed. The next present() rebuilds the swapchain and frame contexts before
+    // touching any fence.
+    bool framesNeedRebuild = false;
 
     bool surfaceAttached() const
     {
@@ -559,6 +564,9 @@ class Renderer::Impl
     void createFrameContexts();
     void destroyFrameContexts();
     void recreateSwapchain(uint32_t width, uint32_t height);
+    // Waits for the device, then destroys and recreates the swapchain and the frame
+    // contexts. Clears framesNeedRebuild only if nothing throws.
+    void rebuildFrames(uint32_t width, uint32_t height);
 
     // Waits out in-flight GPU work and tears down everything attachSurface()
     // built. Called from both shutdown() and the destructor so a caller that
@@ -803,6 +811,20 @@ void Renderer::Impl::recreateSwapchain(uint32_t width, uint32_t height)
     createSwapchain(width, height);
 }
 
+void Renderer::Impl::rebuildFrames(uint32_t width, uint32_t height)
+{
+    // Destroy both before creating either. destroySwapchain and destroyFrameContexts
+    // share no objects, createSwapchain does not read frame state, and
+    // createFrameContexts does not read swapchain state.
+    vkDeviceWaitIdle(device.handle());
+    destroySwapchain();
+    destroyFrameContexts();
+    createSwapchain(width, height);
+    createFrameContexts();
+    currentFrame = 0;
+    framesNeedRebuild = false;
+}
+
 void Renderer::Impl::teardownSurfaceResources()
 {
     if (device.handle() != VK_NULL_HANDLE)
@@ -811,6 +833,7 @@ void Renderer::Impl::teardownSurfaceResources()
     }
     destroyFrameContexts();
     destroySwapchain();
+    framesNeedRebuild = false;
     // Signal the app that it's safe to destroy the surface now: the
     // swapchain built from it is gone, and the instance it was created from
     // (still valid here -- device.shutdown() hasn't run yet) is about to go
@@ -2555,14 +2578,20 @@ void Renderer::present()
     // Recreates the swapchain and adopts its extent as the renderer's size.
     // The image the app just rendered is at the old size and is gone, so
     // the frame is not presented; the next forward() uses the new size.
-    const auto recreate = [this]()
+    // Adopts the swapchain's extent as the renderer's size and drops what was
+    // rendered at the old size. Shared by a plain recreate and a frame rebuild.
+    const auto adoptSwapchainExtent = [this]()
     {
-        m_impl->recreateSwapchain(m_width, m_height);
         m_width = m_impl->swapchainExtent.width;
         m_height = m_impl->swapchainExtent.height;
         m_impl->differentiableGeneration = UINT64_MAX;
         m_impl->hasRenderedFrame = false;
         m_impl->hasLitFrame = false;
+    };
+    const auto recreate = [this, &adoptSwapchainExtent]()
+    {
+        m_impl->recreateSwapchain(m_width, m_height);
+        adoptSwapchainExtent();
     };
     // On Wayland currentExtent is "undefined" (UINT32_MAX) and the size comes
     // from the request, so there is nothing to compare against.
@@ -2571,6 +2600,15 @@ void Renderer::present()
             || caps.currentExtent.height != m_impl->swapchainExtent.height))
     {
         recreate();
+        return;
+    }
+    // A previous present() failed after the swapchain or frame state was touched.
+    // Rebuild before any fence is waited on: the failed frame may hold a signaled
+    // acquire semaphore or an in-flight batch that the rebuild drains.
+    if (m_impl->framesNeedRebuild)
+    {
+        m_impl->rebuildFrames(m_width, m_height);
+        adoptSwapchainExtent();
         return;
     }
 
@@ -2599,235 +2637,281 @@ void Renderer::present()
     VK_VALIDATE(acquireResult == VK_SUCCESS || acquireResult == VK_SUBOPTIMAL_KHR,
                 "Failed to acquire swapchain image");
 
-    VK_CHECK(vkResetFences(dev, 1, frame.inFlight.ptr()), "Failed to reset in-flight fence");
-    VK_CHECK(vkResetCommandBuffer(frame.cmd, 0), "Failed to reset per-frame command buffer");
-
-    VkCommandBufferBeginInfo beginInfo{};
-    beginInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
-    VK_CHECK(vkBeginCommandBuffer(frame.cmd, &beginInfo),
-             "Failed to begin per-frame command buffer");
-
-    VkImage image = m_impl->swapchainImages[imageIndex];
-
-    VkImageSubresourceRange range{};
-    range.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-    range.levelCount = 1;
-    range.layerCount = 1;
-
-    // No render pass / graphics pipeline here -- this library is pure
-    // compute (see PERFORMANCE.md). ForwardPass renders into its own
-    // offscreen storage image; this barrier just gets the swapchain image
-    // ready to receive either that (via blit, once a frame has actually
-    // been rendered) or a clear (the pre-forward()/headless fallback).
-    VkImageMemoryBarrier toTransferDst{};
-    toTransferDst.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
-    toTransferDst.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-    toTransferDst.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-    toTransferDst.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-    toTransferDst.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-    toTransferDst.image = image;
-    toTransferDst.subresourceRange = range;
-    toTransferDst.srcAccessMask = 0;
-    toTransferDst.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-    // The acquire semaphore (imageAvailable) is waited at TRANSFER (see
-    // waitStage below), and this barrier's srcStageMask must equal that stage
-    // so the layout transition chains to the wait. TOP_OF_PIPE would not
-    // chain and races the presentation engine.
-    vkCmdPipelineBarrier(frame.cmd,
-                         VK_PIPELINE_STAGE_TRANSFER_BIT,
-                         VK_PIPELINE_STAGE_TRANSFER_BIT,
-                         0,
-                         0,
-                         nullptr,
-                         0,
-                         nullptr,
-                         1,
-                         &toTransferDst);
-
-    if (m_impl->hasRenderedFrame && m_impl->forwardPass)
+    // Failure rules for everything below. The in-flight fence is reset only right
+    // before the graphics submit, so a throw earlier leaves it signaled and the next
+    // present() can wait on it. Recording flags (outputInTransferSrc) are rolled back
+    // when the graphics batch was never submitted, because the barrier recorded for
+    // it never runs. Once the graphics submit succeeds, the batch is in flight and
+    // the catch waits for it before rethrowing. Every throw sets framesNeedRebuild.
+    enum class Stage
     {
-        const Image * source = &m_impl->forwardPass->outputImage();
-        if (m_impl->debugView == DebugView::Final && m_impl->hasLitFrame)
-        {
-            // The lit image (or its selected G-buffer channel).
-            m_impl->relightPass->prepareLitForRead(frame.cmd);
-            source = &m_impl->relightPass->litImage();
-        }
-        else if (m_impl->debugView == DebugView::Final)
-        {
-            m_impl->restoreOutputToGeneral(frame.cmd);
-            m_impl->forwardPass->prepareOutputForRead(frame.cmd);
-            m_impl->outputInTransferSrc = true;
-        }
-        else
-        {
-            m_impl->restoreOutputToGeneral(frame.cmd);
-            const DebugViewScales scales;
-            m_impl->debugVisualizer->record(frame.cmd, m_impl->debugView, *m_impl->forwardPass,
-                                            scales.depth, scales.density, m_impl->currentFrame);
-            source = &m_impl->debugVisualizer->displayImage(m_impl->currentFrame);
-        }
-
-        internal::recordPresentBlit(frame.cmd,
-                                    source->getHandle(),
-                                    source->getWidth(),
-                                    source->getHeight(),
-                                    image,
-                                    m_impl->swapchainExtent.width,
-                                    m_impl->swapchainExtent.height);
-    }
-    else
+        Acquired,
+        GraphicsSubmitted
+    };
+    Stage stage = Stage::Acquired;
+    const bool outputInTransferSrcBefore = m_impl->outputInTransferSrc;
+    try
     {
-        // Nothing rendered yet (no forward() call, no cloud loaded, or a
-        // headless build with no shaderDir) -- clear so the window isn't
-        // showing garbage.
-        VkClearColorValue clearColor{};
-        clearColor.float32[0] = 0.02f;
-        clearColor.float32[1] = 0.02f;
-        clearColor.float32[2] = 0.05f;
-        clearColor.float32[3] = 1.0f;
-        vkCmdClearColorImage(
-            frame.cmd, image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &clearColor, 1, &range);
-    }
+        VK_CHECK(vkResetCommandBuffer(frame.cmd, 0), "Failed to reset per-frame command buffer");
 
-    if (m_impl->uiRenderCallback)
-    {
-        // The blit/clear above left the image in TRANSFER_DST_OPTIMAL;
-        // vkCmdBeginRendering's color attachment needs COLOR_ATTACHMENT_
-        // OPTIMAL. LOAD_OP_LOAD preserves what was just blitted/cleared --
-        // the UI draws over it, not instead of it.
-        VkImageMemoryBarrier toColorAttachment = toTransferDst;
-        toColorAttachment.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-        toColorAttachment.newLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-        toColorAttachment.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-        toColorAttachment.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+        VkCommandBufferBeginInfo beginInfo{};
+        beginInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+        VK_CHECK(vkBeginCommandBuffer(frame.cmd, &beginInfo),
+                 "Failed to begin per-frame command buffer");
+
+        VkImage image = m_impl->swapchainImages[imageIndex];
+
+        VkImageSubresourceRange range{};
+        range.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+        range.levelCount = 1;
+        range.layerCount = 1;
+
+        // No render pass / graphics pipeline here -- this library is pure
+        // compute (see PERFORMANCE.md). ForwardPass renders into its own
+        // offscreen storage image; this barrier just gets the swapchain image
+        // ready to receive either that (via blit, once a frame has actually
+        // been rendered) or a clear (the pre-forward()/headless fallback).
+        VkImageMemoryBarrier toTransferDst{};
+        toTransferDst.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+        toTransferDst.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        toTransferDst.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        toTransferDst.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        toTransferDst.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        toTransferDst.image = image;
+        toTransferDst.subresourceRange = range;
+        toTransferDst.srcAccessMask = 0;
+        toTransferDst.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        // The acquire semaphore (imageAvailable) is waited at TRANSFER (see
+        // waitStage below), and this barrier's srcStageMask must equal that stage
+        // so the layout transition chains to the wait. TOP_OF_PIPE would not
+        // chain and races the presentation engine.
         vkCmdPipelineBarrier(frame.cmd,
                              VK_PIPELINE_STAGE_TRANSFER_BIT,
-                             VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                             VK_PIPELINE_STAGE_TRANSFER_BIT,
                              0,
                              0,
                              nullptr,
                              0,
                              nullptr,
                              1,
-                             &toColorAttachment);
+                             &toTransferDst);
 
-        VkRenderingAttachmentInfo colorAttachment{};
-        colorAttachment.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
-        colorAttachment.imageView = m_impl->swapchainImageViews[imageIndex];
-        colorAttachment.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-        colorAttachment.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
-        colorAttachment.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        if (m_impl->hasRenderedFrame && m_impl->forwardPass)
+        {
+            const Image * source = &m_impl->forwardPass->outputImage();
+            if (m_impl->debugView == DebugView::Final && m_impl->hasLitFrame)
+            {
+                // The lit image (or its selected G-buffer channel).
+                m_impl->relightPass->prepareLitForRead(frame.cmd);
+                source = &m_impl->relightPass->litImage();
+            }
+            else if (m_impl->debugView == DebugView::Final)
+            {
+                m_impl->restoreOutputToGeneral(frame.cmd);
+                m_impl->forwardPass->prepareOutputForRead(frame.cmd);
+                m_impl->outputInTransferSrc = true;
+            }
+            else
+            {
+                m_impl->restoreOutputToGeneral(frame.cmd);
+                const DebugViewScales scales;
+                m_impl->debugVisualizer->record(frame.cmd, m_impl->debugView, *m_impl->forwardPass,
+                                                scales.depth, scales.density, m_impl->currentFrame);
+                source = &m_impl->debugVisualizer->displayImage(m_impl->currentFrame);
+            }
 
-        VkRenderingInfo renderingInfo{};
-        renderingInfo.sType = VK_STRUCTURE_TYPE_RENDERING_INFO;
-        renderingInfo.renderArea.extent = m_impl->swapchainExtent;
-        renderingInfo.layerCount = 1;
-        renderingInfo.colorAttachmentCount = 1;
-        renderingInfo.pColorAttachments = &colorAttachment;
+            internal::recordPresentBlit(frame.cmd,
+                                        source->getHandle(),
+                                        source->getWidth(),
+                                        source->getHeight(),
+                                        image,
+                                        m_impl->swapchainExtent.width,
+                                        m_impl->swapchainExtent.height);
+        }
+        else
+        {
+            // Nothing rendered yet (no forward() call, no cloud loaded, or a
+            // headless build with no shaderDir) -- clear so the window isn't
+            // showing garbage.
+            VkClearColorValue clearColor{};
+            clearColor.float32[0] = 0.02f;
+            clearColor.float32[1] = 0.02f;
+            clearColor.float32[2] = 0.05f;
+            clearColor.float32[3] = 1.0f;
+            vkCmdClearColorImage(
+                frame.cmd, image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &clearColor, 1, &range);
+        }
 
-        vkCmdBeginRendering(frame.cmd, &renderingInfo);
-        m_impl->uiRenderCallback(frame.cmd);
-        vkCmdEndRendering(frame.cmd);
+        if (m_impl->uiRenderCallback)
+        {
+            // The blit/clear above left the image in TRANSFER_DST_OPTIMAL;
+            // vkCmdBeginRendering's color attachment needs COLOR_ATTACHMENT_
+            // OPTIMAL. LOAD_OP_LOAD preserves what was just blitted/cleared --
+            // the UI draws over it, not instead of it.
+            VkImageMemoryBarrier toColorAttachment = toTransferDst;
+            toColorAttachment.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+            toColorAttachment.newLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+            toColorAttachment.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+            // LOAD_OP_LOAD reads the blitted/cleared pixels, so the barrier must
+            // also make them visible to color attachment reads (else syncval
+            // reports READ_AFTER_WRITE at vkCmdBeginRendering).
+            toColorAttachment.dstAccessMask =
+                VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+            vkCmdPipelineBarrier(frame.cmd,
+                                 VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                 VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                                 0,
+                                 0,
+                                 nullptr,
+                                 0,
+                                 nullptr,
+                                 1,
+                                 &toColorAttachment);
+
+            VkRenderingAttachmentInfo colorAttachment{};
+            colorAttachment.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
+            colorAttachment.imageView = m_impl->swapchainImageViews[imageIndex];
+            colorAttachment.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+            colorAttachment.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+            colorAttachment.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+
+            VkRenderingInfo renderingInfo{};
+            renderingInfo.sType = VK_STRUCTURE_TYPE_RENDERING_INFO;
+            renderingInfo.renderArea.extent = m_impl->swapchainExtent;
+            renderingInfo.layerCount = 1;
+            renderingInfo.colorAttachmentCount = 1;
+            renderingInfo.pColorAttachments = &colorAttachment;
+
+            vkCmdBeginRendering(frame.cmd, &renderingInfo);
+            m_impl->uiRenderCallback(frame.cmd);
+            vkCmdEndRendering(frame.cmd);
+        }
+
+        VkImageMemoryBarrier toPresent = toTransferDst;
+        toPresent.oldLayout = m_impl->uiRenderCallback ? VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL
+                                                       : VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        toPresent.newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+        toPresent.srcAccessMask = m_impl->uiRenderCallback ? VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT
+                                                           : VK_ACCESS_TRANSFER_WRITE_BIT;
+        toPresent.dstAccessMask = 0;
+        vkCmdPipelineBarrier(frame.cmd,
+                             m_impl->uiRenderCallback
+                                 ? VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT
+                                 : VK_PIPELINE_STAGE_TRANSFER_BIT,
+                             VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+                             0,
+                             0,
+                             nullptr,
+                             0,
+                             nullptr,
+                             1,
+                             &toPresent);
+
+        VK_CHECK(vkEndCommandBuffer(frame.cmd), "Failed to end per-frame command buffer");
+
+        // This must stay equal to the srcStageMask of the first (toTransferDst)
+        // barrier above.
+        VkPipelineStageFlags waitStage = VK_PIPELINE_STAGE_TRANSFER_BIT;
+        VkSubmitInfo submitInfo{};
+        submitInfo.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+        submitInfo.waitSemaphoreCount = 1;
+        submitInfo.pWaitSemaphores = frame.imageAvailable.ptr();
+        submitInfo.pWaitDstStageMask = &waitStage;
+        submitInfo.commandBufferCount = 1;
+        submitInfo.pCommandBuffers = &frame.cmd;
+        // The imageAvailable wait orders this signal after the previous present
+        // of imageIndex. The frame fence alone cannot establish that ordering.
+        const VkSemaphore presentReady = m_impl->presentReady[imageIndex];
+        // With the bridge, the same batch also signals presentDone, which the
+        // bridge submit below consumes.
+        const VkSemaphore signalSemaphores[2] = {presentReady, frame.presentDone.get()};
+        submitInfo.signalSemaphoreCount = m_impl->bridgeEnabled ? 2u : 1u;
+        submitInfo.pSignalSemaphores = signalSemaphores;
+
+        // Reset only right before the submit that signals it (see the failure rules above).
+        VK_CHECK(vkResetFences(dev, 1, frame.inFlight.ptr()), "Failed to reset in-flight fence");
+        VK_CHECK(vkQueueSubmit(m_impl->device.graphicsQueue(), 1, &submitInfo,
+                               frame.inFlight.get()),
+                 "Failed to submit frame command buffer");
+        stage = Stage::GraphicsSubmitted;
+
+        if (m_impl->bridgeEnabled)
+        {
+            // Present bridge (two queues only). The present batch runs on
+            // graphicsQueue(), while the other Sabercat work runs on submitQueue().
+            // This batch waits presentDone, which the graphics submit signals, so
+            // it cannot start until the present batch has finished. The semaphore
+            // wait is what orders every later submission on submitQueue() after the
+            // present batch: for vkQueueSubmit, the wait's second synchronization
+            // scope, limited to the ALL_COMMANDS wait stage, includes all commands
+            // later in submission order, and the wait's second access scope makes
+            // the present batch's writes visible to them. The global barrier in
+            // bridgeCmd is redundant but harmless; it stays in 1.2.1 (a later
+            // release may submit the bridge with no command buffer). presentDone is
+            // consumed here exactly once, with no CPU wait. bridgeFence is waited at
+            // the top of this slot's next use, so presentDone is unsignaled again
+            // before the next graphics submit signals it. Only this success path
+            // resets the fence and submits, so the early returns above leave the
+            // bridge untouched.
+            VK_CHECK(vkResetFences(dev, 1, frame.bridgeFence.ptr()),
+                     "Failed to reset present bridge fence");
+
+            const VkPipelineStageFlags bridgeWaitStage = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+            const VkCommandBuffer bridgeCommand = frame.bridgeCmd->getHandle();
+            VkSubmitInfo bridgeSubmit{};
+            bridgeSubmit.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+            bridgeSubmit.waitSemaphoreCount = 1;
+            bridgeSubmit.pWaitSemaphores = frame.presentDone.ptr();
+            bridgeSubmit.pWaitDstStageMask = &bridgeWaitStage;
+            bridgeSubmit.commandBufferCount = 1;
+            bridgeSubmit.pCommandBuffers = &bridgeCommand;
+            VK_CHECK(vkQueueSubmit(m_impl->device.submitQueue(), 1, &bridgeSubmit,
+                                   frame.bridgeFence.get()),
+                     "Failed to submit present bridge");
+        }
+
+        VkPresentInfoKHR presentInfo{};
+        presentInfo.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR;
+        presentInfo.waitSemaphoreCount = 1;
+        presentInfo.pWaitSemaphores = &presentReady;
+        presentInfo.swapchainCount = 1;
+        presentInfo.pSwapchains = &m_impl->swapchain;
+        presentInfo.pImageIndices = &imageIndex;
+
+        VkResult presentResult = vkQueuePresentKHR(m_impl->device.graphicsQueue(), &presentInfo);
+        if (presentResult == VK_ERROR_OUT_OF_DATE_KHR || presentResult == VK_SUBOPTIMAL_KHR)
+        {
+            recreate();
+        }
+        else
+        {
+            if (presentResult != VK_SUCCESS)
+            {
+                // Rebuild on the next present(): this frame's bridge and presentReady
+                // state is not known to be consistent.
+                m_impl->framesNeedRebuild = true;
+            }
+            VK_VALIDATE(presentResult == VK_SUCCESS, "Failed to present swapchain image");
+        }
+
+        m_impl->currentFrame = (m_impl->currentFrame + 1) % kMaxFramesInFlight;
     }
-
-    VkImageMemoryBarrier toPresent = toTransferDst;
-    toPresent.oldLayout = m_impl->uiRenderCallback ? VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL
-                                                   : VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-    toPresent.newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
-    toPresent.srcAccessMask = m_impl->uiRenderCallback ? VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT
-                                                       : VK_ACCESS_TRANSFER_WRITE_BIT;
-    toPresent.dstAccessMask = 0;
-    vkCmdPipelineBarrier(frame.cmd,
-                         m_impl->uiRenderCallback ? VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT
-                                                  : VK_PIPELINE_STAGE_TRANSFER_BIT,
-                         VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
-                         0,
-                         0,
-                         nullptr,
-                         0,
-                         nullptr,
-                         1,
-                         &toPresent);
-
-    VK_CHECK(vkEndCommandBuffer(frame.cmd), "Failed to end per-frame command buffer");
-
-    // This must stay equal to the srcStageMask of the first (toTransferDst)
-    // barrier above.
-    VkPipelineStageFlags waitStage = VK_PIPELINE_STAGE_TRANSFER_BIT;
-    VkSubmitInfo submitInfo{};
-    submitInfo.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
-    submitInfo.waitSemaphoreCount = 1;
-    submitInfo.pWaitSemaphores = frame.imageAvailable.ptr();
-    submitInfo.pWaitDstStageMask = &waitStage;
-    submitInfo.commandBufferCount = 1;
-    submitInfo.pCommandBuffers = &frame.cmd;
-    // The imageAvailable wait orders this signal after the previous present
-    // of imageIndex. The frame fence alone cannot establish that ordering.
-    const VkSemaphore presentReady = m_impl->presentReady[imageIndex];
-    // With the bridge, the same batch also signals presentDone, which the
-    // bridge submit below consumes.
-    const VkSemaphore signalSemaphores[2] = {presentReady, frame.presentDone.get()};
-    submitInfo.signalSemaphoreCount = m_impl->bridgeEnabled ? 2u : 1u;
-    submitInfo.pSignalSemaphores = signalSemaphores;
-
-    VK_CHECK(vkQueueSubmit(m_impl->device.graphicsQueue(), 1, &submitInfo, frame.inFlight.get()),
-             "Failed to submit frame command buffer");
-
-    if (m_impl->bridgeEnabled)
+    catch (...)
     {
-        // Present bridge (two queues only). The present batch runs on
-        // graphicsQueue(), while the other Sabercat work runs on submitQueue().
-        // This batch waits presentDone, which the graphics submit signals, so
-        // it cannot start until the present batch has finished. The semaphore
-        // wait is what orders every later submission on submitQueue() after the
-        // present batch: for vkQueueSubmit, the wait's second synchronization
-        // scope, limited to the ALL_COMMANDS wait stage, includes all commands
-        // later in submission order, and the wait's second access scope makes
-        // the present batch's writes visible to them. The global barrier in
-        // bridgeCmd is redundant but harmless; it stays in 1.2.1 (a later
-        // release may submit the bridge with no command buffer). presentDone is
-        // consumed here exactly once, with no CPU wait. bridgeFence is waited at
-        // the top of this slot's next use, so presentDone is unsignaled again
-        // before the next graphics submit signals it. Only this success path
-        // resets the fence and submits, so the early returns above leave the
-        // bridge untouched.
-        VK_CHECK(vkResetFences(dev, 1, frame.bridgeFence.ptr()),
-                 "Failed to reset present bridge fence");
-
-        const VkPipelineStageFlags bridgeWaitStage = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
-        const VkCommandBuffer bridgeCommand = frame.bridgeCmd->getHandle();
-        VkSubmitInfo bridgeSubmit{};
-        bridgeSubmit.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
-        bridgeSubmit.waitSemaphoreCount = 1;
-        bridgeSubmit.pWaitSemaphores = frame.presentDone.ptr();
-        bridgeSubmit.pWaitDstStageMask = &bridgeWaitStage;
-        bridgeSubmit.commandBufferCount = 1;
-        bridgeSubmit.pCommandBuffers = &bridgeCommand;
-        VK_CHECK(vkQueueSubmit(m_impl->device.submitQueue(), 1, &bridgeSubmit,
-                               frame.bridgeFence.get()),
-                 "Failed to submit present bridge");
+        // This path must not throw.
+        if (stage == Stage::Acquired)
+        {
+            m_impl->outputInTransferSrc = outputInTransferSrcBefore;
+        }
+        else
+        {
+            // Graphics batch is in flight; with no bridge nothing else orders later
+            // submitQueue() work after it, so wait on the host. Result ignored.
+            vkWaitForFences(dev, 1, frame.inFlight.ptr(), VK_TRUE, UINT64_MAX);
+        }
+        m_impl->framesNeedRebuild = true;
+        throw;
     }
-
-    VkPresentInfoKHR presentInfo{};
-    presentInfo.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR;
-    presentInfo.waitSemaphoreCount = 1;
-    presentInfo.pWaitSemaphores = &presentReady;
-    presentInfo.swapchainCount = 1;
-    presentInfo.pSwapchains = &m_impl->swapchain;
-    presentInfo.pImageIndices = &imageIndex;
-
-    VkResult presentResult = vkQueuePresentKHR(m_impl->device.graphicsQueue(), &presentInfo);
-    if (presentResult == VK_ERROR_OUT_OF_DATE_KHR || presentResult == VK_SUBOPTIMAL_KHR)
-    {
-        recreate();
-    }
-    else
-    {
-        VK_VALIDATE(presentResult == VK_SUCCESS, "Failed to present swapchain image");
-    }
-
-    m_impl->currentFrame = (m_impl->currentFrame + 1) % kMaxFramesInFlight;
 }
 
 uint32_t Renderer::gaussianCount() const

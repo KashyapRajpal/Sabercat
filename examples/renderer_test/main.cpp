@@ -1428,6 +1428,31 @@ void partI()
     };
     presentBurst();
 
+    // A UI callback that throws makes present() throw mid-recording. The next present()
+    // rebuilds the swapchain and frame contexts, and frames after that render normally.
+    r.setUiRenderCallback([](VkCommandBuffer) { throw std::runtime_error("injected UI failure"); });
+    bool threw = false;
+    try
+    {
+        frame();
+    }
+    catch (const std::exception &)
+    {
+        threw = true;
+    }
+    require(threw, "(I) present() did not throw for a throwing UI callback");
+    r.setUiRenderCallback({});
+    frame(); // the rebuild: must not throw
+    for (int i = 0; i < 10; ++i)
+    {
+        glfwPollEvents();
+        frame();
+    }
+    const std::vector<float> afterThrow = render(r);
+    require(std::any_of(afterThrow.begin(), afterThrow.end(), [](float v) { return v != 0.0f; }),
+            "(I) render after the throwing UI callback is all zero");
+    std::printf("    throwing UI callback: present() threw, recovered, 10 frames rendered\n");
+
     // Resize: width()/height() must follow the window once the swapchain is recreated.
     const int targetW = 300, targetH = 170;
     glfwSetWindowSize(window, targetW, targetH);

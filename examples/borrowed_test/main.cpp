@@ -905,6 +905,37 @@ void testTwoQueuePresent()
     present(); // a second present with no forward in between
     present();
 
+    // A UI callback that throws makes present() throw mid-recording. The next present()
+    // rebuilds the swapchain and frame contexts, and frames after that render normally.
+    r.setUiRenderCallback([](VkCommandBuffer) { throw std::runtime_error("injected UI failure"); });
+    r.setCamera(makeCamera(r.width(), r.height()));
+    r.forward();
+    bool threw = false;
+    try
+    {
+        r.present(); // not through the counting lambda: the throw is expected
+    }
+    catch (const std::exception &)
+    {
+        threw = true;
+    }
+    check(threw, "present() throws for a throwing UI callback");
+    r.setUiRenderCallback({});
+    present(); // the rebuild, counted like any other present
+    for (int i = 0; i < 10; ++i)
+    {
+        glfwPollEvents();
+        frame();
+    }
+    r.forward();
+    const std::vector<float> afterThrow = r.readImage();
+    bool afterThrowNonZero = false;
+    for (size_t i = 0; i < afterThrow.size() && !afterThrowNonZero; ++i)
+    {
+        afterThrowNonZero = afterThrow[i] != 0.0f;
+    }
+    check(afterThrowNonZero, "readImage() after a throwing UI callback is non-zero");
+
     // Resize: the renderer follows the window once the swapchain is rebuilt.
     const int targetW = 300, targetH = 170;
     glfwSetWindowSize(window.get(), targetW, targetH);
