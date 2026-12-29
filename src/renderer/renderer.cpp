@@ -536,11 +536,8 @@ class Renderer::Impl
         OwnedFence inFlight;
 
         // present() bridge, created only when bridgeEnabled (see
-        // createFrameContexts). Members are destroyed in reverse order, so
-        // bridgeCmd (declared after bridgePool) goes before its pool.
+        // createFrameContexts).
         OwnedSemaphore presentDone;
-        OwnedCommandPool bridgePool;
-        std::unique_ptr<CommandBuffer> bridgeCmd;
         OwnedFence bridgeFence;
     };
     FrameContext frames[kMaxFramesInFlight];
@@ -767,34 +764,19 @@ void Renderer::Impl::createFrameContexts()
         if (bridgeEnabled)
         {
             frame.presentDone = makeSemaphore(device.handle(), "presentDone semaphore");
-            frame.bridgePool = makeCommandPool(device.handle(), device.submitQueueFamily(), 0,
-                                               "present bridge command pool");
-            frame.bridgeCmd = std::make_unique<CommandBuffer>(device.handle(),
-                                                              frame.bridgePool.get());
             // Created signaled for the same reason as inFlight.
             frame.bridgeFence = makeFence(device.handle(), true, "present bridge fence");
-
-            // The bridge batch has no work of its own. Recorded once and
-            // resubmitted, so it carries no ONE_TIME_SUBMIT flag. The global
-            // barrier is redundant with the presentDone wait (see present());
-            // it is kept until a release submits the bridge with no command buffer.
-            frame.bridgeCmd->begin(0);
-            Device::recordGlobalBarrier(frame.bridgeCmd->getHandle());
-            frame.bridgeCmd->end();
         }
     }
 }
 
 void Renderer::Impl::destroyFrameContexts()
 {
-    // Callers wait for the device to go idle first. Per frame, the bridge
-    // command buffer goes before its pool, and the rest is released in any
+    // Callers wait for the device to go idle first. The members are released in any
     // order. A null owner is a no-op, so this is safe to call twice.
     for (auto & frame : frames)
     {
-        frame.bridgeCmd.reset();
         frame.bridgeFence.reset();
-        frame.bridgePool.reset();
         frame.presentDone.reset();
         frame.inFlight.reset();
         frame.imageAvailable.reset();
@@ -2927,31 +2909,28 @@ void Renderer::present()
             // Present bridge (two queues only). The present batch runs on
             // graphicsQueue(), while the other Sabercat work runs on submitQueue().
             // This batch waits presentDone, which the graphics submit signals, so
-            // it cannot start until the present batch has finished. The semaphore
-            // wait is what orders every later submission on submitQueue() after the
-            // present batch: for vkQueueSubmit, the wait's second synchronization
-            // scope, limited to the ALL_COMMANDS wait stage, includes all commands
-            // later in submission order, and the wait's second access scope makes
-            // the present batch's writes visible to them. The global barrier in
-            // bridgeCmd is redundant but harmless; it stays in 1.2.1 (a later
-            // release may submit the bridge with no command buffer). presentDone is
-            // consumed here exactly once, with no CPU wait. bridgeFence is waited at
-            // the top of this slot's next use, so presentDone is unsignaled again
-            // before the next graphics submit signals it. Only this success path
-            // resets the fence and submits, so the early returns above leave the
-            // bridge untouched.
+            // it cannot start until the present batch has finished. The batch has
+            // no command buffers: it still performs its semaphore wait and signals
+            // bridgeFence. The semaphore wait is what orders every later submission
+            // on submitQueue() after the present batch: for vkQueueSubmit, the
+            // wait's second synchronization scope, limited to the ALL_COMMANDS wait
+            // stage, includes all commands later in submission order, and the
+            // wait's second access scope makes the present batch's writes visible
+            // to them. presentDone is consumed here exactly once, with no CPU wait.
+            // bridgeFence is waited at the top of this slot's next use, so
+            // presentDone is unsignaled again before the next graphics submit
+            // signals it. Only this success path resets the fence and submits, so
+            // the early returns above leave the bridge untouched.
             VK_CHECK(vkResetFences(dev, 1, frame.bridgeFence.ptr()),
                      "Failed to reset present bridge fence");
 
             const VkPipelineStageFlags bridgeWaitStage = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
-            const VkCommandBuffer bridgeCommand = frame.bridgeCmd->getHandle();
             VkSubmitInfo bridgeSubmit{};
             bridgeSubmit.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
             bridgeSubmit.waitSemaphoreCount = 1;
             bridgeSubmit.pWaitSemaphores = frame.presentDone.ptr();
             bridgeSubmit.pWaitDstStageMask = &bridgeWaitStage;
-            bridgeSubmit.commandBufferCount = 1;
-            bridgeSubmit.pCommandBuffers = &bridgeCommand;
+            bridgeSubmit.commandBufferCount = 0;
             VK_CHECK(vkQueueSubmit(m_impl->device.submitQueue(), 1, &bridgeSubmit,
                                    frame.bridgeFence.get()),
                      "Failed to submit present bridge");
