@@ -13,7 +13,10 @@
 // allocation back to its pool in the destructor. A CommandBuffer must be
 // destroyed BEFORE the OwnedCommandPool it was allocated from: declare it after
 // the pool in a struct (members are destroyed in reverse order), or reset it
-// explicitly before the pool is reset.
+// explicitly before the pool is reset. The one-shot submit-and-wait sites use
+// submit_util.h instead. That header frees the buffer on every path except one: a
+// failed fence wait that vkQueueWaitIdle cannot drain. The buffer may still be
+// pending there, so its handle is deliberately leaked and its pool is retired.
 #pragma once
 
 #include <vulkan/vulkan.h>

@@ -18,6 +18,8 @@
 #include <string>
 #include <vector>
 
+#include <vma/vk_mem_alloc.h>
+
 #include "sabercat/buffer.h"
 #include "sabercat/device.h"
 
@@ -680,6 +682,55 @@ void testMeshDeclarations(Device & owner)
     std::cout << "mesh declarations: borrower None reports no mesh rendering; owner's declaration enables it\n";
 }
 
+// immediateSubmit must still work after its record callable throws, and the
+// throws must not leave VMA allocations behind. Command buffers and fences are
+// not VMA allocations, so this checks the allocator count only.
+void testImmediateSubmitLeaks(Device & device)
+{
+    Buffer buffer(device, 64);
+    VmaTotalStatistics before{};
+    vmaCalculateStatistics(device.allocator(), &before);
+    const uint32_t allocationsBefore = before.total.statistics.allocationCount;
+
+    for (int i = 0; i < 1000; ++i)
+    {
+        try
+        {
+            device.immediateSubmit(
+                [](VkCommandBuffer) { throw std::runtime_error("injected record failure"); });
+        }
+        catch (const std::runtime_error &)
+        {
+        }
+    }
+
+    // A normal submission still records, submits and waits.
+    device.immediateSubmit(
+        [&buffer](VkCommandBuffer cmd)
+        { vkCmdFillBuffer(cmd, buffer.handle(), 0, VK_WHOLE_SIZE, 0x5A5A5A5Au); });
+    std::vector<uint8_t> out(64, 0);
+    buffer.download(out.data(), out.size());
+    size_t wrong = 0;
+    for (uint8_t b : out)
+    {
+        wrong += b != 0x5A ? 1 : 0;
+    }
+    check(wrong == 0, "immediateSubmit after throwing callables: " + std::to_string(wrong)
+                          + " bytes of the fill are wrong");
+
+    VmaTotalStatistics after{};
+    vmaCalculateStatistics(device.allocator(), &after);
+    const uint32_t allocationsAfter = after.total.statistics.allocationCount;
+    check(allocationsAfter == allocationsBefore,
+          "immediateSubmit leaked VMA allocations: " + std::to_string(allocationsBefore)
+              + " before, " + std::to_string(allocationsAfter) + " after 1000 throwing callables");
+    if (wrong == 0 && allocationsAfter == allocationsBefore)
+    {
+        std::cout << "    immediateSubmit: 1000 throwing record callables, "
+                     "VMA allocation count unchanged\n";
+    }
+}
+
 } // namespace
 
 int main()
@@ -756,6 +807,7 @@ int main()
         testBorrowedRoundTrip(device);
         testRequirements(device);
         testMeshDeclarations(device);
+        testImmediateSubmitLeaks(device);
     }
     catch (const std::exception & e)
     {

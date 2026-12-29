@@ -14,6 +14,7 @@
 
 #include "known_vulkan_messages.h"
 #include "queue_selection.h"
+#include "submit_util.h"
 
 namespace sabercat
 {
@@ -1253,39 +1254,13 @@ void Device::shutdown()
 
 void Device::immediateSubmit(const std::function<void(VkCommandBuffer)> & record)
 {
-    VkCommandBufferAllocateInfo allocInfo{};
-    allocInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
-    allocInfo.commandPool = m_transferPool;
-    allocInfo.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-    allocInfo.commandBufferCount = 1;
-    VkCommandBuffer cmd;
-    VK_CHECK(vkAllocateCommandBuffers(m_context.device, &allocInfo, &cmd),
-             "Failed to allocate command buffer");
-    VkCommandBufferBeginInfo beginInfo{};
-    beginInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
-    beginInfo.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-    VK_CHECK(vkBeginCommandBuffer(cmd, &beginInfo), "Failed to begin command buffer");
     // Bracketed like every compute-pass submission: ordered after whatever a
     // consumer submitted to this queue before calling in, and visible to
-    // whatever it submits after (docs/library.md's synchronization contract).
-    recordGlobalBarrier(cmd);
-    record(cmd);
-    recordGlobalBarrier(cmd);
-    VK_CHECK(vkEndCommandBuffer(cmd), "Failed to end command buffer");
-    VkSubmitInfo submitInfo{};
-    submitInfo.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
-    submitInfo.commandBufferCount = 1;
-    submitInfo.pCommandBuffers = &cmd;
-    VkFenceCreateInfo fenceInfo{};
-    fenceInfo.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
-    VkFence fence;
-    VK_CHECK(vkCreateFence(m_context.device, &fenceInfo, nullptr, &fence),
-             "Failed to create fence");
-    VK_CHECK(vkQueueSubmit(submitQueue(), 1, &submitInfo, fence), "Failed to submit queue");
-    VK_CHECK(vkWaitForFences(m_context.device, 1, &fence, VK_TRUE, UINT64_MAX),
-             "Failed to wait for fence");
-    vkDestroyFence(m_context.device, fence, nullptr);
-    vkFreeCommandBuffers(m_context.device, m_transferPool, 1, &cmd);
+    // whatever it submits after.
+    SubmitOptions options;
+    options.pool = m_transferPool;
+    options.queue = submitQueue();
+    submitAndWait(*this, options, [&record](VkCommandBuffer cmd) { record(cmd); });
 }
 
 bool Device::supportsPresent(VkSurfaceKHR surface) const

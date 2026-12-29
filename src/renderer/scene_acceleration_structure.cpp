@@ -14,10 +14,10 @@
 
 #include "mesh_set.h"
 #include "sabercat/buffer.h"
-#include "sabercat/command_buffer.h"
 #include "sabercat/device.h"
 #include "sabercat/gaussian_acceleration_structure.h"
 #include "sabercat/vk_check.h"
+#include "submit_util.h"
 
 namespace sabercat
 {
@@ -348,33 +348,19 @@ void SceneAccelerationStructure::buildGeometry(MeshSet & meshSet,
         infos[i].dstAccelerationStructure = built[i].handle;
         infos[i].scratchData.deviceAddress = scratch;
     }
-    const auto submit = [&](const char * what, const std::function<void(VkCommandBuffer)> & record)
+    const auto submit = [&](const char * submitMessage, const char * waitMessage, auto && record)
     {
-        VK_CHECK(vkResetCommandPool(m_vk, m_commandPool, 0), "Failed to reset SceneAccelerationStructure pool");
-        CommandBuffer cmd(m_vk, m_commandPool);
-        cmd.begin(VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT);
-        VkCommandBuffer handle = cmd.getHandle();
-        Device::recordGlobalBarrier(handle); // see Device: queue contract
-        record(handle);
-        Device::recordGlobalBarrier(handle);
-        cmd.end();
-
-        VkFenceCreateInfo fenceInfo{};
-        fenceInfo.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
-        VkFence fence = VK_NULL_HANDLE;
-        VK_CHECK(vkCreateFence(m_vk, &fenceInfo, nullptr, &fence), "Failed to create fence");
-        VkSubmitInfo submitInfo{};
-        submitInfo.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
-        submitInfo.commandBufferCount = 1;
-        submitInfo.pCommandBuffers = &handle;
-        VK_CHECK(vkQueueSubmit(m_device.submitQueue(), 1, &submitInfo, fence),
-                 std::string("Failed to submit ") + what);
-        VK_CHECK(vkWaitForFences(m_vk, 1, &fence, VK_TRUE, UINT64_MAX),
-                 std::string("Failed to wait for ") + what);
-        vkDestroyFence(m_vk, fence, nullptr);
+        SubmitOptions options;
+        options.pool = m_commandPool;
+        options.queue = m_device.submitQueue();
+        options.resetPool = true;
+        options.resetMessage = "Failed to reset SceneAccelerationStructure pool";
+        options.submitMessage = submitMessage;
+        options.waitMessage = waitMessage;
+        submitAndWait(m_device, options, record);
     };
 
-    submit("triangle BLAS build",
+    submit("Failed to submit triangle BLAS build", "Failed to wait for triangle BLAS build",
            [&](VkCommandBuffer cmd)
            {
                vkCmdResetQueryPool(cmd, pool, 0, static_cast<uint32_t>(specs.size()));
@@ -426,7 +412,8 @@ void SceneAccelerationStructure::buildGeometry(MeshSet & meshSet,
         VK_CHECK(m_createAS(m_vk, &createInfo, nullptr, &compact[i].handle),
                  "Failed to create compacted triangle BLAS");
     }
-    submit("triangle BLAS compaction",
+    submit("Failed to submit triangle BLAS compaction",
+           "Failed to wait for triangle BLAS compaction",
            [&](VkCommandBuffer cmd)
            {
                for (size_t i = 0; i < specs.size(); ++i)
@@ -645,27 +632,15 @@ void SceneAccelerationStructure::buildTlas(MeshSet & meshSet, std::span<const Me
     range.primitiveCount = count;
     const VkAccelerationStructureBuildRangeInfoKHR * ranges = &range;
 
-    VK_CHECK(vkResetCommandPool(m_vk, m_commandPool, 0), "Failed to reset SceneAccelerationStructure pool");
-    CommandBuffer cmd(m_vk, m_commandPool);
-    cmd.begin(VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT);
-    VkCommandBuffer handle = cmd.getHandle();
-    Device::recordGlobalBarrier(handle); // see Device: queue contract
-    m_cmdBuildAS(handle, 1, &build, &ranges);
-    Device::recordGlobalBarrier(handle);
-    cmd.end();
-
-    VkFenceCreateInfo fenceInfo{};
-    fenceInfo.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
-    VkFence fence = VK_NULL_HANDLE;
-    VK_CHECK(vkCreateFence(m_vk, &fenceInfo, nullptr, &fence), "Failed to create fence");
-    VkSubmitInfo submitInfo{};
-    submitInfo.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
-    submitInfo.commandBufferCount = 1;
-    submitInfo.pCommandBuffers = &handle;
-    VK_CHECK(vkQueueSubmit(m_device.submitQueue(), 1, &submitInfo, fence),
-             "Failed to submit the scene TLAS build");
-    VK_CHECK(vkWaitForFences(m_vk, 1, &fence, VK_TRUE, UINT64_MAX), "Failed to wait for the scene TLAS build");
-    vkDestroyFence(m_vk, fence, nullptr);
+    SubmitOptions options;
+    options.pool = m_commandPool;
+    options.queue = m_device.submitQueue();
+    options.resetPool = true;
+    options.resetMessage = "Failed to reset SceneAccelerationStructure pool";
+    options.submitMessage = "Failed to submit the scene TLAS build";
+    options.waitMessage = "Failed to wait for the scene TLAS build";
+    submitAndWait(m_device, options,
+                  [&](VkCommandBuffer handle) { m_cmdBuildAS(handle, 1, &build, &ranges); });
 
     ++m_tlasBuilds;
     const auto finished = std::chrono::steady_clock::now();
