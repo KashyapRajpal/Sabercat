@@ -79,6 +79,14 @@ class DeviceOwned
         }
     }
 
+    // Gives up ownership without destroying: the handle is leaked on purpose by
+    // callers that cannot prove it is safe to destroy.
+    Handle release() noexcept
+    {
+        m_device = VK_NULL_HANDLE;
+        return std::exchange(m_handle, VK_NULL_HANDLE);
+    }
+
     Handle get() const noexcept
     {
         return m_handle;

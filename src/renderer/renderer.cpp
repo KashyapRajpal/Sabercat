@@ -539,6 +539,11 @@ class Renderer::Impl
         // createFrameContexts).
         OwnedSemaphore presentDone;
         OwnedFence bridgeFence;
+
+        // Set when the consuming batch could not be submitted, so the
+        // semaphore may still have a pending signal; destroyFrameContexts
+        // leaks it instead of destroying it.
+        bool imageAvailableOrphaned = false;
     };
     FrameContext frames[kMaxFramesInFlight];
     uint32_t currentFrame = 0;
@@ -779,6 +784,13 @@ void Renderer::Impl::destroyFrameContexts()
         frame.bridgeFence.reset();
         frame.presentDone.reset();
         frame.inFlight.reset();
+        if (frame.imageAvailableOrphaned)
+        {
+            // The consuming batch never went in, so the semaphore may still be
+            // signaled with a pending wait. Leak it rather than destroy it.
+            frame.imageAvailable.release();
+            frame.imageAvailableOrphaned = false;
+        }
         frame.imageAvailable.reset();
         // Destroying the pool frees the command buffer allocated from it too.
         frame.pool.reset();
@@ -2972,6 +2984,30 @@ void Renderer::present()
             if (m_impl->debugVisualizer)
             {
                 m_impl->debugVisualizer->discardRecordedLayout(m_impl->currentFrame);
+            }
+            // A successful acquire left imageAvailable signaled with no waiter. This
+            // batch consumes it once so the rebuild that follows can destroy it. If the
+            // submit fails, the semaphore is leaked, not destroyed. This also covers a
+            // failed graphics vkQueueSubmit, which leaves the semaphore state unchanged.
+            try
+            {
+                const VkPipelineStageFlags consumeStage = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+                VkSubmitInfo consumeSubmit{};
+                consumeSubmit.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+                consumeSubmit.waitSemaphoreCount = 1;
+                consumeSubmit.pWaitSemaphores = frame.imageAvailable.ptr();
+                consumeSubmit.pWaitDstStageMask = &consumeStage;
+                const VkResult consumeResult = vkQueueSubmit(m_impl->device.graphicsQueue(), 1,
+                                                             &consumeSubmit, VK_NULL_HANDLE);
+                if (consumeResult != VK_SUCCESS)
+                {
+                    frame.imageAvailableOrphaned = true;
+                    Logger::warning("Renderer::present: the acquire semaphore could not be "
+                                    "consumed after a failed present; one handle is leaked");
+                }
+            }
+            catch (...)
+            {
             }
         }
         else

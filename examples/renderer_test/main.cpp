@@ -1545,6 +1545,48 @@ void partI()
             "(I) width()/height() wrong after restore");
 
     r.shutdown();
+
+    // A second renderer on the same window. The first renderer is shut down above, so its
+    // swapchain no longer holds the window. A present() that throws after a successful
+    // acquire leaves the acquire semaphore consumed by the wait-only batch, and shutdown()
+    // must then run cleanly with no further present().
+    {
+        Renderer r2(kWidth, kHeight);
+        require(r2.initialize(std::vector<const char *>(extensions, extensions + extensionCount),
+                              true, SHADER_DIR),
+                "(I) second renderer initialize failed");
+        VkSurfaceKHR surface2 = VK_NULL_HANDLE;
+        require(glfwCreateWindowSurface(r2.instance(), window, nullptr, &surface2) == VK_SUCCESS,
+                "(I) second glfwCreateWindowSurface failed");
+        r2.attachSurface(surface2, 320, 200, [&r2, surface2]() {
+            vkDestroySurfaceKHR(r2.instance(), surface2, nullptr);
+        });
+        const Scene s2 = makeScene(40, 910);
+        r2.setGaussians(s2.input(kShDegree));
+        for (int i = 0; i < 3; ++i)
+        {
+            r2.setCamera(makeCamera(glm::vec3(0.0f), r2.width(), r2.height()));
+            r2.forward();
+            r2.present();
+        }
+        r2.setUiRenderCallback(
+            [](VkCommandBuffer) { throw std::runtime_error("injected UI failure"); });
+        bool threw = false;
+        try
+        {
+            r2.setCamera(makeCamera(glm::vec3(0.0f), r2.width(), r2.height()));
+            r2.forward();
+            r2.present();
+        }
+        catch (const std::exception &)
+        {
+            threw = true;
+        }
+        require(threw, "(I) second renderer: present() did not throw for a throwing UI callback");
+        r2.shutdown();
+        std::printf("    throw then shutdown with no further present(): clean\n");
+    }
+
     glfwDestroyWindow(window);
     glfwTerminate();
     std::printf("(I) OK\n");
