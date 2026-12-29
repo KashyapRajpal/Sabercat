@@ -4,6 +4,7 @@
 #include "sabercat/gaussian_acceleration_structure.h"
 
 #include <algorithm>
+#include <memory>
 #include <stdexcept>
 #include <vector>
 
@@ -13,6 +14,7 @@
 #include "sabercat/render_config.h"
 #include "sabercat/shader_compiler.h"
 #include "sabercat/vk_check.h"
+#include "submit_util.h"
 
 namespace sabercat
 {
@@ -415,9 +417,10 @@ void GaussianAccelerationStructure::record(const CanonicalGaussianBufferViews & 
     instance.flags = 0;
     instance.accelerationStructureReference = m_blasAddress;
 
-    VK_CHECK(vkResetCommandPool(dev, m_commandPool, 0),
-             "Failed to reset GaussianAccelerationStructure command pool");
-    CommandBuffer cmd(dev, m_commandPool);
+    resetPoolUnlessRetired(dev, m_commandPool,
+                           "Failed to reset GaussianAccelerationStructure command pool");
+    std::unique_ptr<CommandBuffer> cmdOwner = std::make_unique<CommandBuffer>(dev, m_commandPool);
+    CommandBuffer & cmd = *cmdOwner;
     cmd.begin(VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT);
     VkCommandBuffer handle = cmd.getHandle();
     Device::recordGlobalBarrier(handle); // see Device: queue contract
@@ -473,19 +476,9 @@ void GaussianAccelerationStructure::record(const CanonicalGaussianBufferViews & 
     Device::recordGlobalBarrier(handle); // see Device: queue contract
     cmd.end();
 
-    VkFenceCreateInfo fenceInfo{};
-    fenceInfo.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
-    VkFence fence;
-    VK_CHECK(vkCreateFence(dev, &fenceInfo, nullptr, &fence), "Failed to create fence");
-    VkSubmitInfo submitInfo{};
-    submitInfo.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
-    submitInfo.commandBufferCount = 1;
-    submitInfo.pCommandBuffers = &handle;
-    VK_CHECK(vkQueueSubmit(m_device.submitQueue(), 1, &submitInfo, fence),
-             "Failed to submit GaussianAccelerationStructure build");
-    VK_CHECK(vkWaitForFences(dev, 1, &fence, VK_TRUE, UINT64_MAX),
-             "Failed to wait for GaussianAccelerationStructure build");
-    vkDestroyFence(dev, fence, nullptr);
+    submitRecordedAndWait(m_device, m_device.submitQueue(), m_commandPool, cmdOwner,
+                          "Failed to submit GaussianAccelerationStructure build",
+                          "Failed to wait for GaussianAccelerationStructure build");
 }
 
 } // namespace sabercat

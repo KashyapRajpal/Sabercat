@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <cmath>
 #include <functional>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -25,6 +26,7 @@
 #include "sabercat/render_config.h"
 #include "sabercat/shader_compiler.h"
 #include "sabercat/vk_check.h"
+#include "submit_util.h"
 
 namespace sabercat
 {
@@ -313,8 +315,9 @@ void ShadowPass::runRayTraced(const RelightPass & relight, const CameraUniforms 
         bindWhole(m_upsampleDescriptors, m_upsampleSet, 3, relight.visibility());
     }
 
-    VK_CHECK(vkResetCommandPool(dev, m_commandPool, 0), "Failed to reset ShadowPass command pool");
-    CommandBuffer cmd(dev, m_commandPool);
+    resetPoolUnlessRetired(dev, m_commandPool, "Failed to reset ShadowPass command pool");
+    std::unique_ptr<CommandBuffer> cmdOwner = std::make_unique<CommandBuffer>(dev, m_commandPool);
+    CommandBuffer & cmd = *cmdOwner;
     cmd.begin(VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT);
     VkCommandBuffer handle = cmd.getHandle();
     Device::recordGlobalBarrier(handle); // see Device: queue contract
@@ -333,19 +336,9 @@ void ShadowPass::runRayTraced(const RelightPass & relight, const CameraUniforms 
     Device::recordGlobalBarrier(handle); // see Device: queue contract
     cmd.end();
 
-    VkFenceCreateInfo fenceInfo{};
-    fenceInfo.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
-    VkFence fence;
-    VK_CHECK(vkCreateFence(dev, &fenceInfo, nullptr, &fence), "Failed to create fence");
-    VkSubmitInfo submitInfo{};
-    submitInfo.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
-    submitInfo.commandBufferCount = 1;
-    submitInfo.pCommandBuffers = &handle;
-    VK_CHECK(vkQueueSubmit(m_device.submitQueue(), 1, &submitInfo, fence),
-             "Failed to submit ShadowPass ray tracing");
-    VK_CHECK(vkWaitForFences(dev, 1, &fence, VK_TRUE, UINT64_MAX),
-             "Failed to wait for ShadowPass ray tracing");
-    vkDestroyFence(dev, fence, nullptr);
+    submitRecordedAndWait(m_device, m_device.submitQueue(), m_commandPool, cmdOwner,
+                          "Failed to submit ShadowPass ray tracing",
+                          "Failed to wait for ShadowPass ray tracing");
 }
 
 CameraUniforms ShadowPass::lightCameraFor(const Light & light, uint32_t resolution,
@@ -464,8 +457,9 @@ void ShadowPass::runPCSS(const RelightPass & relight, const CameraUniforms & rec
     bindWhole(m_pcssDescriptors, m_pcssSet, 4, relight.visibility());
 
     VkDevice dev = m_device.handle();
-    VK_CHECK(vkResetCommandPool(dev, m_commandPool, 0), "Failed to reset ShadowPass command pool");
-    CommandBuffer cmd(dev, m_commandPool);
+    resetPoolUnlessRetired(dev, m_commandPool, "Failed to reset ShadowPass command pool");
+    std::unique_ptr<CommandBuffer> cmdOwner = std::make_unique<CommandBuffer>(dev, m_commandPool);
+    CommandBuffer & cmd = *cmdOwner;
     cmd.begin(VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT);
     VkCommandBuffer handle = cmd.getHandle();
     Device::recordGlobalBarrier(handle); // see Device: queue contract
@@ -483,18 +477,8 @@ void ShadowPass::runPCSS(const RelightPass & relight, const CameraUniforms & rec
     Device::recordGlobalBarrier(handle); // see Device: queue contract
     cmd.end();
 
-    VkFenceCreateInfo fenceInfo{};
-    fenceInfo.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
-    VkFence fence;
-    VK_CHECK(vkCreateFence(dev, &fenceInfo, nullptr, &fence), "Failed to create fence");
-    VkSubmitInfo submitInfo{};
-    submitInfo.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
-    submitInfo.commandBufferCount = 1;
-    submitInfo.pCommandBuffers = &handle;
-    VK_CHECK(vkQueueSubmit(m_device.submitQueue(), 1, &submitInfo, fence),
-             "Failed to submit ShadowPass");
-    VK_CHECK(vkWaitForFences(dev, 1, &fence, VK_TRUE, UINT64_MAX), "Failed to wait for ShadowPass");
-    vkDestroyFence(dev, fence, nullptr);
+    submitRecordedAndWait(m_device, m_device.submitQueue(), m_commandPool, cmdOwner,
+                          "Failed to submit ShadowPass", "Failed to wait for ShadowPass");
 }
 
 namespace
@@ -503,31 +487,17 @@ namespace
 // Records `record` into one command buffer of `pool` and waits for it, bracketed by the queue
 // barriers (see Device). Every ShadowPass submission is this shape.
 void submitRecorded(Device & device, VkCommandPool pool,
-                    const std::function<void(VkCommandBuffer)> & record, const char * what)
+                    const std::function<void(VkCommandBuffer)> & record,
+                    const char * submitMessage, const char * waitMessage)
 {
-    VkDevice dev = device.handle();
-    VK_CHECK(vkResetCommandPool(dev, pool, 0), "Failed to reset ShadowPass command pool");
-    CommandBuffer cmd(dev, pool);
-    cmd.begin(VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT);
-    VkCommandBuffer handle = cmd.getHandle();
-    Device::recordGlobalBarrier(handle); // see Device: queue contract
-    record(handle);
-    Device::recordGlobalBarrier(handle);
-    cmd.end();
-
-    VkFenceCreateInfo fenceInfo{};
-    fenceInfo.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
-    VkFence fence = VK_NULL_HANDLE;
-    VK_CHECK(vkCreateFence(dev, &fenceInfo, nullptr, &fence), "Failed to create fence");
-    VkSubmitInfo submitInfo{};
-    submitInfo.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
-    submitInfo.commandBufferCount = 1;
-    submitInfo.pCommandBuffers = &handle;
-    VK_CHECK(vkQueueSubmit(device.submitQueue(), 1, &submitInfo, fence),
-             std::string("Failed to submit ") + what);
-    VK_CHECK(vkWaitForFences(dev, 1, &fence, VK_TRUE, UINT64_MAX),
-             std::string("Failed to wait for ") + what);
-    vkDestroyFence(dev, fence, nullptr);
+    SubmitOptions options;
+    options.pool = pool;
+    options.queue = device.submitQueue();
+    options.resetPool = true;
+    options.resetMessage = "Failed to reset ShadowPass command pool";
+    options.submitMessage = submitMessage;
+    options.waitMessage = waitMessage;
+    submitAndWait(device, options, [&record](VkCommandBuffer cmd) { record(cmd); });
 }
 
 VkDescriptorSetLayoutBinding computeBinding(uint32_t index, VkDescriptorType type)
@@ -990,7 +960,8 @@ bool ShadowPass::runRayTracedMesh(const RelightPass & relight, const CameraUnifo
                               dispatchGroups(params.height, kTileSize), 1);
             }
         },
-        "ShadowPass ray tracing (triangles)");
+        "Failed to submit ShadowPass ray tracing (triangles)",
+        "Failed to wait for ShadowPass ray tracing (triangles)");
     return textured;
 }
 
@@ -1045,7 +1016,8 @@ void ShadowPass::runPCSSMesh(const RelightPass & relight, const CameraUniforms &
                                    sizeof(CameraUniforms), &m_lightCamera);
                 vkCmdDispatch(cmd, m_lightCamera.tilesX, m_lightCamera.tilesY, 1);
             },
-            "ShadowPass splat map");
+            "Failed to submit ShadowPass splat map",
+            "Failed to wait for ShadowPass splat map");
     }
     else
     {
@@ -1057,7 +1029,8 @@ void ShadowPass::runPCSSMesh(const RelightPass & relight, const CameraUniforms &
                 const VkBufferCopy region{0, 0, m_shadowMap->size()};
                 vkCmdCopyBuffer(cmd, m_emptySplatMap->handle(), m_shadowMap->handle(), 1, &region);
             },
-            "ShadowPass empty splat map");
+            "Failed to submit ShadowPass empty splat map",
+            "Failed to wait for ShadowPass empty splat map");
     }
 
     // The opaque and MASK triangles, from the light (the private light-view depth; BLEND never casts).
@@ -1093,7 +1066,8 @@ void ShadowPass::runPCSSMesh(const RelightPass & relight, const CameraUniforms &
                                sizeof(mapPush), &mapPush);
             vkCmdDispatch(cmd, dispatchGroups(res, kTileSize), dispatchGroups(res, kTileSize), 1);
         },
-        "ShadowPass map merge");
+        "Failed to submit ShadowPass map merge",
+        "Failed to wait for ShadowPass map merge");
 
     // shadow_pcss_mesh for both receiver layers. Each has its own params (the layer field) and its
     // own visibility buffer, so each is its own submission.
@@ -1157,7 +1131,8 @@ void ShadowPass::runPCSSMesh(const RelightPass & relight, const CameraUniforms &
                 vkCmdDispatch(cmd, dispatchGroups(params.width, kTileSize),
                               dispatchGroups(params.height, kTileSize), 1);
             },
-            "ShadowPass PCSS (triangles)");
+            "Failed to submit ShadowPass PCSS (triangles)",
+            "Failed to wait for ShadowPass PCSS (triangles)");
     }
 }
 
@@ -1227,7 +1202,8 @@ void ShadowPass::runBakedMesh(const ForwardPass & forward, const CameraUniforms 
                                sizeof(CameraUniforms), &camera);
             vkCmdDispatch(cmd, camera.tilesX, camera.tilesY, 1);
         },
-        "ShadowPass baked visibility (triangles)");
+        "Failed to submit ShadowPass baked visibility (triangles)",
+        "Failed to wait for ShadowPass baked visibility (triangles)");
 
     // Layer B: triangles receive a constant one under BakedSH (plan 3.3).
     relight.clearVisibilityB();

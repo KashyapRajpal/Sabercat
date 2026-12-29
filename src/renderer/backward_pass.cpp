@@ -4,6 +4,7 @@
 #include "sabercat/backward_pass.h"
 
 #include <cstring>
+#include <memory>
 #include <stdexcept>
 #include <vector>
 
@@ -15,6 +16,7 @@
 #include "sabercat/render_config.h"
 #include "sabercat/shader_compiler.h"
 #include "sabercat/vk_check.h"
+#include "submit_util.h"
 
 namespace sabercat
 {
@@ -343,9 +345,10 @@ void BackwardPass::record(const ForwardPass & forward, const BufferView & dLossD
     bindView(m_projectDescriptors, m_projectSet, 12, gradients.screenMeans);
 
     VkDevice dev = m_device.handle();
-    VK_CHECK(vkResetCommandPool(dev, m_commandPool, 0), "Failed to reset BackwardPass command pool");
+    resetPoolUnlessRetired(dev, m_commandPool, "Failed to reset BackwardPass command pool");
 
-    CommandBuffer cmd(dev, m_commandPool);
+    std::unique_ptr<CommandBuffer> cmdOwner = std::make_unique<CommandBuffer>(dev, m_commandPool);
+    CommandBuffer & cmd = *cmdOwner;
     cmd.begin(VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT);
     Device::recordGlobalBarrier(cmd.getHandle()); // see Device: queue contract
     VkCommandBuffer handle = cmd.getHandle();
@@ -381,19 +384,8 @@ void BackwardPass::record(const ForwardPass & forward, const BufferView & dLossD
     Device::recordGlobalBarrier(cmd.getHandle()); // see Device: queue contract
     cmd.end();
 
-    VkFenceCreateInfo fenceInfo{};
-    fenceInfo.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
-    VkFence fence;
-    VK_CHECK(vkCreateFence(dev, &fenceInfo, nullptr, &fence), "Failed to create fence");
-    VkSubmitInfo submitInfo{};
-    submitInfo.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
-    submitInfo.commandBufferCount = 1;
-    submitInfo.pCommandBuffers = &handle;
-    VK_CHECK(vkQueueSubmit(m_device.submitQueue(), 1, &submitInfo, fence),
-             "Failed to submit BackwardPass");
-    VK_CHECK(vkWaitForFences(dev, 1, &fence, VK_TRUE, UINT64_MAX),
-             "Failed to wait for BackwardPass");
-    vkDestroyFence(dev, fence, nullptr);
+    submitRecordedAndWait(m_device, m_device.submitQueue(), m_commandPool, cmdOwner,
+                          "Failed to submit BackwardPass", "Failed to wait for BackwardPass");
 }
 
 } // namespace sabercat

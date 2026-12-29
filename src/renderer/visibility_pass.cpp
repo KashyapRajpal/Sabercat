@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <memory>
 #include <string>
 
 #include "sabercat/buffer.h"
@@ -20,6 +21,7 @@
 #include "sabercat/render_config.h"
 #include "sabercat/shader_compiler.h"
 #include "sabercat/vk_check.h"
+#include "submit_util.h"
 
 namespace sabercat
 {
@@ -216,8 +218,9 @@ template <typename Record>
 void VisibilityPass::submit(const char * what, Record && record)
 {
     VkDevice dev = m_device.handle();
-    VK_CHECK(vkResetCommandPool(dev, m_commandPool, 0), "Failed to reset VisibilityPass command pool");
-    CommandBuffer cmd(dev, m_commandPool);
+    resetPoolUnlessRetired(dev, m_commandPool, "Failed to reset VisibilityPass command pool");
+    std::unique_ptr<CommandBuffer> cmdOwner = std::make_unique<CommandBuffer>(dev, m_commandPool);
+    CommandBuffer & cmd = *cmdOwner;
     cmd.begin(VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT);
     VkCommandBuffer handle = cmd.getHandle();
     Device::recordGlobalBarrier(handle); // see Device: queue contract
@@ -225,19 +228,10 @@ void VisibilityPass::submit(const char * what, Record && record)
     Device::recordGlobalBarrier(handle); // see Device: queue contract
     cmd.end();
 
-    VkFenceCreateInfo fenceInfo{};
-    fenceInfo.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
-    VkFence fence;
-    VK_CHECK(vkCreateFence(dev, &fenceInfo, nullptr, &fence), "Failed to create fence");
-    VkSubmitInfo submitInfo{};
-    submitInfo.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
-    submitInfo.commandBufferCount = 1;
-    submitInfo.pCommandBuffers = &handle;
-    const VkResult submitted = vkQueueSubmit(m_device.submitQueue(), 1, &submitInfo, fence);
-    const VkResult waited =
-        submitted == VK_SUCCESS ? vkWaitForFences(dev, 1, &fence, VK_TRUE, UINT64_MAX) : submitted;
-    vkDestroyFence(dev, fence, nullptr);
-    VK_CHECK(waited, std::string("VisibilityPass: ") + what + " failed");
+    // Built only if the submit or the wait fails.
+    const auto message = [what] { return std::string("VisibilityPass: ") + what + " failed"; };
+    submitRecordedAndWait(m_device, m_device.submitQueue(), m_commandPool, cmdOwner, message,
+                          message);
 }
 
 void VisibilityPass::requireRayQuery() const

@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <memory>
 
 #include "mesh_gpu_layout.h"
 #include "mesh_layer_inputs.h"
@@ -19,6 +20,7 @@
 #include "sabercat/render_config.h"
 #include "sabercat/shader_compiler.h"
 #include "sabercat/vk_check.h"
+#include "submit_util.h"
 
 namespace sabercat
 {
@@ -355,22 +357,6 @@ void RelightPass::resize(uint32_t width, uint32_t height)
     allocatePixelBuffers();
 }
 
-void RelightPass::submitAndWait(VkCommandBuffer handle, const char * what)
-{
-    VkDevice dev = m_device.handle();
-    VkFenceCreateInfo fenceInfo{};
-    fenceInfo.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
-    VkFence fence;
-    VK_CHECK(vkCreateFence(dev, &fenceInfo, nullptr, &fence), "Failed to create fence");
-    VkSubmitInfo submitInfo{};
-    submitInfo.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
-    submitInfo.commandBufferCount = 1;
-    submitInfo.pCommandBuffers = &handle;
-    VK_CHECK(vkQueueSubmit(m_device.submitQueue(), 1, &submitInfo, fence), what);
-    VK_CHECK(vkWaitForFences(dev, 1, &fence, VK_TRUE, UINT64_MAX), what);
-    vkDestroyFence(dev, fence, nullptr);
-}
-
 void RelightPass::dispatchGBuffer(const ForwardPass & forward, const RelightBufferViews & relight,
                                   const MeshLayerInputs * layer)
 {
@@ -463,8 +449,9 @@ void RelightPass::dispatchGBuffer(const ForwardPass & forward, const RelightBuff
     }
 
     VkDevice dev = m_device.handle();
-    VK_CHECK(vkResetCommandPool(dev, m_commandPool, 0), "Failed to reset RelightPass command pool");
-    CommandBuffer cmd(dev, m_commandPool);
+    resetPoolUnlessRetired(dev, m_commandPool, "Failed to reset RelightPass command pool");
+    std::unique_ptr<CommandBuffer> cmdOwner = std::make_unique<CommandBuffer>(dev, m_commandPool);
+    CommandBuffer & cmd = *cmdOwner;
     cmd.begin(VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT);
     Device::recordGlobalBarrier(cmd.getHandle()); // see Device: queue contract
 
@@ -493,7 +480,9 @@ void RelightPass::dispatchGBuffer(const ForwardPass & forward, const RelightBuff
 
     Device::recordGlobalBarrier(cmd.getHandle()); // see Device: queue contract
     cmd.end();
-    submitAndWait(cmd.getHandle(), "Failed to run RelightPass G-buffer");
+    submitRecordedAndWait(m_device, m_device.submitQueue(), m_commandPool, cmdOwner,
+                          "Failed to run RelightPass G-buffer",
+                          "Failed to run RelightPass G-buffer");
 }
 
 void RelightPass::runGBuffer(const ForwardPass & forward, const RelightBufferViews & relight)
@@ -588,8 +577,9 @@ void RelightPass::dispatchLighting(const CameraUniforms & camera, const std::vec
     }
 
     VkDevice dev = m_device.handle();
-    VK_CHECK(vkResetCommandPool(dev, m_commandPool, 0), "Failed to reset RelightPass command pool");
-    CommandBuffer cmd(dev, m_commandPool);
+    resetPoolUnlessRetired(dev, m_commandPool, "Failed to reset RelightPass command pool");
+    std::unique_ptr<CommandBuffer> cmdOwner = std::make_unique<CommandBuffer>(dev, m_commandPool);
+    CommandBuffer & cmd = *cmdOwner;
     cmd.begin(VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT);
     Device::recordGlobalBarrier(cmd.getHandle()); // see Device: queue contract
     VkCommandBuffer handle = cmd.getHandle();
@@ -615,7 +605,9 @@ void RelightPass::dispatchLighting(const CameraUniforms & camera, const std::vec
 
     Device::recordGlobalBarrier(handle); // see Device: queue contract
     cmd.end();
-    submitAndWait(handle, "Failed to run RelightPass lighting");
+    submitRecordedAndWait(m_device, m_device.submitQueue(), m_commandPool, cmdOwner,
+                          "Failed to run RelightPass lighting",
+                          "Failed to run RelightPass lighting");
 }
 
 void RelightPass::runLighting(const ForwardPass & forward, const std::vector<Light> & lights,

@@ -156,7 +156,6 @@ class RelightPass
     void release();
     void createPipelines(const std::string & shaderDir);
     void allocatePixelBuffers();
-    void submitAndWait(VkCommandBuffer cmd, const char * what);
     // The lit kernels are built on the first lit mesh frame, so a shader directory without them
     // still serves every other frame.
     void ensureMeshPipelines();
