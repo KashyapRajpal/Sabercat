@@ -30,6 +30,8 @@
 //   J. clearScene: the scene and its derived state go, forward is a no-op and
 //      readImage throws; a scene set afterwards renders bit-identically to a
 //      fresh renderer; a borrowed scene's buffers stay the application's.
+//   K. setImageSize: width() and height() follow the request, and readImage()
+//      and readDebugView() return exactly width() * height() pixels.
 
 #include <glm/glm.hpp>
 
@@ -1709,6 +1711,38 @@ void partJ()
     std::printf("(J) OK\n");
 }
 
+// -- K. setImageSize -----------------------------------------------------------
+
+void partK()
+{
+    std::printf("(K) setImageSize and the debug view\n");
+    Renderer r(kWidth, kHeight);
+    initRenderer(r);
+    const Scene s = makeScene(40, 1111);
+    r.setGaussians(s.input(kShDegree));
+
+    const uint32_t sizes[4][2] = {{48, 40}, {32, 32}, {64, 24}, {kWidth, kHeight}};
+    for (const auto & size : sizes)
+    {
+        const uint32_t w = size[0];
+        const uint32_t h = size[1];
+        r.setImageSize(w, h);
+        require(r.width() == w && r.height() == h,
+                "(K) width()/height() after setImageSize differ from the request");
+        r.setCamera(makeCamera(kOffAxisEye, w, h));
+        r.forward();
+        const std::vector<float> image = r.readImage();
+        require(image.size() == size_t(r.width()) * r.height() * 4,
+                "(K) readImage() size does not match width() * height()");
+        const std::vector<float> dbg = r.readDebugView(DebugView::Alpha);
+        require(dbg.size() == size_t(r.width()) * r.height() * 4,
+                "(K) readDebugView() size does not match width() * height()");
+        std::printf("    %ux%u: image and debug view sized to the request\n", w, h);
+    }
+    r.shutdown();
+    std::printf("(K) OK\n");
+}
+
 int main()
 {
     int result = 0;
@@ -1724,6 +1758,7 @@ int main()
         partH();
         partI();
         partJ();
+        partK();
         std::printf("renderer_test OK\n");
     }
     catch (const std::exception & e)

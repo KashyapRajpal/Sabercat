@@ -556,6 +556,9 @@ class Renderer::Impl
     // touching any fence. Also set while recreateSwapchain() runs, so a failed swapchain
     // recreation is rebuilt by the next present().
     bool framesNeedRebuild = false;
+    // Set when the debug visualizer could not follow the last forward resize. It is
+    // rebuilt by ensureDebugTargets() before its next use.
+    bool debugResizePending = false;
 
     bool surfaceAttached() const
     {
@@ -574,6 +577,16 @@ class Renderer::Impl
     // when it is a different queue. Results are ignored. This does not wait for queues the
     // host uses elsewhere, and it does not formally cover presentation-engine completion.
     void waitForQueues() noexcept;
+    // Resizes the forward pass first; if that throws, nothing has changed and the
+    // exception propagates. Then releases the mesh pass targets, then resizes the debug
+    // visualizer. A throw there is caught and sets debugResizePending. Returns the size
+    // of the forward image after the call, or the requested size when there is no
+    // forward pass.
+    VkExtent2D resizeTargets(uint32_t width, uint32_t height);
+    // Rebuilds the debug visualizer at the forward size when a previous resize left it
+    // behind. Waits for the queues first, since a frame in flight may read the display
+    // images. A throw propagates and leaves debugResizePending set.
+    void ensureDebugTargets();
 
     // Waits out in-flight GPU work and tears down everything attachSurface()
     // built. Called from shutdown(). A Renderer destroyed without shutdown() does
@@ -707,9 +720,16 @@ void Renderer::Impl::createSwapchain(uint32_t width, uint32_t height)
     // Keep the offscreen render target's size in lockstep with the actual
     // swapchain extent (which may be clamped by surface capabilities and so
     // differ from the width/height the app asked for).
+    resizeTargets(extent.width, extent.height);
+}
+
+VkExtent2D Renderer::Impl::resizeTargets(uint32_t width, uint32_t height)
+{
+    // The forward pass goes first. If it throws, nothing has changed yet and the
+    // exception propagates to the caller.
     if (forwardPass)
     {
-        forwardPass->resize(extent.width, extent.height);
+        forwardPass->resize(width, height);
     }
     if (meshPass)
     {
@@ -717,8 +737,46 @@ void Renderer::Impl::createSwapchain(uint32_t width, uint32_t height)
     }
     if (debugVisualizer)
     {
-        debugVisualizer->resize(extent.width, extent.height);
+        // The forward pass has already moved, so a failure here does not undo it. The
+        // visualizer is rebuilt by ensureDebugTargets() before its next use.
+        try
+        {
+            debugVisualizer->resize(width, height);
+            debugResizePending = false;
+        }
+        catch (...)
+        {
+            // Set first, so the rebuild stays scheduled even if the warning throws.
+            debugResizePending = true;
+            try
+            {
+                Logger::warning("Renderer::resizeTargets: the debug view could not follow the "
+                                "resize and will be rebuilt on its next use");
+            }
+            catch (...)
+            {
+            }
+        }
     }
+    if (forwardPass)
+    {
+        const Image & image = forwardPass->outputImage();
+        return VkExtent2D{image.getWidth(), image.getHeight()};
+    }
+    return VkExtent2D{width, height};
+}
+
+void Renderer::Impl::ensureDebugTargets()
+{
+    if (!debugResizePending || !debugVisualizer || !forwardPass)
+    {
+        return;
+    }
+    // A frame in flight may still read the display images, so wait before replacing them.
+    waitForQueues();
+    const Image & image = forwardPass->outputImage();
+    debugVisualizer->resize(image.getWidth(), image.getHeight());
+    debugResizePending = false;
 }
 
 // Callers wait for Sabercat's queues first. Destroying the presentReady semaphores and the
@@ -1112,34 +1170,28 @@ void Renderer::attachSurface(VkSurfaceKHR surface, uint32_t width, uint32_t heig
             // Roll the passes back to the pre-attach size and drop rendered state,
             // because createSwapchain already resized them to the swapchain. A failure
             // while resizing back is swallowed so the original exception propagates.
-            // The swapchain size then stays as the headless size, so the renderer
-            // and its passes agree.
-            bool restored = true;
+            // The reported size is read back from the forward image, so m_width and
+            // m_height match the passes even when the rollback did not complete.
             try
             {
-                if (m_impl->forwardPass)
-                {
-                    m_impl->forwardPass->resize(previousWidth, previousHeight);
-                }
-                if (m_impl->meshPass)
-                {
-                    m_impl->meshPass->releaseTargets();
-                }
-                if (m_impl->debugVisualizer)
-                {
-                    m_impl->debugVisualizer->resize(previousWidth, previousHeight);
-                }
+                m_impl->resizeTargets(previousWidth, previousHeight);
             }
             catch (...)
             {
-                restored = false;
+                // The forward pass kept its size; the read-back below reports it.
+            }
+            VkExtent2D actual{previousWidth, previousHeight};
+            if (m_impl->forwardPass)
+            {
+                const Image & image = m_impl->forwardPass->outputImage();
+                actual = VkExtent2D{image.getWidth(), image.getHeight()};
             }
             m_impl->meshFrameActive = false;
             m_impl->differentiableGeneration = UINT64_MAX;
             m_impl->hasRenderedFrame = false;
             m_impl->hasLitFrame = false;
-            m_width = restored ? previousWidth : m_impl->swapchainExtent.width;
-            m_height = restored ? previousHeight : m_impl->swapchainExtent.height;
+            m_width = actual.width;
+            m_height = actual.height;
         }
         else
         {
@@ -1462,23 +1514,14 @@ void Renderer::setImageSize(uint32_t width, uint32_t height)
     {
         return;
     }
-    m_width = width;
-    m_height = height;
     // Resizing resets ForwardPass's run record, which is what invalidates
-    // backward()/imageView(); readImage() needs a new forward as well.
-    if (m_impl->forwardPass)
-    {
-        m_impl->forwardPass->resize(width, height);
-    }
-    if (m_impl->meshPass)
-    {
-        m_impl->meshPass->releaseTargets();
-    }
+    // backward()/imageView(); readImage() needs a new forward as well. Nothing is
+    // assigned until the passes have resized, so a throw leaves width(), height()
+    // and the rest of the state unchanged.
+    const VkExtent2D size = m_impl->resizeTargets(width, height);
+    m_width = size.width;
+    m_height = size.height;
     m_impl->meshFrameActive = false;
-    if (m_impl->debugVisualizer)
-    {
-        m_impl->debugVisualizer->resize(width, height);
-    }
     m_impl->differentiableGeneration = UINT64_MAX;
     m_impl->hasRenderedFrame = false;
     m_impl->hasLitFrame = false;
@@ -2580,6 +2623,7 @@ BufferView Renderer::renderDebugView(DebugView view, const DebugViewScales & sca
                 "Renderer::renderDebugView: the scales must be positive");
     const VkImageLayout layout = m_impl->outputInTransferSrc ? VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL
                                                              : VK_IMAGE_LAYOUT_GENERAL;
+    m_impl->ensureDebugTargets();
     const Buffer & buffer = m_impl->debugVisualizer->renderHeadless(
         view, *m_impl->forwardPass, scales.depth, scales.density, layout);
     m_impl->outputInTransferSrc = false;
@@ -2715,6 +2759,12 @@ void Renderer::present()
         m_impl->rebuildFrames(m_width, m_height);
         adoptSwapchainExtent();
         return;
+    }
+    // Rebuilt before any fence is waited on or any semaphore is acquired, so a throw
+    // here leaves the frame state untouched.
+    if (m_impl->debugView != DebugView::Final)
+    {
+        m_impl->ensureDebugTargets();
     }
 
     Impl::FrameContext & frame = m_impl->frames[m_impl->currentFrame];

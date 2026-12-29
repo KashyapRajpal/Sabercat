@@ -536,7 +536,9 @@ class Renderer
     // image and per-pixel state, so imageView()'s handle changes and the
     // last forward is invalidated: forward() again before readImage(),
     // imageView() or backward(). Camera intrinsics must match the new size.
-    // A no-op if the size is unchanged.
+    // A no-op if the size is unchanged. A throw leaves the size and the last
+    // forward unchanged; a debug view that could not follow the new size is
+    // rebuilt on its next use, which may throw.
     void setImageSize(uint32_t width, uint32_t height);
     // Advances whenever parameter or gradient buffer handles change (scene
     // load/set, a growing reserve, gradient buffers being allocated);
