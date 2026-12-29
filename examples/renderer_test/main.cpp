@@ -32,6 +32,10 @@
 //      fresh renderer; a borrowed scene's buffers stay the application's.
 //   K. setImageSize: width() and height() follow the request, and readImage()
 //      and readDebugView() return exactly width() * height() pixels.
+//   L. Teardown without shutdown(): a renderer destroyed without it releases its
+//      surface exactly once, a borrowing renderer leaves its owner unchanged, and
+//      shutdown() may be called twice. Prints [SKIP] for the surface cases
+//      without a display.
 
 #include <glm/glm.hpp>
 
@@ -1743,6 +1747,206 @@ void partK()
     std::printf("(K) OK\n");
 }
 
+// -- L. Teardown without shutdown() ----------------------------------------------
+
+namespace
+{
+
+#ifdef SABERCAT_RENDERER_TEST_GLFW
+// A hidden window with Vulkan, or nullptr when there is no display (GLFW is then
+// terminated again). The caller destroys the window and terminates GLFW.
+GLFWwindow * openHiddenWindow()
+{
+    if (!glfwInit())
+    {
+        return nullptr;
+    }
+    glfwWindowHint(GLFW_CLIENT_API, GLFW_NO_API);
+    glfwWindowHint(GLFW_VISIBLE, GLFW_FALSE);
+    GLFWwindow * window = glfwCreateWindow(320, 200, "sabercat renderer_test", nullptr, nullptr);
+    if (window == nullptr || !glfwVulkanSupported())
+    {
+        if (window != nullptr)
+        {
+            glfwDestroyWindow(window);
+        }
+        glfwTerminate();
+        return nullptr;
+    }
+    return window;
+}
+
+std::vector<const char *> requiredInstanceExtensions()
+{
+    uint32_t count = 0;
+    const char ** extensions = glfwGetRequiredInstanceExtensions(&count);
+    return std::vector<const char *>(extensions, extensions + count);
+}
+
+// Initializes r and attaches a surface for `window`. The release callback counts its
+// calls in `releases` and destroys the surface on the instance. The instance is
+// captured by value, so the callback does not depend on the renderer.
+void initWithSurface(Renderer & r, GLFWwindow * window, int & releases)
+{
+    require(r.initialize(requiredInstanceExtensions(), true, SHADER_DIR),
+            "(L) renderer initialize failed");
+    const VkInstance instance = r.instance();
+    VkSurfaceKHR surface = VK_NULL_HANDLE;
+    require(glfwCreateWindowSurface(instance, window, nullptr, &surface) == VK_SUCCESS,
+            "(L) glfwCreateWindowSurface failed");
+    r.attachSurface(surface, 320, 200, [&releases, instance, surface]() {
+        ++releases;
+        vkDestroySurfaceKHR(instance, surface, nullptr);
+    });
+}
+
+// (a): a renderer with a surface goes out of scope without shutdown(). The release
+// callback must fire exactly once.
+void releaseSurfaceOnScopeExit(GLFWwindow * window, const Scene & s)
+{
+    int releases = 0;
+    {
+        Renderer r(kWidth, kHeight);
+        initWithSurface(r, window, releases);
+        r.setGaussians(s.input(kShDegree));
+        r.setCamera(makeCamera(kOffAxisEye, r.width(), r.height()));
+        r.forward();
+        r.present();
+    }
+    require(releases == 1,
+            "(L) (a) the release callback fired " + std::to_string(releases) + " times, not once");
+    std::printf("    (a) surface attached and presented, destroyed without shutdown(): "
+                "released once\n");
+}
+
+// (e): a present() that throws leaves the frame state to be rebuilt, and the renderer
+// is then destroyed without shutdown() and without another present(). The release
+// callback must still fire exactly once, and the renderer must still be reachable
+// from it: the callback reads r.instance() to destroy the surface.
+void releaseAfterThrowingPresent(GLFWwindow * window, const Scene & s)
+{
+    int releases = 0;
+    VkInstance seen = VK_NULL_HANDLE;
+    {
+        Renderer r(kWidth, kHeight);
+        require(r.initialize(requiredInstanceExtensions(), true, SHADER_DIR),
+                "(L) (e) renderer initialize failed");
+        VkSurfaceKHR surface = VK_NULL_HANDLE;
+        require(glfwCreateWindowSurface(r.instance(), window, nullptr, &surface) == VK_SUCCESS,
+                "(L) (e) glfwCreateWindowSurface failed");
+        r.attachSurface(surface, 320, 200, [&r, &releases, &seen, surface]() {
+            ++releases;
+            seen = r.instance();
+            vkDestroySurfaceKHR(r.instance(), surface, nullptr);
+        });
+        r.setGaussians(s.input(kShDegree));
+        for (int i = 0; i < 3; ++i)
+        {
+            r.setCamera(makeCamera(kOffAxisEye, r.width(), r.height()));
+            r.forward();
+            r.present();
+        }
+        r.setUiRenderCallback(
+            [](VkCommandBuffer) { throw std::runtime_error("injected UI failure"); });
+        bool threw = false;
+        try
+        {
+            r.setCamera(makeCamera(kOffAxisEye, r.width(), r.height()));
+            r.forward();
+            r.present();
+        }
+        catch (const std::exception &)
+        {
+            threw = true;
+        }
+        require(threw, "(L) (e) present() did not throw for a throwing UI callback");
+    }
+    require(releases == 1,
+            "(L) (e) the release callback fired " + std::to_string(releases) + " times, not once");
+    require(seen != VK_NULL_HANDLE, "(L) (e) the release callback did not see a live instance");
+    std::printf("    (e) present() threw, destroyed without shutdown(): released once\n");
+}
+#endif
+
+// (b) through (d): no surface.
+void headlessTeardownCases(const Camera & cam, const Scene & s, const Scene & next)
+{
+    // (b): a rendered frame, then the renderer goes out of scope.
+    {
+        Renderer r(kWidth, kHeight);
+        initRenderer(r);
+        r.setCamera(cam);
+        r.setGaussians(s.input(kShDegree));
+        r.forward();
+    }
+    std::printf("    (b) headless frame, destroyed without shutdown(): clean\n");
+
+    // (c): shutdown() twice, then the destructor is a no-op.
+    {
+        Renderer r(kWidth, kHeight);
+        initRenderer(r);
+        r.setCamera(cam);
+        r.setGaussians(s.input(kShDegree));
+        render(r);
+        r.shutdown();
+        r.shutdown();
+    }
+    std::printf("    (c) shutdown() twice, then destroyed: clean\n");
+
+    // (d): a borrowing renderer with its own scene is destroyed without shutdown().
+    // The owner's device, buffers and image are unaffected.
+    {
+        Renderer owner(kWidth, kHeight);
+        initRenderer(owner);
+        owner.setCamera(cam);
+        owner.setGaussians(s.input(kShDegree));
+        const std::vector<float> before = render(owner);
+        {
+            Renderer borrower(kWidth, kHeight);
+            borrower.initializeBorrowed(owner.vulkanContext(), owner.enabledDeviceFeatures(),
+                                        SHADER_DIR);
+            borrower.setCamera(cam);
+            borrower.setGaussians(next.input(kShDegree));
+            render(borrower);
+        }
+        require(bitEqual(render(owner), before),
+                "(L) (d) the owner's image changed after a borrower was destroyed without shutdown()");
+        owner.shutdown();
+    }
+    std::printf("    (d) borrower destroyed without shutdown(): the owner still renders "
+                "bit-identically\n");
+}
+
+} // namespace
+
+void partL()
+{
+    std::printf("(L) teardown without shutdown()\n");
+    const Camera cam = makeCamera(kOffAxisEye, kWidth, kHeight);
+    const Scene s = makeScene(40, 1212);
+    const Scene next = makeScene(25, 1313);
+
+    headlessTeardownCases(cam, s, next);
+
+#ifndef SABERCAT_RENDERER_TEST_GLFW
+    std::printf("    [SKIP] (a) and (e): built without GLFW\n");
+#else
+    GLFWwindow * window = openHiddenWindow();
+    if (window == nullptr)
+    {
+        std::printf("    [SKIP] (a) and (e): no display\n");
+    }
+    else
+    {
+        releaseSurfaceOnScopeExit(window, s);
+        releaseAfterThrowingPresent(window, s);
+        glfwDestroyWindow(window);
+        glfwTerminate();
+    }
+#endif
+    std::printf("(L) OK\n");
+}
+
 int main()
 {
     int result = 0;
@@ -1759,6 +1963,7 @@ int main()
         partI();
         partJ();
         partK();
+        partL();
         std::printf("renderer_test OK\n");
     }
     catch (const std::exception & e)

@@ -4,9 +4,10 @@
 // RAII owners for device-level Vulkan handles that the renderer creates and
 // destroys itself. Internal header, not installed; header-only.
 //
-// Scope in 1.2.1: the present() bridge (fences and semaphores that order the
-// second queue after the present batch) and the per-frame contexts in
-// renderer.cpp. Other code keeps its raw handles for now.
+// Scope: the present() bridge (fences and semaphores that order the second queue
+// after the present batch), the per-frame contexts, and the swapchain with its
+// image views and present semaphores, all in renderer.cpp. Other code keeps its
+// raw handles for now.
 //
 // Command buffers are NOT given a second owner type. Use the existing
 // sabercat::CommandBuffer (include/sabercat/command_buffer.h), which frees its
@@ -120,6 +121,9 @@ class DeviceOwned
 using OwnedFence = DeviceOwned<VkFence, &vkDestroyFence>;
 using OwnedSemaphore = DeviceOwned<VkSemaphore, &vkDestroySemaphore>;
 using OwnedCommandPool = DeviceOwned<VkCommandPool, &vkDestroyCommandPool>;
+using OwnedSwapchain = DeviceOwned<VkSwapchainKHR, &vkDestroySwapchainKHR>;
+using OwnedImageView = DeviceOwned<VkImageView, &vkDestroyImageView>;
+using OwnedDescriptorPool = DeviceOwned<VkDescriptorPool, &vkDestroyDescriptorPool>;
 
 // Throws std::runtime_error (via VK_CHECK) if creation fails. The message is
 // "Failed to create " followed by `what`, so `what` names the object for the error.

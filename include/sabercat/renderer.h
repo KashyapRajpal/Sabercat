@@ -269,7 +269,7 @@ class Renderer
     // checked first (validateBorrowedContext) and a failure throws
     // std::invalid_argument naming it. Sabercat creates its own allocator,
     // pools and pipelines on the device and destroys only those; the owner
-    // keeps the context alive until this renderer's shutdown(). A
+    // keeps the context alive until shutdown() or destruction. A
     // compute-only context is enough headless; presenting needs the
     // graphics queue and a declared swapchain. Unlike initialize(), throws
     // instead of returning false.
@@ -330,9 +330,10 @@ class Renderer
     // Hand the renderer an app-created surface to present into; builds the
     // swapchain. The app retains ownership of the surface and must destroy
     // it itself -- but only once `onSurfaceRelease` fires. That happens
-    // during shutdown(), after the swapchain built from the surface is torn
-    // down but before the renderer's VkInstance is destroyed (surfaces must
-    // die before the instance that created them).
+    // during shutdown() or destruction, whichever comes first, after the
+    // swapchain built from the surface is torn down but before the renderer's
+    // VkInstance is destroyed (surfaces must die before the instance that
+    // created them).
     // Any throw (no swapchain support, no graphics queue, graphics and submit queues in
     // different families, a surface that cannot present, or a failed swapchain or
     // frame-context creation) leaves the renderer unattached: the caller still owns the

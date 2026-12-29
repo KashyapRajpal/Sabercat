@@ -117,21 +117,22 @@ bool sameBounds(const SceneBounds & a, const SceneBounds & b)
 class Renderer::Impl
 {
   public:
+    // Declared first, so it is destroyed last: every other member holds Vulkan
+    // handles that must be destroyed while the device is still alive.
     Device device;
     std::shared_ptr<GaussianCloud> gaussianCloud;
 
-    // Built lazily in initialize() (only if a shaderDir was given) and torn
-    // down explicitly in shutdown() -- see the comment there for why that
-    // can't wait for Impl's destructor.
+    // Built lazily in initialize() (only if a shaderDir was given). teardown()
+    // resets them while the device is still alive.
     std::unique_ptr<ForwardPass> forwardPass;
     std::unique_ptr<DebugVisualizer> debugVisualizer;
     // Triangle meshes. Created by the first loadMeshes()/addMeshes(), so a
     // splat-only renderer never allocates it. Declared after forwardPass and
-    // reset first in shutdown(), so its buffers and images go before the
+    // reset first in teardown(), so its buffers and images go before the
     // forward pass and before Device::shutdown().
     std::unique_ptr<MeshSet> meshSet;
     // The triangle passes, built by the first mesh frame. Declared after meshSet, so
-    // it is destroyed first, and shutdown() resets it before the mesh set.
+    // it is destroyed first, and teardown() resets it before the mesh set.
     std::unique_ptr<MeshPass> meshPass;
     // The host mirror of what the MeshSet keeps only on the GPU: one entry per
     // material and per instance, appended by addMeshes() in MeshSet order, and the
@@ -503,21 +504,23 @@ class Renderer::Impl
     uint32_t maxSHDegree = kShDegree;
 
     // App-owned: the app creates this (glfwCreateWindowSurface) and
-    // destroys it too, but only once onSurfaceRelease fires -- see
-    // teardownSurfaceResources().
+    // destroys it too, but only once onSurfaceRelease fires -- see teardown().
     VkSurfaceKHR surface = VK_NULL_HANDLE;
     std::function<void()> onSurfaceRelease;
 
-    VkSwapchainKHR swapchain = VK_NULL_HANDLE;
+    // Declaration order matters: members are destroyed in reverse order, so the
+    // image views go before the swapchain they were created from, and the present
+    // semaphores go before both. The swapchain images are owned by the swapchain.
+    OwnedSwapchain swapchain;
     std::vector<VkImage> swapchainImages;
     // One view per swapchain image -- needed for vkCmdBeginRendering's color
     // attachment (Dear ImGui's UI pass); the blit/clear path before it only
     // ever needed raw VkImage handles.
-    std::vector<VkImageView> swapchainImageViews;
+    std::vector<OwnedImageView> swapchainImageViews;
     // Presentation can still be waiting on a semaphore after the submitting
     // frame's fence signals. Reuse it only after acquiring the same image,
     // not when a CPU frame slot becomes available again.
-    std::vector<VkSemaphore> presentReady;
+    std::vector<OwnedSemaphore> presentReady;
     VkFormat swapchainFormat = VK_FORMAT_UNDEFINED;
     VkExtent2D swapchainExtent{};
 
@@ -588,10 +591,13 @@ class Renderer::Impl
     // images. A throw propagates and leaves debugResizePending set.
     void ensureDebugTargets();
 
-    // Waits out in-flight GPU work and tears down everything attachSurface()
-    // built. Called from shutdown(). A Renderer destroyed without shutdown() does
-    // not run it (see docs/plans/1.2.2-plan.md, S1).
-    void teardownSurfaceResources();
+    // Releases everything the renderer holds, in dependency order: waits for the
+    // queues, the passes, the frame contexts and the swapchain, fires
+    // onSurfaceRelease once, then shuts the device down. Safe to call more than
+    // once, and safe on a device that never initialized or failed partway.
+    void teardown() noexcept;
+
+    ~Impl() noexcept;
 };
 
 void Renderer::Impl::createSwapchain(uint32_t width, uint32_t height)
@@ -679,21 +685,22 @@ void Renderer::Impl::createSwapchain(uint32_t width, uint32_t height)
     createInfo.clipped = VK_TRUE;
     createInfo.oldSwapchain = VK_NULL_HANDLE;
 
-    VK_CHECK(vkCreateSwapchainKHR(device.handle(), &createInfo, nullptr, &swapchain),
+    VkSwapchainKHR rawSwapchain = VK_NULL_HANDLE;
+    VK_CHECK(vkCreateSwapchainKHR(device.handle(), &createInfo, nullptr, &rawSwapchain),
              "Failed to create swapchain");
+    // Adopted at once, so the swapchain is destroyed if anything below throws.
+    swapchain = OwnedSwapchain(device.handle(), rawSwapchain);
 
     uint32_t actualImageCount = 0;
-    vkGetSwapchainImagesKHR(device.handle(), swapchain, &actualImageCount, nullptr);
+    vkGetSwapchainImagesKHR(device.handle(), swapchain.get(), &actualImageCount, nullptr);
     swapchainImages.resize(actualImageCount);
-    vkGetSwapchainImagesKHR(device.handle(), swapchain, &actualImageCount, swapchainImages.data());
+    vkGetSwapchainImagesKHR(device.handle(), swapchain.get(), &actualImageCount,
+                            swapchainImages.data());
 
-    presentReady.resize(swapchainImages.size(), VK_NULL_HANDLE);
-    VkSemaphoreCreateInfo presentSemaphoreInfo{};
-    presentSemaphoreInfo.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
-    for (VkSemaphore & semaphore : presentReady)
+    presentReady.reserve(swapchainImages.size());
+    for (size_t i = 0; i < swapchainImages.size(); ++i)
     {
-        VK_CHECK(vkCreateSemaphore(device.handle(), &presentSemaphoreInfo, nullptr, &semaphore),
-                 "Failed to create per-image presentation semaphore");
+        presentReady.push_back(makeSemaphore(device.handle(), "per-image presentation semaphore"));
     }
 
     swapchainFormat = surfaceFormat.format;
@@ -702,7 +709,7 @@ void Renderer::Impl::createSwapchain(uint32_t width, uint32_t height)
                  + ", format " + surfaceFormatName(surfaceFormat.format) + ", color space "
                  + colorSpaceName(surfaceFormat.colorSpace));
 
-    swapchainImageViews.resize(swapchainImages.size());
+    swapchainImageViews.reserve(swapchainImages.size());
     for (size_t i = 0; i < swapchainImages.size(); ++i)
     {
         VkImageViewCreateInfo viewInfo{};
@@ -713,8 +720,10 @@ void Renderer::Impl::createSwapchain(uint32_t width, uint32_t height)
         viewInfo.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
         viewInfo.subresourceRange.levelCount = 1;
         viewInfo.subresourceRange.layerCount = 1;
-        VK_CHECK(vkCreateImageView(device.handle(), &viewInfo, nullptr, &swapchainImageViews[i]),
+        VkImageView view = VK_NULL_HANDLE;
+        VK_CHECK(vkCreateImageView(device.handle(), &viewInfo, nullptr, &view),
                  "Failed to create swapchain image view");
+        swapchainImageViews.emplace_back(device.handle(), view);
     }
 
     // Keep the offscreen render target's size in lockstep with the actual
@@ -785,25 +794,9 @@ void Renderer::Impl::ensureDebugTargets()
 // so this is a documented residual.
 void Renderer::Impl::destroySwapchain()
 {
-    for (VkSemaphore semaphore : presentReady)
-    {
-        if (semaphore != VK_NULL_HANDLE)
-        {
-            vkDestroySemaphore(device.handle(), semaphore, nullptr);
-        }
-    }
     presentReady.clear();
-    for (VkImageView view : swapchainImageViews)
-    {
-        vkDestroyImageView(device.handle(), view, nullptr);
-    }
     swapchainImageViews.clear();
-
-    if (swapchain != VK_NULL_HANDLE)
-    {
-        vkDestroySwapchainKHR(device.handle(), swapchain, nullptr);
-        swapchain = VK_NULL_HANDLE;
-    }
+    swapchain.reset();
     swapchainImages.clear();
 }
 
@@ -909,12 +902,28 @@ void Renderer::Impl::rebuildFrames(uint32_t width, uint32_t height)
     framesNeedRebuild = false;
 }
 
-void Renderer::Impl::teardownSurfaceResources()
+void Renderer::Impl::teardown() noexcept
 {
     if (device.handle() != VK_NULL_HANDLE)
     {
         waitForQueues();
     }
+    // Every GPU-resource-holding member is reset while the device (and its
+    // VmaAllocator, which Buffer and Image destructors call back into) is still
+    // alive. Passes that use the resources of other passes are reset first.
+    sceneAS.reset();
+    meshPass.reset();
+    meshSet.reset();
+    backwardPass.reset();
+    visibilityPass.reset();
+    accelerationStructure.reset();
+    shadowPass.reset();
+    relightPass.reset();
+    forwardPass.reset();
+    highlightPass.reset();
+    editPass.reset();
+    debugVisualizer.reset();
+    gaussianCloud.reset();
     destroyFrameContexts();
     destroySwapchain();
     framesNeedRebuild = false;
@@ -925,12 +934,36 @@ void Renderer::Impl::teardownSurfaceResources()
     if (surface != VK_NULL_HANDLE)
     {
         surface = VK_NULL_HANDLE;
-        if (onSurfaceRelease)
-        {
-            onSurfaceRelease();
-        }
+        std::function<void()> release = std::move(onSurfaceRelease);
         onSurfaceRelease = nullptr;
+        // The callback's captures must outlive the renderer. An exception is
+        // swallowed because teardown() also runs from the destructor.
+        try
+        {
+            if (release)
+            {
+                release();
+            }
+        }
+        catch (...)
+        {
+        }
     }
+    // Device::shutdown() tolerates a device that never initialized or failed
+    // partway, and a second call, so this is safe on every path.
+    try
+    {
+        device.shutdown();
+    }
+    catch (...)
+    {
+    }
+}
+
+Renderer::Impl::~Impl() noexcept
+{
+    // The passes and device go down here if shutdown() was never called. Idempotent.
+    teardown();
 }
 
 Renderer::Renderer(uint32_t width, uint32_t height, DepthLayout depthLayout)
@@ -942,10 +975,13 @@ Renderer::Renderer(uint32_t width, uint32_t height, DepthLayout depthLayout)
 
 Renderer::~Renderer()
 {
-    // Impl has no destructor of its own and does not call
-    // teardownSurfaceResources(). A Renderer destroyed without shutdown() does
-    // not tear down the swapchain and frame contexts; see docs/plans/1.2.2-plan.md
-    // S1. Device's own destructor then shuts the device down.
+    // Tears down while m_impl is still reachable, so an onSurfaceRelease callback
+    // that calls back into this renderer (for instance() to destroy its surface)
+    // still works. Impl's destructor repeats the teardown as a no-op.
+    if (m_impl)
+    {
+        m_impl->teardown();
+    }
 }
 
 bool Renderer::initialize(const std::vector<const char *> & instanceExtensions,
@@ -1019,28 +1055,10 @@ Device & Renderer::sabercatDevice()
 void Renderer::shutdown()
 {
     Logger::info("Renderer shutdown");
-    m_impl->teardownSurfaceResources();
-    // Every GPU-resource-holding member must be torn down while the device
-    // (and its VmaAllocator, which Buffer/Image destructors call back into)
-    // is still alive -- shutdown() can run long before Impl's own
-    // destructor does (viewer.cpp calls this, then keeps the Renderer
-    // object, and therefore Impl, alive until main() returns), so waiting
-    // for Impl's destructor here would destroy these after
-    // Device::shutdown() already freed the allocator they depend on.
-    m_impl->sceneAS.reset();
-    m_impl->meshPass.reset();
-    m_impl->meshSet.reset();
-    m_impl->backwardPass.reset();
-    m_impl->visibilityPass.reset();
-    m_impl->accelerationStructure.reset();
-    m_impl->shadowPass.reset();
-    m_impl->relightPass.reset();
-    m_impl->forwardPass.reset();
-    m_impl->highlightPass.reset();
-    m_impl->editPass.reset();
-    m_impl->debugVisualizer.reset();
-    m_impl->gaussianCloud.reset();
-    m_impl->device.shutdown();
+    // The passes are released while the device is alive, because Buffer and Image
+    // destructors call into the VmaAllocator that Device::shutdown() frees. The
+    // Renderer object outlives shutdown(), so this cannot wait for Impl's destructor.
+    m_impl->teardown();
 }
 
 VkInstance Renderer::instance() const
@@ -1507,7 +1525,7 @@ void Renderer::setSelectionHighlight(const std::vector<BufferView> & layerMasks,
 
 void Renderer::setImageSize(uint32_t width, uint32_t height)
 {
-    VK_VALIDATE(m_impl->swapchain == VK_NULL_HANDLE,
+    VK_VALIDATE(!m_impl->swapchain.valid(),
                 "Renderer::setImageSize: a surface is attached -- the swapchain sets the size");
     VK_VALIDATE(width > 0 && height > 0, "Renderer::setImageSize: width and height must be > 0");
     if (width == m_width && height == m_height)
@@ -2779,7 +2797,7 @@ void Renderer::present()
 
     uint32_t imageIndex = 0;
     VkResult acquireResult = vkAcquireNextImageKHR(dev,
-                                                   m_impl->swapchain,
+                                                   m_impl->swapchain.get(),
                                                    UINT64_MAX,
                                                    frame.imageAvailable.get(),
                                                    VK_NULL_HANDLE,
@@ -2925,7 +2943,7 @@ void Renderer::present()
 
             VkRenderingAttachmentInfo colorAttachment{};
             colorAttachment.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
-            colorAttachment.imageView = m_impl->swapchainImageViews[imageIndex];
+            colorAttachment.imageView = m_impl->swapchainImageViews[imageIndex].get();
             colorAttachment.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
             colorAttachment.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
             colorAttachment.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
@@ -2976,7 +2994,7 @@ void Renderer::present()
         submitInfo.pCommandBuffers = &frame.cmd;
         // The imageAvailable wait orders this signal after the previous present
         // of imageIndex. The frame fence alone cannot establish that ordering.
-        const VkSemaphore presentReady = m_impl->presentReady[imageIndex];
+        const VkSemaphore presentReady = m_impl->presentReady[imageIndex].get();
         // With the bridge, the same batch also signals presentDone, which the
         // bridge submit below consumes.
         const VkSemaphore signalSemaphores[2] = {presentReady, frame.presentDone.get()};
@@ -3027,7 +3045,7 @@ void Renderer::present()
         presentInfo.waitSemaphoreCount = 1;
         presentInfo.pWaitSemaphores = &presentReady;
         presentInfo.swapchainCount = 1;
-        presentInfo.pSwapchains = &m_impl->swapchain;
+        presentInfo.pSwapchains = m_impl->swapchain.ptr();
         presentInfo.pImageIndices = &imageIndex;
 
         VkResult presentResult = vkQueuePresentKHR(m_impl->device.graphicsQueue(), &presentInfo);
