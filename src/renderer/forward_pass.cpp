@@ -979,24 +979,21 @@ void ForwardPass::resize(uint32_t width, uint32_t height)
     {
         return;
     }
-    m_width = width;
-    m_height = height;
-    // Stable's history is restarted on a framebuffer change, so the first
-    // frame at the new size is not sorted against keys from the old one. The
-    // Stochastic history is per pixel, so it is restarted the same way.
-    m_stickyReset = true;
-    m_stochReset = true;
     resizeTileBuffers(width, height);
 }
 
 void ForwardPass::resizeTileBuffers(uint32_t width, uint32_t height)
 {
-    m_tilesX = dispatchGroups(width, kTileSize);
-    m_tilesY = dispatchGroups(height, kTileSize);
+    // Every buffer and image is built into locals first, and the members are
+    // replaced only once all of them exist. A throw partway through leaves
+    // the pass at its previous size, so a later resize() to this size still
+    // rebuilds instead of returning early.
+    const uint32_t tilesX = dispatchGroups(width, kTileSize);
+    const uint32_t tilesY = dispatchGroups(height, kTileSize);
 
-    m_tileRanges = std::make_unique<Buffer>(m_device,
-                                            static_cast<VkDeviceSize>(m_tilesX) * m_tilesY
-                                                * sizeof(TileRange));
+    auto tileRanges = std::make_unique<Buffer>(m_device,
+                                               static_cast<VkDeviceSize>(tilesX) * tilesY
+                                                   * sizeof(TileRange));
     // Zero on creation, not just per-frame: run() only clears this buffer
     // right before tile_ranges writes it (see the comment there), but
     // forward_project's previousTileRanges read, earlier in the same
@@ -1009,19 +1006,19 @@ void ForwardPass::resizeTileBuffers(uint32_t width, uint32_t height)
     // spuriously over-cull for one frame. immediateSubmit is safe here --
     // this only runs at construction/resize, never per-frame.
     m_device.immediateSubmit(
-        [this](VkCommandBuffer cmd)
-        { vkCmdFillBuffer(cmd, m_tileRanges->handle(), 0, m_tileRanges->size(), 0); });
+        [&tileRanges](VkCommandBuffer cmd)
+        { vkCmdFillBuffer(cmd, tileRanges->handle(), 0, tileRanges->size(), 0); });
     // Verification-only counter buffer -- same tilesX*tilesY
     // lifecycle as m_tileRanges, cleared every frame in run() before
     // tile_rasterize runs.
-    m_batchesFetched = std::make_unique<Buffer>(
-        m_device, static_cast<VkDeviceSize>(m_tilesX) * m_tilesY * sizeof(uint32_t));
+    auto batchesFetched = std::make_unique<Buffer>(
+        m_device, static_cast<VkDeviceSize>(tilesX) * tilesY * sizeof(uint32_t));
     // Backward state; only written by Differentiable runs, so its
     // contents are meaningful only after one (BackwardPass checks lastRun()).
-    m_pixelState = std::make_unique<Buffer>(
+    auto pixelState = std::make_unique<Buffer>(
         m_device, static_cast<VkDeviceSize>(width) * height * 2 * sizeof(uint32_t));
     // Image view; same Differentiable-only lifecycle as m_pixelState.
-    m_outputBuffer = std::make_unique<Buffer>(
+    auto outputBuffer = std::make_unique<Buffer>(
         m_device, static_cast<VkDeviceSize>(width) * height * sizeof(glm::vec4));
     // Depth output: n floats per pixel for the layout. Under None, a 16-byte
     // placeholder so binding 8 always names a valid buffer.
@@ -1030,19 +1027,30 @@ void ForwardPass::resizeTileBuffers(uint32_t width, uint32_t height)
             ? VkDeviceSize{16}
             : static_cast<VkDeviceSize>(width) * height * static_cast<uint32_t>(m_depthLayout)
                   * sizeof(float);
-    m_depthBuffer = std::make_unique<Buffer>(m_device, depthBytes);
+    auto depthBuffer = std::make_unique<Buffer>(m_device, depthBytes);
+    auto outputImage = std::make_unique<Image>(m_device, width, height,
+                                               VK_FORMAT_R32G32B32A32_SFLOAT,
+                                               VK_IMAGE_USAGE_STORAGE_BIT
+                                                   | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
+    auto depthImage = std::make_unique<Image>(
+        m_device, width, height, VK_FORMAT_R32_SFLOAT,
+        VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
+
+    // Commit. Nothing below this line can throw.
+    m_tilesX = tilesX;
+    m_tilesY = tilesY;
+    m_tileRanges = std::move(tileRanges);
+    m_batchesFetched = std::move(batchesFetched);
+    m_pixelState = std::move(pixelState);
+    m_outputBuffer = std::move(outputBuffer);
+    m_depthBuffer = std::move(depthBuffer);
     // Stochastic's resolve history is one float4 per pixel. It is not allocated
     // here: default-mode users must not pay for it. ensureSortModeResources()
     // creates it on the first Stochastic run after this resize.
     m_stochHistory.reset();
     m_lastRun = ForwardRunRecord{};
-    m_outputImage = std::make_unique<Image>(m_device, width, height,
-                                            VK_FORMAT_R32G32B32A32_SFLOAT,
-                                            VK_IMAGE_USAGE_STORAGE_BIT
-                                                | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
-    m_depthImage = std::make_unique<Image>(
-        m_device, width, height, VK_FORMAT_R32_SFLOAT,
-        VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
+    m_outputImage = std::move(outputImage);
+    m_depthImage = std::move(depthImage);
 
     m_tileRangesDescriptors.bindBuffer(m_tileRangesSet,
                                        1,
@@ -1099,6 +1107,13 @@ void ForwardPass::resizeTileBuffers(uint32_t width, uint32_t height)
                                     0,
                                     m_tileRanges->size(),
                                     VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
+    // Stable's history is restarted on a framebuffer change, so the first
+    // frame at the new size is not sorted against keys from the old one. The
+    // Stochastic history is per pixel, so it is restarted the same way.
+    m_stickyReset = true;
+    m_stochReset = true;
+    m_width = width;
+    m_height = height;
 }
 
 void ForwardPass::ensureInstanceCapacity(uint32_t instanceCount)

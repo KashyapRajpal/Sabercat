@@ -3,6 +3,8 @@
 
 #include "sabercat/debug_visualizer.h"
 
+#include <array>
+
 #include "sabercat/buffer.h"
 #include "sabercat/command_buffer.h"
 #include "sabercat/device.h"
@@ -99,9 +101,18 @@ void DebugVisualizer::resize(uint32_t width, uint32_t height)
     {
         return;
     }
-    m_width = width;
-    m_height = height;
 
+    // Build every new display image before touching the current state, so a
+    // throw leaves the visualizer at its previous size.
+    std::array<std::unique_ptr<Image>, kMaxFramesInFlight> displayImages;
+    for (uint32_t i = 0; i < kMaxFramesInFlight; ++i)
+    {
+        displayImages[i] = std::make_unique<Image>(
+            m_device, width, height, VK_FORMAT_R32G32B32A32_SFLOAT,
+            VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
+    }
+
+    // Commit. Nothing below this line can throw.
     // The headless slot is dropped and recreated lazily at the new size; its
     // descriptor set is kept and rebound on the next renderHeadless().
     m_headlessImage.reset();
@@ -110,14 +121,13 @@ void DebugVisualizer::resize(uint32_t width, uint32_t height)
     for (uint32_t i = 0; i < kMaxFramesInFlight; ++i)
     {
         m_firstUse[i] = true;
-
-        m_displayImages[i] = std::make_unique<Image>(
-            m_device, width, height, VK_FORMAT_R32G32B32A32_SFLOAT,
-            VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
+        m_displayImages[i] = std::move(displayImages[i]);
 
         m_descriptors.bindImage(m_sets[i], 3, m_displayImages[i]->getImageView(), VK_NULL_HANDLE,
                                 VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
     }
+    m_width = width;
+    m_height = height;
 }
 
 void DebugVisualizer::record(VkCommandBuffer cmd, DebugView mode, const ForwardPass & forward,
