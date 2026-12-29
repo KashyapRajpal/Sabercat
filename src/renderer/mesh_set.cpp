@@ -531,8 +531,9 @@ void MeshSet::clear()
 {
     if (!m_textures.empty())
     {
-        // A submitted frame may still sample these images.
-        vkDeviceWaitIdle(m_device.handle());
+        // A submitted frame may still sample these images. Waits on the submit
+        // queue, where Sabercat's submitted work runs.
+        vkQueueWaitIdle(m_device.submitQueue());
     }
     m_vertices.clear();
     m_indices.clear();
@@ -704,8 +705,9 @@ void MeshSet::syncArray(MirroredArray & gpu, const void * host, VkDeviceSize hos
     {
         if (gpu.buffer)
         {
-            // A submitted frame may still read the buffer being replaced.
-            vkDeviceWaitIdle(m_device.handle());
+            // A submitted frame may still read the buffer being replaced. Waits on
+            // the submit queue, where Sabercat's submitted work runs.
+            vkQueueWaitIdle(m_device.submitQueue());
         }
         const VkDeviceSize capacity = std::max(hostBytes + hostBytes / 4, kMinBufferBytes);
         gpu.buffer = std::make_unique<Buffer>(m_device,

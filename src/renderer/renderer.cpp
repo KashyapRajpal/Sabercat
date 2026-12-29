@@ -567,9 +567,13 @@ class Renderer::Impl
     void createFrameContexts();
     void destroyFrameContexts();
     void recreateSwapchain(uint32_t width, uint32_t height);
-    // Waits for the device, then destroys and recreates the swapchain and the frame
+    // Waits for Sabercat's queues, then destroys and recreates the swapchain and the frame
     // contexts. Clears framesNeedRebuild only if nothing throws.
     void rebuildFrames(uint32_t width, uint32_t height);
+    // Waits for the queues Sabercat submits to: the graphics queue, then the submit queue
+    // when it is a different queue. Results are ignored. This does not wait for queues the
+    // host uses elsewhere, and it does not formally cover presentation-engine completion.
+    void waitForQueues() noexcept;
 
     // Waits out in-flight GPU work and tears down everything attachSurface()
     // built. Called from shutdown(). A Renderer destroyed without shutdown() does
@@ -717,6 +721,10 @@ void Renderer::Impl::createSwapchain(uint32_t width, uint32_t height)
     }
 }
 
+// Callers wait for Sabercat's queues first. Destroying the presentReady semaphores and the
+// swapchain after that wait does not formally cover the presentation engine's pending wait
+// on presentReady. Only VK_EXT_swapchain_maintenance1 present fences would close that gap,
+// so this is a documented residual.
 void Renderer::Impl::destroySwapchain()
 {
     for (VkSemaphore semaphore : presentReady)
@@ -777,8 +785,8 @@ void Renderer::Impl::createFrameContexts()
 
 void Renderer::Impl::destroyFrameContexts()
 {
-    // Callers wait for the device to go idle first. The members are released in any
-    // order. A null owner is a no-op, so this is safe to call twice.
+    // Callers wait for Sabercat's queues to go idle first (waitForQueues). A
+    // null owner is a no-op, so this is safe to call twice.
     for (auto & frame : frames)
     {
         frame.bridgeFence.reset();
@@ -799,6 +807,22 @@ void Renderer::Impl::destroyFrameContexts()
     bridgeEnabled = false;
 }
 
+void Renderer::Impl::waitForQueues() noexcept
+{
+    // Waits only on the queues Sabercat submits to. It does not wait for queues the
+    // host uses elsewhere, and it does not formally cover presentation-engine completion.
+    // Results are ignored: this runs on teardown and rebuild paths that must not throw.
+    if (device.graphicsQueue() != VK_NULL_HANDLE)
+    {
+        (void)vkQueueWaitIdle(device.graphicsQueue());
+    }
+    const VkQueue submit = device.submitQueue();
+    if (submit != VK_NULL_HANDLE && submit != device.graphicsQueue())
+    {
+        (void)vkQueueWaitIdle(submit);
+    }
+}
+
 void Renderer::Impl::recreateSwapchain(uint32_t width, uint32_t height)
 {
     // Between destroySwapchain() and a successful createSwapchain() the swapchain is null.
@@ -807,7 +831,7 @@ void Renderer::Impl::recreateSwapchain(uint32_t width, uint32_t height)
     // already pending stays pending.
     const bool rebuildPending = framesNeedRebuild;
     framesNeedRebuild = true;
-    vkDeviceWaitIdle(device.handle());
+    waitForQueues();
     destroySwapchain();
     createSwapchain(width, height);
     framesNeedRebuild = rebuildPending;
@@ -818,7 +842,7 @@ void Renderer::Impl::rebuildFrames(uint32_t width, uint32_t height)
     // Destroy both before creating either. destroySwapchain and destroyFrameContexts
     // share no objects, createSwapchain does not read frame state, and
     // createFrameContexts does not read swapchain state.
-    vkDeviceWaitIdle(device.handle());
+    waitForQueues();
     destroySwapchain();
     destroyFrameContexts();
     createSwapchain(width, height);
@@ -831,7 +855,7 @@ void Renderer::Impl::teardownSurfaceResources()
 {
     if (device.handle() != VK_NULL_HANDLE)
     {
-        vkDeviceWaitIdle(device.handle());
+        waitForQueues();
     }
     destroyFrameContexts();
     destroySwapchain();
@@ -1077,7 +1101,7 @@ void Renderer::attachSurface(VkSurfaceKHR surface, uint32_t width, uint32_t heig
         // Undo the attach: the caller still owns the surface and onSurfaceRelease is
         // dropped uncalled. Frame contexts may be partly built, so wait before tearing
         // them down. The wait result is ignored because this path must not throw.
-        vkDeviceWaitIdle(m_impl->device.handle());
+        m_impl->waitForQueues();
         m_impl->destroyFrameContexts();
         m_impl->destroySwapchain();
         m_impl->framesNeedRebuild = false;
