@@ -54,6 +54,15 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
+
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <windows.h>
+#else
+#include <unistd.h>
+#endif
 
 #include "sabercat/c_api.h"
 
@@ -2799,11 +2808,23 @@ static SabercatMeshData sideTriangleData(SabercatMaterial * mat, SabercatTexture
     return data;
 }
 
-/* A triangle OBJ in the temp folder. Returns 0 when it cannot be written. */
+/* A triangle OBJ in the temp folder, named uniquely per process (time, clock
+ * and a stack address) so parallel runs do not collide. Returns 0 when it
+ * cannot be written. */
 static int writeObjTriangle(char * path, size_t size)
 {
     FILE * f;
-    const char * dir = getenv("TEMP");
+    int marker = 0;
+#ifdef _WIN32
+    const unsigned long long pid = (unsigned long long)GetCurrentProcessId();
+#else
+    const unsigned long long pid = (unsigned long long)getpid();
+#endif
+    const char * dir = getenv("TMPDIR");
+    if (dir == NULL || dir[0] == '\0')
+    {
+        dir = getenv("TEMP");
+    }
     if (dir == NULL || dir[0] == '\0')
     {
         dir = getenv("TMP");
@@ -2812,7 +2833,9 @@ static int writeObjTriangle(char * path, size_t size)
     {
         dir = ".";
     }
-    snprintf(path, size, "%s/sabercat_c_api_test_triangle.obj", dir);
+    snprintf(path, size, "%s/sabercat_c_api_test_triangle_%llu_%lu_%lu_%llx.obj", dir,
+             pid, (unsigned long)time(NULL), (unsigned long)clock(),
+             (unsigned long long)(size_t)&marker);
     f = fopen(path, "w");
     if (f == NULL)
     {
