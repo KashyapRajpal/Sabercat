@@ -1003,8 +1003,9 @@ void ForwardPass::resizeTileBuffers(uint32_t width, uint32_t height)
     // VMA memory. Vulkan/VMA never guarantee zeroed allocations, so without
     // this, garbage bytes read as a TileRange could produce a huge bogus
     // instance count (e.g. `last - first` underflowing if first > last) and
-    // spuriously over-cull for one frame. immediateSubmit is safe here --
-    // this only runs at construction/resize, never per-frame.
+    // spuriously over-cull for one frame. immediateSubmit is used for synchronous
+    // one-shot submissions (uploads, downloads, edits, storage growth), not the
+    // per-frame recording path; this runs only at construction/resize, so it is safe here.
     m_device.immediateSubmit(
         [&tileRanges](VkCommandBuffer cmd)
         { vkCmdFillBuffer(cmd, tileRanges->handle(), 0, tileRanges->size(), 0); });

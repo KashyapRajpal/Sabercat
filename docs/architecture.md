@@ -126,7 +126,7 @@ the GPU supports them. The kernels do not depend on them.
   in one family.
 - When no family has both bits, the first graphics and the first compute
   families are used. Headless work runs; presenting is refused.
-- `immediateSubmit()` is for load-time work only. It records on the transfer
+- `immediateSubmit()` is for synchronous one-shot work (uploads, downloads, edits, storage growth), not the per-frame path. It records on the transfer
   pool and submits to `submitQueue()`.
 
 ### Feature report

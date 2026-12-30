@@ -161,7 +161,8 @@ void BackwardPass::stageUpload(HostUpload & upload, const float * host, VkDevice
 
         // Persistent and mapped, like ForwardPass's instance-count readback, so
         // a training loop's per-iteration upload is a memcpy, not a staging
-        // buffer create/destroy plus Device::immediateSubmit (load-time-only).
+        // buffer create/destroy plus Device::immediateSubmit (synchronous
+        // one-shot work).
         VkBufferCreateInfo bufferInfo{};
         bufferInfo.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
         bufferInfo.size = bytes;

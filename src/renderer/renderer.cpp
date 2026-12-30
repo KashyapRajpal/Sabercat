@@ -531,8 +531,9 @@ class Renderer::Impl
     struct FrameContext
     {
         // One command pool per frame-in-flight (design rule 4): never reuse
-        // Device::m_transferPool, which is load-time-only, not the render
-        // recording path. cmd is allocated from pool and freed with it.
+        // Device::m_transferPool, which serves synchronous one-shot submissions
+        // (uploads, downloads, edits, storage growth), not the render recording
+        // path. cmd is allocated from pool and freed with it.
         OwnedCommandPool pool;
         VkCommandBuffer cmd = VK_NULL_HANDLE;
         OwnedSemaphore imageAvailable;

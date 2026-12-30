@@ -163,7 +163,7 @@ struct ForwardFragmentCounts
 // buffers and re-records only the instance stages in a second submission --
 // once per growth, not per frame. ForwardPass submits on its own command
 // pool on Device::submitQueue() rather than via Device::immediateSubmit,
-// which is load-time-only, never the per-frame path.
+// which serves synchronous one-shot work, not the per-frame path.
 //
 // The non-default SortMode values add optional stages to that chain. Stable
 // runs a sticky-key update and a per-instance key rewrite before the radix
@@ -232,8 +232,8 @@ class ForwardPass
     // Uploads new LOD knobs. Rare (only changes when the user drags an
     // ImGui slider), so this goes through Buffer::upload's immediateSubmit
     // path rather than being threaded through run()'s per-frame push
-    // constants -- immediateSubmit is load-time-only, never
-    // the per-frame path, and this call is exactly that: an occasional,
+    // constants -- immediateSubmit serves synchronous one-shot work, not the
+    // per-frame path, and this call is exactly that: an occasional,
     // off-the-hot-path update, not a per-frame one.
     void setLODParams(const LODParams & params);
 

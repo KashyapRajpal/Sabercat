@@ -426,9 +426,10 @@ class Device
         return m_enabled;
     }
 
-    // Synchronous alloc-record-submit-wait helper (load-time / occasional
-    // work: uploads, downloads, storage growth). Submits to submitQueue(),
-    // bracketed by recordGlobalBarrier() on both sides.
+    // Synchronous alloc-record-submit-wait helper for one-shot work (uploads,
+    // downloads, edits, storage growth), not the per-frame recording path.
+    // Submits to submitQueue(), bracketed by recordGlobalBarrier() on both
+    // sides.
     void immediateSubmit(const std::function<void(VkCommandBuffer)> & record);
 
     // The one queue every Sabercat submission goes to except present()'s:
@@ -494,7 +495,8 @@ class Device
 
     // Always Sabercat-owned, even over a borrowed device: the allocator is
     // deliberately not part of the shared context (see docs/library.md), and the
-    // transfer pool is a load-time-only helper.
+    // transfer pool serves synchronous one-shot submissions (uploads,
+    // downloads, edits, storage growth), not the per-frame recording path.
     VmaAllocator m_allocator = VK_NULL_HANDLE;
     VkCommandPool m_transferPool = VK_NULL_HANDLE;
 
