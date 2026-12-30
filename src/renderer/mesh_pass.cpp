@@ -7,6 +7,7 @@
 #include <cmath>
 #include <cstring>
 #include <limits>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -23,6 +24,7 @@
 #include "sabercat/pipeline.h"
 #include "sabercat/shader_compiler.h"
 #include "sabercat/vk_check.h"
+#include "submit_util.h"
 
 namespace sabercat
 {
@@ -1146,18 +1148,24 @@ void MeshPass::ensureMaterialSets()
     m_materialSetsValid = true;
 }
 
+// Records `record` into a one-shot command buffer from m_commandPool, submits it and
+// waits on m_fence. If the wait fails and vkQueueWaitIdle cannot drain the queue, the
+// command buffer may still be pending: it is leaked (not freed), m_commandPool is
+// retired so it is never reset again, and the wait failure is thrown. The member fence
+// is not released on that path; it stays owned by the pass and is destroyed at teardown.
 void MeshPass::submitAndWait(const std::function<void(VkCommandBuffer)> & record, const char * what)
 {
-    VK_CHECK(vkResetCommandPool(m_vk, m_commandPool, 0), "Failed to reset MeshPass command pool");
+    resetPoolUnlessRetired(m_vk, m_commandPool, "Failed to reset MeshPass command pool");
 
-    CommandBuffer cmd(m_vk, m_commandPool);
-    cmd.begin(VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT);
-    Device::recordGlobalBarrier(cmd.getHandle()); // queue contract, see Device
-    record(cmd.getHandle());
-    Device::recordGlobalBarrier(cmd.getHandle());
-    cmd.end();
+    // Owned by pointer so the leak path can release it without running its destructor.
+    std::unique_ptr<CommandBuffer> cmd = std::make_unique<CommandBuffer>(m_vk, m_commandPool);
+    cmd->begin(VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT);
+    Device::recordGlobalBarrier(cmd->getHandle()); // queue contract, see Device
+    record(cmd->getHandle());
+    Device::recordGlobalBarrier(cmd->getHandle());
+    cmd->end();
 
-    VkCommandBuffer handle = cmd.getHandle();
+    VkCommandBuffer handle = cmd->getHandle();
     VkSubmitInfo submitInfo{};
     submitInfo.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
     submitInfo.commandBufferCount = 1;
@@ -1165,8 +1173,15 @@ void MeshPass::submitAndWait(const std::function<void(VkCommandBuffer)> & record
     VK_CHECK(vkResetFences(m_vk, 1, &m_fence), "Failed to reset MeshPass fence");
     VK_CHECK(vkQueueSubmit(m_device.submitQueue(), 1, &submitInfo, m_fence),
              std::string("Failed to submit ") + what);
-    VK_CHECK(vkWaitForFences(m_vk, 1, &m_fence, VK_TRUE, UINT64_MAX),
-             std::string("Failed to wait for ") + what);
+    const VkResult waited = vkWaitForFences(m_vk, 1, &m_fence, VK_TRUE, UINT64_MAX);
+    if (waited != VK_SUCCESS && vkQueueWaitIdle(m_device.submitQueue()) != VK_SUCCESS)
+    {
+        // The queue cannot be drained, so the command buffer may still be pending; freeing
+        // it would be invalid. Leak it and retire the pool it was allocated from.
+        (void)cmd.release();
+        retirePool(m_commandPool);
+    }
+    VK_CHECK(waited, std::string("Failed to wait for ") + what);
 }
 
 namespace

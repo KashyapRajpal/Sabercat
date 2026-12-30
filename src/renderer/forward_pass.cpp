@@ -8,6 +8,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstring>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -24,6 +25,7 @@
 #include "sabercat/render_config.h"
 #include "sabercat/shader_compiler.h"
 #include "sabercat/vk_check.h"
+#include "submit_util.h"
 
 namespace sabercat
 {
@@ -1480,8 +1482,7 @@ void ForwardPass::computeRayDepthForm(const CanonicalGaussianBufferViews & views
     // Views can change every call (a different loaded cloud), so always rebind.
     bindRayFormDescriptors(views);
 
-    VK_CHECK(vkResetCommandPool(dev, m_commandPool, 0),
-             "Failed to reset ForwardPass command pool");
+    resetPoolUnlessRetired(dev, m_commandPool, "Failed to reset ForwardPass command pool");
     submitAndWait([&](CommandBuffer & cmd) { recordRayFormDispatch(cmd, camera); },
                   "ray-depth form");
 
@@ -2264,7 +2265,7 @@ void ForwardPass::run(const CanonicalGaussianBufferViews & views,
                                           VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
     }
 
-    VK_CHECK(vkResetCommandPool(dev, m_commandPool, 0), "Failed to reset ForwardPass command pool");
+    resetPoolUnlessRetired(dev, m_commandPool, "Failed to reset ForwardPass command pool");
 
     // -- One submission: project, the tile-count scan, then every instance-
     // sized stage, all sized on the GPU (see the class comment). The
@@ -2749,19 +2750,25 @@ void ForwardPass::recordInstanceStages(CommandBuffer & cmd, const CameraUniforms
     stamp(handle, kStampResolve);
 }
 
+// Records `record` into a one-shot command buffer from m_commandPool, submits it and
+// waits on m_fence. If the wait fails and vkQueueWaitIdle cannot drain the queue, the
+// command buffer may still be pending: it is leaked (not freed), m_commandPool is
+// retired so it is never reset again, and the wait failure is thrown. The member fence
+// is not released on that path; it stays owned by the pass and is destroyed at teardown.
 void ForwardPass::submitAndWait(const std::function<void(CommandBuffer &)> & record,
                                 const char * what)
 {
     VkDevice dev = m_device.handle();
 
-    CommandBuffer cmd(dev, m_commandPool);
-    cmd.begin(VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT);
-    Device::recordGlobalBarrier(cmd.getHandle()); // see Device: queue contract
-    record(cmd);
-    Device::recordGlobalBarrier(cmd.getHandle()); // see Device: queue contract
-    cmd.end();
+    // Owned by pointer so the leak path can release it without running its destructor.
+    std::unique_ptr<CommandBuffer> cmd = std::make_unique<CommandBuffer>(dev, m_commandPool);
+    cmd->begin(VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT);
+    Device::recordGlobalBarrier(cmd->getHandle()); // see Device: queue contract
+    record(*cmd);
+    Device::recordGlobalBarrier(cmd->getHandle()); // see Device: queue contract
+    cmd->end();
 
-    VkCommandBuffer handle = cmd.getHandle();
+    VkCommandBuffer handle = cmd->getHandle();
     VkSubmitInfo submitInfo{};
     submitInfo.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
     submitInfo.commandBufferCount = 1;
@@ -2769,8 +2776,15 @@ void ForwardPass::submitAndWait(const std::function<void(CommandBuffer &)> & rec
     VK_CHECK(vkResetFences(dev, 1, &m_fence), "Failed to reset ForwardPass fence");
     VK_CHECK(vkQueueSubmit(m_device.submitQueue(), 1, &submitInfo, m_fence),
              std::string("Failed to submit ") + what);
-    VK_CHECK(vkWaitForFences(dev, 1, &m_fence, VK_TRUE, UINT64_MAX),
-             std::string("Failed to wait for ") + what);
+    const VkResult waited = vkWaitForFences(dev, 1, &m_fence, VK_TRUE, UINT64_MAX);
+    if (waited != VK_SUCCESS && vkQueueWaitIdle(m_device.submitQueue()) != VK_SUCCESS)
+    {
+        // The queue cannot be drained, so the command buffer may still be pending; freeing
+        // it would be invalid. Leak it and retire the pool it was allocated from.
+        (void)cmd.release();
+        retirePool(m_commandPool);
+    }
+    VK_CHECK(waited, std::string("Failed to wait for ") + what);
 }
 
 void ForwardPass::prepareOutputForRead(VkCommandBuffer cmd)
@@ -2804,8 +2818,7 @@ void ForwardPass::downloadImageBytes(Image & image, void * dst, VkDeviceSize byt
                              &stagingAllocation, &info),
              "Failed to create image readback staging buffer");
 
-    VK_CHECK(vkResetCommandPool(dev, m_commandPool, 0),
-             "Failed to reset ForwardPass command pool");
+    resetPoolUnlessRetired(dev, m_commandPool, "Failed to reset ForwardPass command pool");
     submitAndWait(
         [&](CommandBuffer & cmd)
         {
