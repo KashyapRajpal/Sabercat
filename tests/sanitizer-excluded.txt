@@ -7,17 +7,5 @@
 # ignored. The workflow joins the names into one ctest -E regex. Applies to the
 # sanitizer jobs only: the normal local and release runs still run every test.
 
-# Mesa lavapipe (the software Vulkan driver the CI jobs use) lacks some capabilities
-# these tests assume. They are not sanitizer findings: the local ASan runs on lavapipe
-# produced no sanitizer report in any of them. Each needs a per-capability skip
-# inside the test, so it can run under the sanitizers.
-compute_test             # dispatches 65536 groups, above lavapipe's 65535 limit; to be fixed before 1.2.1
-device_test              # expects VK_KHR_fragment_shading_rate, which lavapipe lacks; to be fixed before 1.2.1
-edit_test                # case N allocates over lavapipe's 2 GiB allocation limit; to be fixed before 1.2.1
-mesh_composite_test      # needs the depth MAX resolve mode, which lavapipe lacks; to be fixed before 1.2.1
-mesh_glass_test          # needs the depth MAX resolve mode, and is slow under ASan; to be fixed before 1.2.1
-mesh_lit_test            # needs the depth MAX resolve mode; to be fixed before 1.2.1
-mesh_oit_test            # needs the depth MAX resolve mode, and is slow under ASan; to be fixed before 1.2.1
-mesh_render_test         # needs the depth MAX resolve mode and a looser numeric tolerance on lavapipe; to be fixed before 1.2.1
-mesh_shadow_test         # its 1M-triangle BLAS timing bound fails on lavapipe under ASan; to be fixed before 1.2.1
-mesh_sortmodes_test      # needs the depth MAX resolve mode; to be fixed before 1.2.1
+# No test is excluded at present: the lavapipe-dependent cases skip themselves.
+# Add a line per test: name, then "# reason".
