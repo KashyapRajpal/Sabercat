@@ -60,15 +60,70 @@ namespace
 
 thread_local std::string g_lastError;
 
-SabercatResult fail(SabercatResult code, const std::string & message)
+// Records the message as the last error and returns code. If the message cannot
+// be stored, the last error is left empty and code is still returned.
+SabercatResult fail(SabercatResult code, const std::string & message) noexcept
 {
-    g_lastError = message;
+    try
+    {
+        g_lastError = message;
+    }
+    catch (...)
+    {
+        g_lastError.clear();
+    }
     return code;
+}
+
+// Literal-message overload: nothing is allocated in the caller, so the
+// allocation (if any) happens inside the try block above.
+SabercatResult fail(SabercatResult code, const char * message) noexcept
+{
+    try
+    {
+        g_lastError = message;
+    }
+    catch (...)
+    {
+        g_lastError.clear();
+    }
+    return code;
+}
+
+// Records "prefix<index>suffix" as the last error, built inside a try block.
+SabercatResult failIndexed(SabercatResult code, const char * prefix, std::size_t index,
+                           const char * suffix) noexcept
+{
+    try
+    {
+        return fail(code, std::string(prefix) + std::to_string(index) + suffix);
+    }
+    catch (...)
+    {
+        g_lastError.clear();
+        return code;
+    }
+}
+
+// Records "where: what" as the last error. Builds the message inside a try
+// block, so an allocation failure in a catch handler cannot escape.
+SabercatResult failWith(SabercatResult code, const char * where, const char * what) noexcept
+{
+    try
+    {
+        return fail(code, std::string(where) + ": " + what);
+    }
+    catch (...)
+    {
+        g_lastError.clear();
+        return code;
+    }
 }
 
 // Runs `body`, translating exceptions: std::invalid_argument (the
 // borrowed-device/buffer checks) into SABERCAT_ERROR_INVALID_ARGUMENT,
-// anything else into SABERCAT_ERROR_RUNTIME.
+// anything else into SABERCAT_ERROR_RUNTIME. The error path itself never
+// throws, so no exception can leave an extern "C" entry point through here.
 template <typename F>
 SabercatResult guarded(const char * where, F && body)
 {
@@ -78,15 +133,15 @@ SabercatResult guarded(const char * where, F && body)
     }
     catch (const std::invalid_argument & e)
     {
-        return fail(SABERCAT_ERROR_INVALID_ARGUMENT, std::string(where) + ": " + e.what());
+        return failWith(SABERCAT_ERROR_INVALID_ARGUMENT, where, e.what());
     }
     catch (const std::exception & e)
     {
-        return fail(SABERCAT_ERROR_RUNTIME, std::string(where) + ": " + e.what());
+        return failWith(SABERCAT_ERROR_RUNTIME, where, e.what());
     }
     catch (...)
     {
-        return fail(SABERCAT_ERROR_RUNTIME, std::string(where) + ": unknown exception");
+        return failWith(SABERCAT_ERROR_RUNTIME, where, "unknown exception");
     }
 }
 
@@ -1600,9 +1655,8 @@ SabercatResult sabercat_renderer_set_lights(SabercatRenderer * renderer, const S
     {
         if (lightAt(i).struct_size != stride || lightAt(i).type > SABERCAT_LIGHT_RECT)
         {
-            return fail(SABERCAT_ERROR_INVALID_ARGUMENT,
-                        "sabercat_renderer_set_lights: light " + std::to_string(i)
-                            + " has a struct_size differing from lights[0]'s or an unknown type");
+            return failIndexed(SABERCAT_ERROR_INVALID_ARGUMENT, "sabercat_renderer_set_lights: light ", i,
+                                " has a struct_size differing from lights[0]'s or an unknown type");
         }
     }
     return guarded("sabercat_renderer_set_lights",
@@ -1817,8 +1871,7 @@ SabercatResult sabercat_renderer_load_meshes(SabercatRenderer * renderer, const 
     }
     if (!renderer->renderer->meshesSupported())
     {
-        return fail(SABERCAT_ERROR_UNSUPPORTED,
-                    std::string("sabercat_renderer_load_meshes: ") + kMeshUnsupportedDetail);
+        return failWith(SABERCAT_ERROR_UNSUPPORTED, "sabercat_renderer_load_meshes", kMeshUnsupportedDetail);
     }
     return guarded("sabercat_renderer_load_meshes",
                    [&]
@@ -1846,8 +1899,7 @@ SabercatResult sabercat_renderer_add_meshes(SabercatRenderer * renderer,
     }
     if (!renderer->renderer->meshesSupported())
     {
-        return fail(SABERCAT_ERROR_UNSUPPORTED,
-                    std::string("sabercat_renderer_add_meshes: ") + kMeshUnsupportedDetail);
+        return failWith(SABERCAT_ERROR_UNSUPPORTED, "sabercat_renderer_add_meshes", kMeshUnsupportedDetail);
     }
     return guarded("sabercat_renderer_add_meshes",
                    [&]
@@ -1899,9 +1951,9 @@ SabercatResult sabercat_renderer_set_mesh_instance_transform(SabercatRenderer * 
     }
     if (instance >= renderer->renderer->meshInstanceCount())
     {
-        return fail(SABERCAT_ERROR_INVALID_ARGUMENT,
-                    "sabercat_renderer_set_mesh_instance_transform: instance "
-                        + std::to_string(instance) + " is out of range");
+        return failIndexed(SABERCAT_ERROR_INVALID_ARGUMENT,
+                           "sabercat_renderer_set_mesh_instance_transform: instance ", instance,
+                           " is out of range");
     }
     return guarded("sabercat_renderer_set_mesh_instance_transform",
                    [&]
@@ -1921,9 +1973,9 @@ SabercatResult sabercat_renderer_set_mesh_instance_visible(SabercatRenderer * re
     }
     if (instance >= renderer->renderer->meshInstanceCount())
     {
-        return fail(SABERCAT_ERROR_INVALID_ARGUMENT,
-                    "sabercat_renderer_set_mesh_instance_visible: instance "
-                        + std::to_string(instance) + " is out of range");
+        return failIndexed(SABERCAT_ERROR_INVALID_ARGUMENT,
+                           "sabercat_renderer_set_mesh_instance_visible: instance ", instance,
+                           " is out of range");
     }
     return guarded("sabercat_renderer_set_mesh_instance_visible",
                    [&]
