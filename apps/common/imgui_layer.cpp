@@ -11,6 +11,43 @@
 #include <imgui_impl_glfw.h>
 #include <imgui_impl_vulkan.h>
 
+#include <utility>
+
+namespace
+{
+
+// Runs `undo` when it goes out of scope, unless disarm() was called first. init()
+// uses one per completed setup step, so a throw undoes exactly those steps, in
+// reverse order of creation.
+template <typename Undo>
+class ScopeGuard
+{
+public:
+    explicit ScopeGuard(Undo undo) : m_undo(std::move(undo)) {}
+
+    ~ScopeGuard()
+    {
+        if (m_armed)
+        {
+            m_undo();
+        }
+    }
+
+    ScopeGuard(const ScopeGuard &) = delete;
+    ScopeGuard & operator=(const ScopeGuard &) = delete;
+
+    void disarm() noexcept
+    {
+        m_armed = false;
+    }
+
+private:
+    Undo m_undo;
+    bool m_armed = true;
+};
+
+} // namespace
+
 namespace sabercat::app
 {
 
@@ -33,13 +70,21 @@ void ImGuiLayer::init(GLFWwindow * window, Renderer & renderer)
     imguiPoolInfo.maxSets = 8;
     imguiPoolInfo.poolSizeCount = 1;
     imguiPoolInfo.pPoolSizes = imguiPoolSizes;
-    VK_CHECK(vkCreateDescriptorPool(renderer.device(), &imguiPoolInfo, nullptr, &m_pool),
+    VkDescriptorPool poolHandle = VK_NULL_HANDLE;
+    VK_CHECK(vkCreateDescriptorPool(renderer.device(), &imguiPoolInfo, nullptr, &poolHandle),
             "Failed to create Dear ImGui descriptor pool");
+
+    // Owns the pool from here on. It is destroyed when this local goes out of
+    // scope, unless it was moved into m_pool at the end of init().
+    decltype(m_pool) pool(poolHandle, PoolDeleter{renderer.device()});
 
     IMGUI_CHECKVERSION();
     ImGui::CreateContext();
+    ScopeGuard contextGuard([] { ImGui::DestroyContext(); });
     ImGui::StyleColorsDark();
+
     ImGui_ImplGlfw_InitForVulkan(window, true);
+    ScopeGuard glfwGuard([] { ImGui_ImplGlfw_Shutdown(); });
 
     VkFormat colorFormat = renderer.swapchainFormat();
     VkPipelineRenderingCreateInfo pipelineRenderingInfo{};
@@ -53,17 +98,35 @@ void ImGuiLayer::init(GLFWwindow * window, Renderer & renderer)
     initInfo.Device = renderer.device();
     initInfo.QueueFamily = renderer.graphicsQueueFamily();
     initInfo.Queue = renderer.graphicsQueue();
-    initInfo.DescriptorPool = m_pool;
+    initInfo.DescriptorPool = pool.get();
     initInfo.MinImageCount = 2;
     initInfo.ImageCount = 2;
     initInfo.UseDynamicRendering = true;
     initInfo.PipelineRenderingCreateInfo = pipelineRenderingInfo;
     initInfo.CheckVkResultFn = checkVkResult;
+    // The guard is armed before the call because ImGui_ImplVulkan_Init can throw
+    // (through checkVkResult) after it has already allocated its backend data.
+    // That data exists only once BackendRendererUserData is set, so the undo
+    // checks it first.
+    ScopeGuard vulkanGuard([]
+                           {
+                               if (ImGui::GetIO().BackendRendererUserData != nullptr)
+                               {
+                                   ImGui_ImplVulkan_Shutdown();
+                               }
+                           });
     ImGui_ImplVulkan_Init(&initInfo);
-    m_initialized = true;
 
     renderer.setUiRenderCallback([](VkCommandBuffer cmd)
                                  { ImGui_ImplVulkan_RenderDrawData(ImGui::GetDrawData(), cmd); });
+
+    // Every step succeeded: keep them. Undo runs in reverse order of creation
+    // on the throw paths above, and never runs from here on.
+    vulkanGuard.disarm();
+    glfwGuard.disarm();
+    contextGuard.disarm();
+    m_pool = std::move(pool);
+    m_initialized = true;
 }
 
 void ImGuiLayer::beginFrame()
@@ -75,6 +138,11 @@ void ImGuiLayer::beginFrame()
 
 void ImGuiLayer::shutdown(Renderer & renderer)
 {
+    // Clear the UI callback first, so a present() after this call draws no UI and
+    // never calls into the backend torn down below. An empty function is always
+    // accepted, so this runs whether or not init() completed.
+    renderer.setUiRenderCallback({});
+
     // Dear ImGui's Vulkan backend owns real device resources (font texture,
     // pipeline) that must be destroyed before Device::shutdown() frees the
     // VmaAllocator/VkDevice they depend on -- the same ordering hazard fixed
@@ -85,13 +153,11 @@ void ImGuiLayer::shutdown(Renderer & renderer)
         ImGui_ImplVulkan_Shutdown();
         ImGui_ImplGlfw_Shutdown();
         ImGui::DestroyContext();
+        m_initialized = false;
     }
-    if (m_pool != VK_NULL_HANDLE)
-    {
-        vkDestroyDescriptorPool(renderer.device(), m_pool, nullptr);
-    }
-    m_pool = VK_NULL_HANDLE;
-    m_initialized = false;
+    // Destroys the pool on the device that created it. A null pool is a no-op,
+    // so a second shutdown() does nothing.
+    m_pool.reset();
 }
 
 } // namespace sabercat::app
