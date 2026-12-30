@@ -105,6 +105,13 @@ GpuSupport querySupport(VkPhysicalDevice gpu)
     return s;
 }
 
+// Whether the GPU offers the attachment bit of VK_KHR_fragment_shading_rate, the
+// only shading-rate support Sabercat enables.
+bool shadingRateOnGpu(const GpuSupport & s)
+{
+    return s.shadingRateExtension && s.shadingRate.attachmentFragmentShadingRate == VK_TRUE;
+}
+
 // Runs fn. Returns true if it threw, with the exception's message in `what`.
 bool throwsMessage(const std::function<void()> & fn, std::string & what)
 {
@@ -267,8 +274,7 @@ void testDeviceState(Device & device)
     check(f.sampledImageNonUniformIndexing == nonUniformSupported
               && device.enabledFeatures().sampledImageNonUniformIndexing == nonUniformSupported,
           "sampledImageNonUniformIndexing must match the GPU and the enabled declaration");
-    const bool shadingRateSupported = s.shadingRateExtension
-                                      && s.shadingRate.attachmentFragmentShadingRate == VK_TRUE;
+    const bool shadingRateSupported = shadingRateOnGpu(s);
     check(f.fragmentShadingRate == shadingRateSupported
               && device.enabledFeatures().fragmentShadingRate == shadingRateSupported,
           "fragmentShadingRate must match the GPU and the enabled declaration");
@@ -472,10 +478,13 @@ void testRequirements(Device & device)
                                  DeviceRequirements::Need::IfSupported});
     const EnabledDeviceFeatures e = all.enabled();
     check(e.apiVersion == kRequiredVulkanApiVersion, "requirements apiVersion must be 1.4");
-    // Meshes IfSupported on this GPU: the mesh bits are enabled exactly as the device reports them.
+    // Meshes IfSupported: every mesh bit the GPU supports is enabled. The shading-rate
+    // attachment is enabled exactly when the GPU offers it.
+    const bool shadingRateSupported = shadingRateOnGpu(querySupport(gpu));
     check(e.dynamicRendering && e.fragmentStoresAndAtomics && e.samplerAnisotropy
-              && e.independentBlend && e.fragmentShadingRate && e.sampledImageNonUniformIndexing,
-          "meshes IfSupported must enable every mesh bit on this GPU");
+              && e.independentBlend && e.sampledImageNonUniformIndexing
+              && e.fragmentShadingRate == shadingRateSupported,
+          "meshes IfSupported must enable every mesh bit the GPU supports");
     check(!e.reserved0 && !e.reserved1 && !e.reserved2,
           "the reserved EnabledDeviceFeatures bits must stay false");
     const auto * allFeatures = static_cast<const VkPhysicalDeviceFeatures2 *>(all.featureChain());
@@ -486,7 +495,18 @@ void testRequirements(Device & device)
     {
         shadingExtensionRequested |= std::strcmp(ext, VK_KHR_FRAGMENT_SHADING_RATE_EXTENSION_NAME) == 0;
     }
-    check(shadingExtensionRequested, "meshes IfSupported must request VK_KHR_fragment_shading_rate");
+    if (shadingRateSupported)
+    {
+        check(shadingExtensionRequested, "meshes IfSupported must request VK_KHR_fragment_shading_rate");
+    }
+    else
+    {
+        // Requesting an extension the GPU lacks would make vkCreateDevice fail.
+        check(!shadingExtensionRequested,
+              "meshes IfSupported must not request VK_KHR_fragment_shading_rate when the GPU lacks it");
+        std::cout << "[SKIP] meshes IfSupported must request VK_KHR_fragment_shading_rate: this GPU "
+                     "does not offer it, checked that it is not requested instead\n";
+    }
     check(e.shaderBufferFloat32AtomicAdd == device.features().shaderBufferFloat32AtomicAdd,
           "requirements must enable the atomic float exactly as Device does");
     check(e.rayQuery == device.features().rayQuery,
@@ -595,7 +615,8 @@ void testMeshDeclarations(Device & owner)
           "requireMeshRendering must pass on the model A owner");
 
     // A second device on the same family that never enabled VK_KHR_fragment_shading_rate.
-    // Declaring fragmentShadingRate on it is a lie that adopt() must catch.
+    // Declaring fragmentShadingRate on it is a lie that adopt() must catch. On a GPU without
+    // the extension, the support check rejects the declaration first and names the GPU.
     {
         DeviceRequirements plain(gpu, {DeviceRequirements::Need::None, DeviceRequirements::Need::None,
                                        DeviceRequirements::Need::None, DeviceRequirements::Need::None});
@@ -606,9 +627,18 @@ void testMeshDeclarations(Device & owner)
         EnabledDeviceFeatures lie = plain.enabled();
         lie.fragmentShadingRate = true;
         Device rejected;
+        const bool shadingRateSupported = shadingRateOnGpu(querySupport(gpu));
+        const std::string expected = shadingRateSupported
+                                         ? "vkCmdSetFragmentShadingRateKHR"
+                                         : "does not support VK_KHR_fragment_shading_rate";
         check(throwsMessage([&] { rejected.adopt(plainContext, lie); }, what)
-                  && what.find("vkCmdSetFragmentShadingRateKHR") != std::string::npos,
+                  && what.find(expected) != std::string::npos,
               "adopt() must reject fragmentShadingRate when VK_KHR_fragment_shading_rate is not enabled");
+        if (!shadingRateSupported)
+        {
+            std::cout << "[SKIP] adopt() rejection through the enabled-extension check: this GPU "
+                         "lacks VK_KHR_fragment_shading_rate, so the support check rejects first\n";
+        }
         check(rejected.handle() == VK_NULL_HANDLE,
               "a rejected adopt() must leave the Device without a context");
         rejected.shutdown();
