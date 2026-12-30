@@ -340,6 +340,16 @@ if(NOT TARGET nlohmann_json::nlohmann_json)
     FetchContent_MakeAvailable(nlohmann_json)
 endif()
 
+# MSVC reads source files and narrow string literals in the active code page unless told
+# otherwise, so a build folder with a non-ASCII name would corrupt the shader-directory
+# defines. Sabercat's own targets (the library, apps, examples and tests below) compile as
+# UTF-8. Dependencies configured above may also pick the flag up (it is added globally), which
+# is harmless: no dependency source has non-ASCII bytes. Not propagated to consumers of the
+# installed package.
+if(MSVC)
+    add_compile_options("$<$<COMPILE_LANGUAGE:C,CXX>:/utf-8>")
+endif()
+
 # Main library
 add_library(sabercat
     src/renderer/renderer.cpp
