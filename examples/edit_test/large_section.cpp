@@ -13,6 +13,7 @@
 
 #include <glm/glm.hpp>
 
+#include <algorithm>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -63,12 +64,55 @@ bool exactlyEqual(const glm::dvec3 & v, double x)
     return v.x == x && v.y == x && v.z == x;
 }
 
+// The largest single buffer allocateGPU makes for `count` Gaussians with no optional
+// relight streams: the largest of the core streams, which is the SH color buffer
+// (kShCoefficientsPerGaussian entries of kShStride bytes per Gaussian).
+VkDeviceSize largestCoreBuffer(size_t count)
+{
+    const VkDeviceSize n = static_cast<VkDeviceSize>(count);
+    const VkDeviceSize sh = n * static_cast<VkDeviceSize>(kShCoefficientsPerGaussian) * kShStride;
+    return std::max({n * kMeansStride, n * kScalesStride, n * kRotationsStride, sh,
+                     n * kOpacityStride});
+}
+
+// The largest allocation the device accepts in one piece: maxMemoryAllocationSize, and no
+// more than the device's largest memory heap.
+VkDeviceSize singleAllocationLimit(const Device & device)
+{
+    VkPhysicalDeviceMaintenance3Properties maintenance{};
+    maintenance.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_3_PROPERTIES;
+    VkPhysicalDeviceProperties2 properties{};
+    properties.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+    properties.pNext = &maintenance;
+    vkGetPhysicalDeviceProperties2(device.physicalDevice(), &properties);
+
+    VkPhysicalDeviceMemoryProperties memory{};
+    vkGetPhysicalDeviceMemoryProperties(device.physicalDevice(), &memory);
+    VkDeviceSize largestHeap = 0;
+    for (uint32_t i = 0; i < memory.memoryHeapCount; ++i)
+    {
+        largestHeap = std::max(largestHeap, memory.memoryHeaps[i].size);
+    }
+    return std::min(maintenance.maxMemoryAllocationSize, largestHeap);
+}
+
 } // namespace
 
 void checkLarge(Device & device)
 {
     const auto start = std::chrono::steady_clock::now();
     const uint32_t count = static_cast<uint32_t>(kLargeCount);
+
+    // A device whose single-allocation limit is below the SH color buffer cannot hold this
+    // case; it is skipped rather than failed.
+    const VkDeviceSize needed = largestCoreBuffer(kLargeCount);
+    const VkDeviceSize limit = singleAllocationLimit(device);
+    if (needed > limit)
+    {
+        std::printf("[SKIP] case N: needs %llu bytes in one allocation, device limit is %llu\n",
+                    static_cast<unsigned long long>(needed), static_cast<unsigned long long>(limit));
+        return;
+    }
 
     std::unique_ptr<GaussianCloud> cloud;
     try
