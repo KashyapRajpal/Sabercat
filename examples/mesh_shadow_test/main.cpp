@@ -20,7 +20,9 @@
 //
 // Timings (Release only, printed): the 1M-triangle BLAS build and the TLAS rebuild, measured as the
 // wall clock of a forward() after the change minus a steady forward(). The BLAS number fails the
-// test only above 15 ms (plan 9.2 target 10 ms); the TLAS number is printed and never fails.
+// test only above 15 ms (plan 9.2 target 10 ms), and not on a CPU (software) device or in an
+// AddressSanitizer build, where the bound is skipped and the build still runs. The TLAS number is
+// printed and never fails.
 
 #include <glm/glm.hpp>
 #include <glm/gtc/matrix_transform.hpp>
@@ -63,6 +65,20 @@ constexpr double kSlack = 1e-6;   // float slack on a near-tie interval
 constexpr double kPcssBound = 0.08;
 constexpr double kBlasTargetMs = 10.0;
 constexpr double kBlasFailMs = 15.0;
+
+// Sanitizer builds (GCC and Clang with -fsanitize=address, and MSVC /fsanitize=address) run the
+// build several times slower, so the BLAS timing bound does not apply to them.
+#if defined(__SANITIZE_ADDRESS__)
+constexpr bool kAddressSanitizerBuild = true;
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer)
+constexpr bool kAddressSanitizerBuild = true;
+#else
+constexpr bool kAddressSanitizerBuild = false;
+#endif
+#else
+constexpr bool kAddressSanitizerBuild = false;
+#endif
 
 constexpr float kFloorY = -0.5f;
 constexpr float kFloorHalf = 4.0f;
@@ -1093,6 +1109,14 @@ MeshScene gridScene(uint32_t nx, uint32_t nz)
     return b.scene;
 }
 
+// True when the renderer runs on a CPU (software) Vulkan device, such as lavapipe.
+bool isSoftwareDevice(const Renderer & renderer)
+{
+    VkPhysicalDeviceProperties properties{};
+    vkGetPhysicalDeviceProperties(renderer.physicalDevice(), &properties);
+    return properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU;
+}
+
 void caseTimings()
 {
     std::printf("== acceleration structure timings (1M triangles) ==\n");
@@ -1137,7 +1161,14 @@ void caseTimings()
     {
         std::printf("  Release: BLAS %.3f ms vs target %.1f ms: %s; TLAS %.4f ms vs target 0.1 ms (printed, not gated)\n",
                     blasMs, kBlasTargetMs, blasMs <= kBlasTargetMs ? "PASS" : "OVER TARGET", tlasMs);
-        check(blasMs <= kBlasFailMs, strf("1M-triangle BLAS build %.3f ms <= %.1f ms", blasMs, kBlasFailMs));
+        if (kAddressSanitizerBuild || isSoftwareDevice(*r))
+        {
+            std::printf("[SKIP] BLAS build timing bound: software device or sanitizer build\n");
+        }
+        else
+        {
+            check(blasMs <= kBlasFailMs, strf("1M-triangle BLAS build %.3f ms <= %.1f ms", blasMs, kBlasFailMs));
+        }
     }
     else
     {

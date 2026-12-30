@@ -2006,6 +2006,27 @@ void caseMsaaSeam()
     tier2Check("MSAA 4 seam (mesh-only)", *renderer, image, {}, camera, seam, 4, SortMode::Default, true);
 }
 
+// True in an AddressSanitizer build, whose instrumentation makes wall-clock timing meaningless.
+#if defined(__SANITIZE_ADDRESS__)
+constexpr bool kAddressSanitizerBuild = true;
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer)
+constexpr bool kAddressSanitizerBuild = true;
+#else
+constexpr bool kAddressSanitizerBuild = false;
+#endif
+#else
+constexpr bool kAddressSanitizerBuild = false;
+#endif
+
+// True when the renderer runs on a CPU (software) Vulkan device, such as lavapipe.
+bool isSoftwareDevice(const Renderer & renderer)
+{
+    VkPhysicalDeviceProperties properties{};
+    vkGetPhysicalDeviceProperties(renderer.physicalDevice(), &properties);
+    return properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU;
+}
+
 // Performance (Release only): the transparent merge (generate, bin, sort, raster) per 1M fragments,
 // measured as the forward time with the quads visible minus the same frame with them invisible,
 // both over kPerfFrames after kPerfWarmup. The stage timings cover the ForwardPass submission,
@@ -2094,6 +2115,10 @@ void casePerformance()
         if (!std::isfinite(perMillion))
         {
             std::printf("  [SKIP] stage timings are not valid on this device\n");
+        }
+        else if (perMillion > kPerfGateFactor * size.target && (kAddressSanitizerBuild || isSoftwareDevice(*renderer)))
+        {
+            std::printf("  [SKIP] timing gate: software device or sanitizer build\n");
         }
         else if (perMillion > kPerfGateFactor * size.target)
         {
