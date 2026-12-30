@@ -12,6 +12,7 @@
 // chain, Buffer::view(offset) for descriptors and partial downloads, a
 // large run, and ShaderCompiler's rejections.
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <exception>
@@ -85,6 +86,10 @@ class ComputeTest
     explicit ComputeTest(Device & device)
         : m_device(device), m_compiler(device.handle())
     {
+        VkPhysicalDeviceProperties properties{};
+        vkGetPhysicalDeviceProperties(device.physicalDevice(), &properties);
+        m_maxGroupsX = properties.limits.maxComputeWorkGroupCount[0];
+
         VkCommandPoolCreateInfo poolInfo{};
         poolInfo.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
         poolInfo.flags = VK_COMMAND_POOL_CREATE_TRANSIENT_BIT;
@@ -165,6 +170,8 @@ class ComputeTest
     Kernel & countGroups() { return m_countGroups; }
     ShaderCompiler & compiler() { return m_compiler; }
     Device & device() { return m_device; }
+    // The device's limit on the X group count of one dispatch.
+    uint32_t maxGroupsX() const { return m_maxGroupsX; }
 
   private:
     Kernel makeKernel(const std::string & name, uint32_t pushSize)
@@ -195,6 +202,7 @@ class ComputeTest
     Device & m_device;
     ShaderCompiler m_compiler;
     VkCommandPool m_pool = VK_NULL_HANDLE;
+    uint32_t m_maxGroupsX = 0;
     Kernel m_double, m_addOne, m_affine, m_countGroups;
 };
 
@@ -403,6 +411,26 @@ void testCopyAndViews(ComputeTest & t)
                  "bound at offset 256 B touches exactly elements 64..255\n";
 }
 
+// Dispatches `kernel` over the first `elements` ints of `buffer`. The device caps
+// the X group count of one dispatch at maxComputeWorkGroupCount[0], so a longer
+// run is split into consecutive dispatches, each bound to a view that starts at
+// its first element. The kernels index with SV_DispatchThreadID from the start
+// of their binding, so each dispatch covers exactly its own range. A run within
+// the cap is a single dispatch over the whole buffer.
+void dispatchElements(ComputeTest & t, Kernel & kernel, Buffer & buffer, uint32_t elements,
+                      const void * pushData, uint32_t pushSize)
+{
+    const uint32_t groups = elements / kWorkgroupSize;
+    const uint32_t maxGroups = t.maxGroupsX();
+    for (uint32_t first = 0; first < groups; first += maxGroups)
+    {
+        const uint32_t chunk = std::min(maxGroups, groups - first);
+        const VkDeviceSize offset = VkDeviceSize(first) * kWorkgroupSize * sizeof(int32_t);
+        const VkDeviceSize range = VkDeviceSize(chunk) * kWorkgroupSize * sizeof(int32_t);
+        t.dispatch(kernel, buffer.handle(), offset, range, pushData, pushSize, chunk);
+    }
+}
+
 // Scale: 4 Mi ints through two chained dispatches, every element checked.
 void testLarge(ComputeTest & t)
 {
@@ -415,10 +443,17 @@ void testLarge(ComputeTest & t)
     }
     Buffer buffer(device, n * sizeof(int32_t));
     buffer.upload(src.data(), n * sizeof(int32_t));
-    t.dispatch(t.addOne(), buffer.handle(), 0, buffer.size(), nullptr, 0, n / kWorkgroupSize);
+    const uint32_t groups = n / kWorkgroupSize;
+    if (groups > t.maxGroupsX())
+    {
+        std::cout << "large run: " << groups << " groups exceed the device's "
+                  << t.maxGroupsX() << " per dispatch (maxComputeWorkGroupCount[0]), so each "
+                  << "kernel runs in " << (groups + t.maxGroupsX() - 1) / t.maxGroupsX()
+                  << " dispatches\n";
+    }
+    dispatchElements(t, t.addOne(), buffer, n, nullptr, 0);
     const int32_t params[2] = {3, -5};
-    t.dispatch(t.affine(), buffer.handle(), 0, buffer.size(), params, sizeof(params),
-               n / kWorkgroupSize);
+    dispatchElements(t, t.affine(), buffer, n, params, sizeof(params));
     std::vector<int32_t> dst(n, 0);
     buffer.download(dst.data(), n * sizeof(int32_t));
     size_t mismatches = 0;
