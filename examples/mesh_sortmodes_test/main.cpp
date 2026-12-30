@@ -78,6 +78,7 @@ constexpr double kStochasticTolerance = 6e-7; // kTileOrderTolerance (float in s
 
 int g_failures = 0;
 int g_checks = 0;
+int g_skips = 0;
 
 std::string strf(const char * format, ...)
 {
@@ -511,6 +512,27 @@ std::unique_ptr<Renderer> makeRenderer()
     return renderer;
 }
 
+// MSAA above 1 renders through MeshPass::renderLayer, which needs the depth MAX resolve. Software
+// devices such as lavapipe lack it. Probed once, on a renderer built the way the cases build theirs.
+bool deviceHasDepthResolveMax()
+{
+    static const bool available = makeRenderer()->deviceFeatures().depthResolveMax;
+    return available;
+}
+
+// False, with the skip printed for the named case, when the case renders with more than one MSAA
+// sample on a device without the depth MAX resolve. MSAA 1 always runs.
+bool msaaSupported(uint32_t msaa, const char * caseName)
+{
+    if (msaa <= 1 || deviceHasDepthResolveMax())
+    {
+        return true;
+    }
+    ++g_skips;
+    std::printf("[SKIP] %s: device has no depth MAX resolve\n", caseName);
+    return false;
+}
+
 void applyMeshSettings(Renderer & renderer, uint32_t msaa, float bias,
                        MeshTransparencyMode transparency = MeshTransparencyMode::SortedLists)
 {
@@ -790,6 +812,10 @@ void caseWindowModel()
         {
             const std::string label =
                 strf("window %s MSAA %u", windowName(m.mode, m.window).c_str(), msaa);
+            if (!msaaSupported(msaa, label.c_str()))
+            {
+                continue;
+            }
             auto renderer = makeRenderer();
             loadFrame(*renderer, camera, &splats, &front);
             applyMeshSettings(*renderer, msaa, 0.0f);
@@ -834,6 +860,10 @@ void caseWindowModel()
 // classification at arrival is exercised by the splats behind the triangle.
 void caseWindowOverflow()
 {
+    if (!msaaSupported(4, "window_overflow"))
+    {
+        return;
+    }
     const Camera camera = makeCamera(kWidth, kHeight);
     const GaussianSet splats = denseCloud();
     const MeshScene front = overflowScene();
@@ -895,6 +925,10 @@ void caseWindowCoverageZero()
         {
             const std::string label =
                 strf("cov0 %s MSAA %u", windowName(m.mode, m.window).c_str(), msaa);
+            if (!msaaSupported(msaa, label.c_str()))
+            {
+                continue;
+            }
             auto meshRenderer = makeRenderer();
             loadFrame(*meshRenderer, camera, &splats, &offscreen);
             applyMeshSettings(*meshRenderer, msaa, 0.0f);
@@ -945,6 +979,10 @@ void caseStochasticModel()
     {
         for (const Scene & s : scenes)
         {
+            if (!msaaSupported(s.msaa, strf("stochastic model S%u %s", samples, s.name).c_str()))
+            {
+                continue;
+            }
             const MeshScene mesh = sceneOf(s.front, true);
             auto renderer = makeRenderer();
             loadFrame(*renderer, camera, &splats, &mesh);
@@ -991,6 +1029,10 @@ void caseStochasticSeeding()
     for (uint32_t samples : {4u, 8u})
     {
         const std::string label = strf("seeding cov0 S%u", samples);
+        if (!msaaSupported(4, label.c_str()))
+        {
+            continue;
+        }
         auto meshRenderer = makeRenderer();
         loadFrame(*meshRenderer, camera, &splats, &offscreen);
         applyMeshSettings(*meshRenderer, 4, 0.0f);
@@ -1116,6 +1158,10 @@ void caseStochasticDeterminism()
 // first frame, bit for bit. The history uses temporalFrames 8 so earlier frames would differ.
 void caseStochasticReset()
 {
+    if (!msaaSupported(4, "stochastic_reset"))
+    {
+        return;
+    }
     const Camera camera = makeCamera(kWidth, kHeight);
     const GaussianSet splats = glassCloud();
     const MeshScene glass = sceneOf(true, true);
@@ -1208,6 +1254,10 @@ void caseStochasticReset()
 // effective mode is SortedLists, and one warning is logged (counted in the logger's mirror file).
 void caseStochasticWeightedOit()
 {
+    if (!msaaSupported(4, "stochastic_weighted_oit"))
+    {
+        return;
+    }
     const Camera camera = makeCamera(kWidth, kHeight);
     const GaussianSet splats = glassCloud();
     const MeshScene scene = sceneOf(true, true);
@@ -1346,6 +1396,7 @@ int main()
     for (const NamedCase & test : kCases)
     {
         const int before = g_failures;
+        const int skipsBefore = g_skips;
         std::printf("[case] %s\n", test.name);
         try
         {
@@ -1359,7 +1410,15 @@ int main()
         {
             ++caseFailures;
         }
-        std::printf("[%s] %s\n", g_failures == before ? "PASS" : "FAIL", test.name);
+        if (g_skips == skipsBefore)
+        {
+            std::printf("[%s] %s\n", g_failures == before ? "PASS" : "FAIL", test.name);
+        }
+        else
+        {
+            std::printf("[%s] %s (partial: %d sub-case(s) skipped, no depth MAX resolve)\n",
+                        g_failures == before ? "PASS" : "FAIL", test.name, g_skips - skipsBefore);
+        }
     }
 
     std::printf("\nmesh_sortmodes_test: %d checks, %d failures, %d failing cases of %zu\n",

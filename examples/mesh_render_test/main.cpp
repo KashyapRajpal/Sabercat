@@ -222,6 +222,29 @@ void setMsaa(Renderer & renderer, uint32_t samples)
     renderer.setMeshRenderSettings(settings);
 }
 
+// MSAA above 1 needs depth MAX resolve (MeshPass::renderLayer throws without it). Probed once per
+// process on a renderer of this device.
+bool depthResolveMaxAvailable()
+{
+    static const bool available = [] {
+        auto probe = makeRenderer(kWidth, kHeight);
+        return probe->sabercatDevice().features().depthResolveMax;
+    }();
+    return available;
+}
+
+// True, after printing the [SKIP] line, when a case renders at msaa above 1 on a device without
+// depth MAX resolve. MSAA 1 is never skipped.
+bool skipMsaaCase(const std::string & name, uint32_t msaa)
+{
+    if (msaa <= 1 || depthResolveMaxAvailable())
+    {
+        return false;
+    }
+    std::printf("[SKIP] %s: device has no depth MAX resolve\n", name.c_str());
+    return true;
+}
+
 // ---------------------------------------------------------------------------
 // Scene construction. Each triangle is its own primitive, so material choice is
 // per triangle. Triangles of one mesh share a vertex block whose base is the
@@ -744,6 +767,10 @@ void caseCube()
 
     for (uint32_t msaa : kMsaaCounts)
     {
+        if (skipMsaaCase(strf("cube msaa %u", msaa), msaa))
+        {
+            continue;
+        }
         for (RenderMode mode : {RenderMode::Viewer, RenderMode::Differentiable})
         {
             const std::string label = strf("cube msaa %u", msaa);
@@ -763,6 +790,10 @@ void caseCube()
                                               RenderMode::Viewer);
     for (uint32_t msaa : {2u, 4u, 8u})
     {
+        if (skipMsaaCase(strf("cube uniform msaa %u", msaa), msaa))
+        {
+            continue;
+        }
         const std::string label = strf("cube uniform msaa %u", msaa);
         const MeshLayerReadback layer = renderOnce(label, uniform.scene, camera, false, msaa, RenderMode::Viewer);
         size_t compared = 0;
@@ -798,6 +829,10 @@ void caseSoupOddSizeAndMsaa()
 
     for (uint32_t msaa : kMsaaCounts)
     {
+        if (skipMsaaCase(strf("odd 97x61 soup msaa %u", msaa), msaa))
+        {
+            continue;
+        }
         renderBothModes(strf("odd 97x61 soup msaa %u", msaa), b.scene, camera, false, msaa);
     }
 }
@@ -828,6 +863,10 @@ void caseFlipUpAxis()
     }
     for (uint32_t msaa : {1u, 4u})
     {
+        if (skipMsaaCase(strf("flip on, mirrored soup msaa %u", msaa), msaa))
+        {
+            continue;
+        }
         const MeshLayerReadback layer = renderOnce(strf("flip on, mirrored soup msaa %u", msaa), flipped.scene,
                                                    camera, true, msaa, RenderMode::Differentiable);
         check(coveredCount(layer) > 0, "flip on, mirrored soup: nothing covered");
@@ -876,6 +915,10 @@ void caseNearPlane()
                            doubled));
     b.addInstance(b.addMesh("near", tris), glm::mat4(1.0f));
     renderBothModes("near plane crossing", b.scene, camera, false, 1);
+    if (skipMsaaCase("near plane crossing msaa 4", 4))
+    {
+        return;
+    }
     const MeshLayerReadback layer = renderOnce("near plane crossing msaa 4", b.scene, camera, false, 4,
                                                RenderMode::Viewer);
     check(coveredCount(layer) > 0, "near plane crossing: nothing covered");
@@ -897,6 +940,10 @@ void caseGuardBand()
     tol.depthRel = kGuardBandDepthTolerance;
     const MeshLayerReadback layer = renderOnce("guard band", b.scene, camera, false, 1, RenderMode::Viewer, tol);
     check(coveredCount(layer) > static_cast<size_t>(kWidth) * kHeight / 2, "guard band: too few pixels covered");
+    if (skipMsaaCase("guard band msaa 2", 2))
+    {
+        return;
+    }
     renderBothModes("guard band", b.scene, camera, false, 2, tol);
 }
 
@@ -956,7 +1003,10 @@ void caseMirroredInstance()
         const MeshLayerReadback layer = renderOnce("mirrored z double-sided", b.scene, camera, false, 1,
                                                    RenderMode::Viewer);
         check(coveredCount(layer) > 0, "mirrored z double-sided: nothing covered");
-        renderBothModes("mirrored z double-sided", b.scene, camera, false, 2);
+        if (!skipMsaaCase("mirrored z double-sided msaa 2", 2))
+        {
+            renderBothModes("mirrored z double-sided", b.scene, camera, false, 2);
+        }
     }
     // A mirror across x keeps the normal (0, 0, 1) facing the camera, so the quad is drawn
     // even single-sided: the mirrored winding is corrected by the det < 0 flip.
@@ -1052,6 +1102,10 @@ void caseMask()
 
     for (uint32_t msaa : {1u, 4u})
     {
+        if (skipMsaaCase(strf("mask msaa %u", msaa), msaa))
+        {
+            continue;
+        }
         const MeshLayerReadback kept = renderOnce(strf("mask at cutoff msaa %u", msaa), keepScene.scene, camera,
                                                   false, msaa, RenderMode::Viewer);
         check(coveredCount(kept) > 0, "mask at cutoff: nothing kept");
@@ -1160,6 +1214,10 @@ void caseTexturedQuads()
     // Linear at MSAA 4 on fully covered pixels only (decision 3). The FS shades at the pixel
     // center and the reference averages the samples, which agree to the tolerance here.
     {
+        if (skipMsaaCase("texture linear msaa 4 full coverage", 4))
+        {
+            return;
+        }
         SceneBuilder b;
         const uint32_t sampler = b.addSampler(samplerOf(1));
         const uint32_t texture = b.addTexture(4, 4, texels, sampler);
@@ -1245,6 +1303,10 @@ void caseResize()
 
     r->setImageSize(kWidth, kHeight);
     r->setCamera(large);
+    if (skipMsaaCase("resize back 97x61 msaa 2", 2))
+    {
+        return;
+    }
     setMsaa(*r, 2);
     renderAndCheck("resize back 97x61 msaa 2", *r, b.scene, large, false, 2, RenderMode::Differentiable);
 }

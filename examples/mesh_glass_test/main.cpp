@@ -644,6 +644,29 @@ std::unique_ptr<Renderer> makeRenderer(uint32_t width, uint32_t height, DepthLay
     return renderer;
 }
 
+// MSAA above 1 needs depth MAX resolve (MeshPass::renderLayer throws without it). Probed once per
+// process on a renderer of this device.
+bool depthResolveMaxAvailable()
+{
+    static const bool available = [] {
+        auto probe = makeRenderer(kWidth, kHeight, DepthLayout::None);
+        return probe->sabercatDevice().features().depthResolveMax;
+    }();
+    return available;
+}
+
+// True, after printing the [SKIP] line, when a case or iteration renders at msaa above 1 on a device
+// without depth MAX resolve. MSAA 1 is never skipped.
+bool skipMsaaCase(const std::string & name, uint32_t msaa)
+{
+    if (msaa <= 1 || depthResolveMaxAvailable())
+    {
+        return false;
+    }
+    std::printf("[SKIP] %s: device has no depth MAX resolve\n", name.c_str());
+    return true;
+}
+
 void applySettings(Renderer & renderer, uint32_t msaa, float bias, uint32_t cap = kDefaultCap,
                    MeshTransparencyMode transparency = MeshTransparencyMode::SortedLists)
 {
@@ -948,6 +971,10 @@ void checkTier1Differentiable(const std::string & label, Renderer & renderer, co
 // Tier 1 over every mode, every depth layout and Differentiable, at one MSAA count.
 void tier1(uint32_t msaa)
 {
+    if (skipMsaaCase(strf("tier1 msaa %u", msaa), msaa))
+    {
+        return;
+    }
     const Camera camera = makeCamera(kWidth, kHeight);
     const GaussianSet splats = glassCloud();
     const MeshScene glass = glassScene();
@@ -1126,6 +1153,10 @@ Worst tier2Check(const std::string & label, Renderer & renderer, const std::vect
 // Tier 2 over every mode, with the splats and the glass fixture.
 void tier2(uint32_t msaa)
 {
+    if (skipMsaaCase(strf("tier2 msaa %u", msaa), msaa))
+    {
+        return;
+    }
     const Camera camera = makeCamera(kWidth, kHeight);
     const GaussianSet splats = glassCloud();
     const std::vector<cpu_reference::SyntheticGaussian> cpuSplats = cpuGaussiansOf(splats);
@@ -1240,6 +1271,10 @@ void caseDeterminism()
                    countDifferent(first, repeat)));
     }
 
+    if (skipMsaaCase("determinism differentiable msaa 4", 4))
+    {
+        return;
+    }
     std::vector<float> diffA;
     std::vector<float> diffB;
     for (int run = 0; run < 2; ++run)
@@ -1382,6 +1417,10 @@ void caseCoplanar()
 
     for (uint32_t msaa : {1u, 4u})
     {
+        if (skipMsaaCase(strf("coplanar msaa %u", msaa), msaa))
+        {
+            continue;
+        }
         auto renderer = makeRenderer(kWidth, kHeight, DepthLayout::None);
         loadFrame(*renderer, camera, &splats, &coplanar);
         applySettings(*renderer, msaa, 0.0f);
@@ -1426,6 +1465,10 @@ void caseSharedDiagonal()
 
     for (uint32_t msaa : {1u, 4u})
     {
+        if (skipMsaaCase(strf("shared diagonal msaa %u", msaa), msaa))
+        {
+            continue;
+        }
         for (SortMode mode : kModes)
         {
             const std::string label = strf("shared diagonal msaa %u %s", msaa, sortName(mode));
@@ -1492,6 +1535,10 @@ void caseSharedDiagonal()
 // hold there, and the case must actually produce such a pixel.
 void caseBehindOpaque()
 {
+    if (skipMsaaCase("behind_opaque_msaa4_edge", 4))
+    {
+        return;
+    }
     const Camera camera = makeCamera(kWidth, kHeight);
     const GaussianSet splats = glassCloud();
     MeshBuilder b;
@@ -1626,6 +1673,10 @@ void caseMeshOnly()
 
     for (uint32_t msaa : {1u, 4u})
     {
+        if (skipMsaaCase(strf("mesh-only msaa %u", msaa), msaa))
+        {
+            continue;
+        }
         for (SortMode mode : kModes)
         {
             const std::string label = strf("mesh-only msaa %u %s", msaa, sortName(mode));
@@ -1792,6 +1843,10 @@ void caseMaskOpaque()
 // differ by design.
 void caseInteriorOneVsFour()
 {
+    if (skipMsaaCase("interior_1x_vs_4x", 4))
+    {
+        return;
+    }
     const Camera camera = makeCamera(kWidth, kHeight);
     const MeshScene glass = glassScene();
     const size_t pixels = static_cast<size_t>(kWidth) * kHeight;
@@ -1867,6 +1922,10 @@ void caseInteriorOneVsFour()
 // reference models per-triangle fragments, so it must agree on the seam too.
 void caseMsaaSeam()
 {
+    if (skipMsaaCase("msaa4_seam", 4))
+    {
+        return;
+    }
     // Identity camera, depth 2. The quad's diagonal runs through the pixel centers (k, k) on the
     // screen, so each seam pixel has two samples on each side.
     const Camera camera = makeIdentityCamera(kWidth, kHeight);

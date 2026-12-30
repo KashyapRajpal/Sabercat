@@ -41,6 +41,7 @@
 
 #include "sabercat/buffer.h"
 #include "sabercat/camera.h"
+#include "sabercat/device.h"
 #include "sabercat/lighting.h"
 #include "sabercat/material.h"
 #include "sabercat/mesh.h"
@@ -72,6 +73,7 @@ const glm::vec3 kSunTravel = glm::normalize(glm::vec3(-0.3f, -1.0f, -0.4f));
 
 int g_failures = 0;
 int g_checks = 0;
+int g_skips = 0;
 
 std::string strf(const char * format, ...)
 {
@@ -451,6 +453,27 @@ std::unique_ptr<Renderer> makeRenderer(uint32_t width, uint32_t height, const Se
     return renderer;
 }
 
+// MSAA above 1 renders through MeshPass::renderLayer, which needs the depth MAX resolve. Software
+// devices such as lavapipe lack it. Probed once, on a renderer built the way the cases build theirs.
+bool deviceHasDepthResolveMax()
+{
+    static const bool available = makeRenderer(kW, kH, Setup{})->deviceFeatures().depthResolveMax;
+    return available;
+}
+
+// False, with the skip printed for the named case, when the case renders with more than one MSAA
+// sample on a device without the depth MAX resolve. MSAA 1 always runs.
+bool msaaSupported(uint32_t msaa, const char * caseName)
+{
+    if (msaa <= 1 || deviceHasDepthResolveMax())
+    {
+        return true;
+    }
+    ++g_skips;
+    std::printf("[SKIP] %s: device has no depth MAX resolve\n", caseName);
+    return false;
+}
+
 // Everything one lit frame exposes, read back after forward().
 struct Capture
 {
@@ -768,6 +791,10 @@ void caseEquivalence()
 // partial coverage and layer A's behind entries mix with it.
 void caseEdgesBehindMix()
 {
+    if (!msaaSupported(4, "edges_behind_mix"))
+    {
+        return;
+    }
     std::printf("== edge pixels with the behind mix (MSAA 4, splats around the box) ==\n");
     const GaussianSet splats = cloud();
     Setup setup;
@@ -1010,6 +1037,10 @@ void caseDifferentiableRefusal()
 // Alpha and coverage: the lit alpha is covA + Tf * covB, from the GPU's own planes.
 void caseAlphaCoverage()
 {
+    if (!msaaSupported(4, "alpha_coverage"))
+    {
+        return;
+    }
     std::printf("== alpha and coverage consistency ==\n");
     const GaussianSet splats = cloud();
     Setup setup;
@@ -1031,6 +1062,10 @@ void caseAlphaCoverage()
 // Resize between frames: the lit mesh frame follows the new size and still matches the CPU.
 void caseResize()
 {
+    if (!msaaSupported(4, "resize"))
+    {
+        return;
+    }
     std::printf("== resize between lit mesh frames ==\n");
     const GaussianSet splats = cloud();
     Setup setup;
@@ -1111,6 +1146,7 @@ int main()
         std::printf("[FAIL] threw: %s\n", e.what());
         ++g_failures;
     }
-    std::printf("mesh_lit_test: %d checks, %d failures\n", g_checks, g_failures);
+    std::printf("mesh_lit_test: %d checks, %d failures, %d cases skipped (no depth MAX resolve)\n", g_checks,
+                g_failures, g_skips);
     return g_failures == 0 ? 0 : 1;
 }

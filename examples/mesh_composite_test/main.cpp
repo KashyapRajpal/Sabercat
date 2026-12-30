@@ -108,6 +108,7 @@ const std::array<SortMode, 3> kModes = {SortMode::Default, SortMode::Stable, Sor
 
 int g_failures = 0;
 int g_checks = 0;
+int g_skips = 0;
 
 std::string strf(const char * format, ...)
 {
@@ -606,6 +607,27 @@ std::unique_ptr<Renderer> makeRenderer(uint32_t width, uint32_t height, DepthLay
     return renderer;
 }
 
+// MSAA above 1 renders through MeshPass::renderLayer, which needs the depth MAX resolve. Software
+// devices such as lavapipe lack it. Probed once, on a renderer built the way the cases build theirs.
+bool deviceHasDepthResolveMax()
+{
+    static const bool available = makeRenderer(kWidth, kHeight, DepthLayout::None)->deviceFeatures().depthResolveMax;
+    return available;
+}
+
+// False, with the skip printed for the named case, when the case renders with more than one MSAA
+// sample on a device without the depth MAX resolve. MSAA 1 always runs.
+bool msaaSupported(uint32_t msaa, const char * caseName)
+{
+    if (msaa <= 1 || deviceHasDepthResolveMax())
+    {
+        return true;
+    }
+    ++g_skips;
+    std::printf("[SKIP] %s: device has no depth MAX resolve\n", caseName);
+    return false;
+}
+
 void applyMeshSettings(Renderer & renderer, uint32_t msaa, float bias)
 {
     MeshRenderSettings settings = renderer.meshRenderSettings();
@@ -1089,6 +1111,10 @@ void tier2(uint32_t msaa, float bias)
 // bit-identical to the splat-only renderer in every mode, Viewer and Differentiable alike.
 void caseEquivalence()
 {
+    if (!msaaSupported(4, "equivalence_offscreen"))
+    {
+        return;
+    }
     const Camera camera = makeCamera(kWidth, kHeight);
     const GaussianSet splats = mainCloud();
 
@@ -1248,6 +1274,10 @@ void caseSplatAtDO()
 // must agree with the GPU, and the image must change.
 void caseOcclusionBias()
 {
+    if (!msaaSupported(4, "occlusion_bias"))
+    {
+        return;
+    }
     const Camera camera = makeCamera(kWidth, kHeight);
     const GaussianSet splats = mainCloud();
     const MeshScene mesh = mainMesh();
@@ -1285,6 +1315,10 @@ void caseOcclusionBias()
 // coverage pixels, which must agree with the CPU compositor.
 void caseDenseEdgeStop()
 {
+    if (!msaaSupported(4, "dense_edge_stop"))
+    {
+        return;
+    }
     const Camera camera = makeCamera(kWidth, kHeight);
     const GaussianSet dense = denseFrontCloud();
     const MeshScene mesh = mainMesh();
@@ -1448,6 +1482,10 @@ void caseGates()
 // stop does not run).
 void caseMeshOnly()
 {
+    if (!msaaSupported(4, "mesh_only"))
+    {
+        return;
+    }
     const Camera camera = makeCamera(kWidth, kHeight);
     const MeshScene mesh = mainMesh();
 
@@ -1652,6 +1690,10 @@ void caseTier1Msaa1()
 
 void caseTier1Msaa4()
 {
+    if (!msaaSupported(4, "tier1_msaa4"))
+    {
+        return;
+    }
     tier1(4);
 }
 
@@ -1662,6 +1704,10 @@ void caseTier2Msaa1()
 
 void caseTier2Msaa4()
 {
+    if (!msaaSupported(4, "tier2_msaa4"))
+    {
+        return;
+    }
     tier2(4, 0.0f);
 }
 
@@ -1689,6 +1735,7 @@ int main()
     for (const NamedCase & test : kCases)
     {
         const int before = g_failures;
+        const int skipsBefore = g_skips;
         std::printf("[case] %s\n", test.name);
         try
         {
@@ -1702,7 +1749,15 @@ int main()
         {
             ++caseFailures;
         }
-        std::printf("[%s] %s\n", g_failures == before ? "PASS" : "FAIL", test.name);
+        if (g_skips == skipsBefore)
+        {
+            std::printf("[%s] %s\n", g_failures == before ? "PASS" : "FAIL", test.name);
+        }
+        else
+        {
+            std::printf("[%s] %s (partial: %d sub-case(s) skipped, no depth MAX resolve)\n",
+                        g_failures == before ? "PASS" : "FAIL", test.name, g_skips - skipsBefore);
+        }
     }
 
     std::printf("\nmesh_composite_test: %d checks, %d failures, %d failing cases of %zu\n", g_checks, g_failures,

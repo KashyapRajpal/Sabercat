@@ -545,6 +545,29 @@ std::unique_ptr<Renderer> makeRenderer(uint32_t width, uint32_t height)
     return renderer;
 }
 
+// MSAA above 1 needs depth MAX resolve (MeshPass::renderLayer throws without it). Probed once per
+// process on a renderer of this device.
+bool depthResolveMaxAvailable()
+{
+    static const bool available = [] {
+        auto probe = makeRenderer(kWidth, kHeight);
+        return probe->sabercatDevice().features().depthResolveMax;
+    }();
+    return available;
+}
+
+// True, after printing the [SKIP] line, when a case renders at msaa above 1 on a device without
+// depth MAX resolve. MSAA 1 is never skipped.
+bool skipMsaaCase(const std::string & name, uint32_t msaa)
+{
+    if (msaa <= 1 || depthResolveMaxAvailable())
+    {
+        return false;
+    }
+    std::printf("[SKIP] %s: device has no depth MAX resolve\n", name.c_str());
+    return true;
+}
+
 void applySettings(Renderer & renderer, uint32_t msaa, MeshTransparencyMode transparency,
                    uint32_t cap = kDefaultCap)
 {
@@ -1812,6 +1835,10 @@ void caseRefusals()
 // Two frames in the same renderer, and in a fresh one, bit identical (plan 3.11.8, the determinism row).
 void caseDeterminism()
 {
+    if (skipMsaaCase("determinism", 4))
+    {
+        return;
+    }
     const Camera camera = makeCamera(kWidth, kHeight);
     const GaussianSet splats = glassCloud();
     const MeshScene glass = glassScene();
@@ -1829,6 +1856,10 @@ void caseDeterminism()
 // Acceptance at 4x MSAA on the glass fixture, with the sorted reference at the same sample count.
 void caseMsaa4()
 {
+    if (skipMsaaCase("acceptance_and_empty_msaa4", 4))
+    {
+        return;
+    }
     caseAcceptance(4);
     caseSingleAndEmpty(4);
 }
