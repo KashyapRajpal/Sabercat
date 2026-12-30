@@ -3,13 +3,16 @@
 
 #include "sabercat/logger.h"
 
+#include <atomic>
 #include <chrono>
 #include <ctime>
 #include <filesystem>
 #include <iomanip>
 #include <iostream>
 #include <sstream>
+#include <type_traits>
 #include <utility>
+#include <version>
 
 namespace sabercat
 {
@@ -19,9 +22,45 @@ std::string Logger::s_logFilePath;
 std::ofstream Logger::s_logFile;
 std::mutex Logger::s_mutex;
 
+namespace
+{
+
+// The level is read by log() and written by setLevel() on any thread, so every
+// access is a relaxed atomic operation. std::atomic_ref is used where the
+// library provides it; the compiler builtins cover the rest.
+template <typename L>
+L loadLevel(L & slot)
+{
+#if defined(__cpp_lib_atomic_ref)
+    static_assert(std::atomic_ref<L>::is_always_lock_free);
+    static_assert(std::atomic_ref<L>::required_alignment <= alignof(L));
+    std::atomic_ref<L> ref(slot);
+    return ref.load(std::memory_order_relaxed);
+#else
+    L result;
+    __atomic_load(&slot, &result, __ATOMIC_RELAXED);
+    return result;
+#endif
+}
+
+template <typename L>
+void storeLevel(L & slot, L value)
+{
+#if defined(__cpp_lib_atomic_ref)
+    static_assert(std::atomic_ref<L>::is_always_lock_free);
+    static_assert(std::atomic_ref<L>::required_alignment <= alignof(L));
+    std::atomic_ref<L> ref(slot);
+    ref.store(value, std::memory_order_relaxed);
+#else
+    __atomic_store(&slot, &value, __ATOMIC_RELAXED);
+#endif
+}
+
+} // namespace
+
 void Logger::setLevel(Level level)
 {
-    s_level = level;
+    storeLevel(s_level, level);
 }
 
 bool Logger::setLogFile(const std::string & utf8Path)
@@ -81,7 +120,7 @@ void Logger::critical(const std::string & message)
 
 void Logger::log(Level level, const std::string & message)
 {
-    if (level < s_level)
+    if (level < loadLevel(s_level))
     {
         return;
     }
