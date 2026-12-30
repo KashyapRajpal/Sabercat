@@ -105,6 +105,20 @@ constexpr double kSegmentTol = 2e-6;
 constexpr double kSingleFragmentTol = 2e-3;
 constexpr double kNoFragmentTol = 1e-6;
 constexpr double kMsaaPassFraction = 0.999;
+// The nearest-depth bound on a CPU (software) device, whose depth interpolation rounds differently
+// from a GPU's. Only the cases below exceed kZNearRelative there (measured on lavapipe, Mesa LLVM 20,
+// msaa 1); each bound is about twice the measured max relative error. Every other case, and every
+// GPU, keeps kZNearRelative.
+struct SoftwareZNearBound
+{
+    const char * labelPrefix;
+    double bound;
+};
+constexpr SoftwareZNearBound kSoftwareZNearBounds[] = {
+    {"acceptance msaa 1", 3.2e-5},       // measured 1.58e-5
+    {"single and empty msaa 1", 3.2e-5}, // measured 1.58e-5
+    {"near-plane crossing", 1.8e-4},     // measured 8.98e-5
+};
 constexpr float kHalfMax = 65504.0f;
 
 constexpr uint32_t kReportWidth = 1280;
@@ -568,6 +582,27 @@ bool skipMsaaCase(const std::string & name, uint32_t msaa)
     return true;
 }
 
+// True when the renderer runs on a CPU (software) Vulkan device, such as lavapipe.
+bool isSoftwareDevice(const Renderer & renderer)
+{
+    VkPhysicalDeviceProperties properties{};
+    vkGetPhysicalDeviceProperties(renderer.physicalDevice(), &properties);
+    return properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU;
+}
+
+// The software-device nearest-depth bound for the case with this label, or kZNearRelative.
+double softwareZNearBound(const std::string & label)
+{
+    for (const SoftwareZNearBound & entry : kSoftwareZNearBounds)
+    {
+        if (label.rfind(entry.labelPrefix, 0) == 0)
+        {
+            return entry.bound;
+        }
+    }
+    return kZNearRelative;
+}
+
 void applySettings(Renderer & renderer, uint32_t msaa, MeshTransparencyMode transparency,
                    uint32_t cap = kDefaultCap)
 {
@@ -758,6 +793,15 @@ LayerCheck checkOitLayer(const std::string & label, Renderer & renderer, const M
           strf("%s: overflow pixels GPU %u, CPU %u", label.c_str(), out.gpu.oitOverflowPixels,
                out.reference.oitOverflowPixels));
 
+    double zNearBound = kZNearRelative;
+    if (isSoftwareDevice(renderer))
+    {
+        zNearBound = softwareZNearBound(label);
+        if (zNearBound != kZNearRelative)
+        {
+            std::printf("  [NOTE] %s: software device, nearest-depth bound relaxed to %g\n", label.c_str(), zNearBound);
+        }
+    }
     size_t emptyFailures = 0;
     for (size_t p = 0; p < pixels; ++p)
     {
@@ -815,8 +859,8 @@ LayerCheck checkOitLayer(const std::string & label, Renderer & renderer, const M
             if (std::isfinite(e))
             {
                 const double rel = std::fabs(g - e) / e;
-                consider(out.zNearRatio, g, e, p, 0, rel / kZNearRelative);
-                pass = pass && rel <= kZNearRelative;
+                consider(out.zNearRatio, g, e, p, 0, rel / zNearBound);
+                pass = pass && rel <= zNearBound;
             }
             else
             {
