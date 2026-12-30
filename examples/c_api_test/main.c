@@ -76,6 +76,29 @@
 
 static int g_failures = 0;
 
+/* $SABERCAT_SHADER_DIR as UTF-8, or NULL when unset, empty or too long. On
+ * Windows getenv reads the ANSI code page, so the value is read as UTF-16 and
+ * converted. */
+static const char * shaderDirFromEnv(void)
+{
+#ifdef _WIN32
+    static char utf8[1024];
+    const wchar_t * wide = _wgetenv(L"SABERCAT_SHADER_DIR");
+    if (wide == NULL || wide[0] == L'\0')
+    {
+        return NULL;
+    }
+    if (WideCharToMultiByte(CP_UTF8, 0, wide, -1, utf8, (int)sizeof(utf8), NULL, NULL) == 0)
+    {
+        return NULL;
+    }
+    return utf8;
+#else
+    const char * env = getenv("SABERCAT_SHADER_DIR");
+    return env != NULL && env[0] != '\0' ? env : NULL;
+#endif
+}
+
 #define CHECK(cond, msg)                                                                           \
     do                                                                                             \
     {                                                                                              \
@@ -3375,8 +3398,8 @@ int main(void)
     desc.height = HEIGHT;
     /* $SABERCAT_SHADER_DIR lets the packaged self-test run this exe away
        from the build tree (see examples/common/shader_dir.h). */
-    const char * envShaderDir = getenv("SABERCAT_SHADER_DIR");
-    desc.shader_dir = envShaderDir != NULL && envShaderDir[0] != '\0' ? envShaderDir : SHADER_DIR;
+    const char * envShaderDir = shaderDirFromEnv();
+    desc.shader_dir = envShaderDir != NULL ? envShaderDir : SHADER_DIR;
     CHECK(sabercat_renderer_create(&desc, &r) == SABERCAT_ERROR_INVALID_ARGUMENT,
           "short struct_size must be rejected");
     sabercat_renderer_destroy(NULL); /* must be a no-op */

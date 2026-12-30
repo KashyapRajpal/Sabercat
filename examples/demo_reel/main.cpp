@@ -50,6 +50,8 @@
 #include "sabercat/renderer.h"
 #include "sabercat/scene_loader.h"
 
+#include "../common/shader_dir.h"
+
 using namespace sabercat;
 
 namespace
@@ -65,8 +67,7 @@ constexpr float kHalfFovTan = 0.41421356f; // tan(22.5 deg): 45 degree vertical 
 
 std::string shaderDir()
 {
-    const char * env = std::getenv("SABERCAT_SHADER_DIR");
-    return env != nullptr && *env != '\0' ? std::string(env) : std::string(SHADER_DIR);
+    return testShaderDir();
 }
 
 // ---- output ---------------------------------------------------------------
