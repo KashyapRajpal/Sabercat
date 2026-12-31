@@ -39,7 +39,7 @@ in its own commit, for example `[chore]: release v1.0.1`.
 
 - **Patch and minor (`1.x.y`)**: no change to the consumer-visible contract.
   The package config is `SameMajorVersion`, so `find_package(Sabercat 1.0)`
-  keeps working.
+  keeps working. A minor release may raise a runtime requirement, such as the Vulkan version (1.3.0); say so in CHANGELOG.md.
 - **Major (`2.0.0`)**: a contract or ABI break. Consumers must raise their
   request. Say what changed in the commit message and in CHANGELOG.md.
 
@@ -69,7 +69,7 @@ The C API has its own version, `SABERCAT_C_API_VERSION`, in
    ```
 
    The dry run configures `out/release-mapped`, builds Debug and Release, and runs
-   all 46 GPU tests in both configurations. Any non-zero exit, or any
+   all 51 GPU tests in both configurations. Any non-zero exit, or any
    `[validation]` line, stops it. It then installs both configurations into
    one prefix, zips the result into `dist\`, unpacks the zip into a fresh
    directory and runs the packaged self-test from there. Logs are written to
@@ -321,16 +321,16 @@ seconds.
 
 ## The tests
 
-The release script runs the 46 GPU tests: 44 programs from `examples/` (each built as
-`sabercat_<name>.exe`) plus `studio_selftest` and `compare_selftest`. They are registered with CTest in `tests/integration`.
-`scene_suite_test` is one of the 44 programs. It exits 77, which CTest reports as skipped, when no scene suite is supplied (see [testing.md](testing.md)).
+The release script runs the 51 GPU tests: 45 programs from `examples/` (each built as
+`sabercat_<name>.exe`) plus `studio_selftest`, `compare_selftest`, `viewer_smoke`, `viewer_smoke_mesh` and the two syncval runs. They are registered with CTest in `tests/integration`.
+`scene_suite_test` is one of the 45 programs. It exits 77, which CTest reports as skipped, when no scene suite is supplied (see [testing.md](testing.md)).
 Each one runs in Debug and Release and must exit 0 with no `[validation]`
 line in its output.
 
 The `cpu` label has 9 tests, and CI runs them. One of them is `spirv_manifest_test`, which checks the SHA-256 of each shipped kernel against `tests/spirv/manifest-sdk-<version>.txt` for the installed Vulkan SDK. On a platform with an overlay (`manifest-sdk-<version>.<platform>.txt`, see [building.md](building.md#spir-v-manifests-per-platform)), the overlay's hashes replace the base hashes for the kernels it lists. A kernel that is new in a release is listed in `tests/spirv/new-in-<release>.txt`, with its hash when one is recorded, so the legacy manifest is never edited to hide a change. The 1.2 list is `tests/spirv/new-in-1.2.txt`.
 
-They need a GPU with Vulkan 1.3. They are not run in CI. The CI workflow
-(`.github/workflows/build.yml`) builds, runs the `cpu` tests and checks the install step.
+They need a Vulkan 1.4 GPU. CI runs them on lavapipe under the sanitizers, but the release run on a GPU is still required (hashes, timing bounds, MSAA cases). The CI workflow
+(`.github/workflows/build.yml`) builds, runs the `cpu` and `gpu` tests (the `gpu` tests on lavapipe) and checks the install step.
 `-PushTag` runs the full suite (step 1). To run it by hand on a machine with a GPU:
 
 ```powershell
@@ -342,10 +342,10 @@ The self-test in the package runs four of them (`device_test`, `forward_test`,
 
 ## Requirements for a release machine
 
-- Windows 10 or 11, x64, with a Vulkan 1.3 GPU.
+- Windows 10 or 11, x64, with a Vulkan 1.4 GPU.
 - Visual Studio 2022 with the C++ workload.
 - CMake 3.22 or later.
-- The Vulkan SDK 1.3 or later. It provides `slangc` and the validation layer.
+- The Vulkan SDK 1.4.303 or later. It provides `slangc` and the validation layer.
 - The GitHub CLI (`gh`), logged in with `gh auth login`. The account needs
   rights to read and edit releases (drafts included) and to create releases on
   the repository, and the token must be able to verify attestations.

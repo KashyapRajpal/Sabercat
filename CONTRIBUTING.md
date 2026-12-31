@@ -22,7 +22,7 @@ Please follow the [Code of Conduct](CODE_OF_CONDUCT.md) in all project spaces.
 
 ## Build
 
-You need the requirements listed in the [README](README.md#requirements): Windows 10/11 x64, Visual Studio 2022, CMake 3.22 or newer, and the Vulkan SDK 1.3 or newer.
+You need the requirements listed in the [README](README.md#requirements): Windows 10/11 x64, Visual Studio 2022, CMake 3.22 or newer, and the Vulkan SDK 1.4.303 or newer.
 
 ```powershell
 cmake -S . -B build -G "Visual Studio 17 2022" -A x64
@@ -33,7 +33,7 @@ Debug builds turn on the Vulkan validation layer. Keep it on while you work. A `
 
 ## Tests
 
-CTest runs two kinds of test. The `cpu` label (`tests/unit`) is CPU-only and runs in continuous integration. The `gpu` label is the GPU programs in `examples/` (`*_test` and `trainer_example`) plus `studio_selftest` and `compare_selftest`, which need a Vulkan 1.3 GPU, so run them on your own machine:
+CTest runs two kinds of test. The `cpu` label (`tests/unit`) is CPU-only and runs in continuous integration. The `gpu` label is the GPU programs in `examples/` (`*_test` and `trainer_example`) plus `studio_selftest`, `compare_selftest`, the Viewer smoke tests (`viewer_smoke` and `viewer_smoke_mesh`) and the two syncval runs (`borrowed_test_syncval` and `renderer_test_syncval`), which need a Vulkan 1.4 GPU, so run them on your own machine:
 
 ```powershell
 cmake --build build --config Release --parallel
@@ -41,7 +41,7 @@ ctest --test-dir build -C Release -L cpu --output-on-failure
 ctest --test-dir build -C Release -L gpu --output-on-failure
 ```
 
-Continuous integration builds the project for Debug and Release, runs the `cpu` tests and checks the install step. It does not run the `gpu` tests, because hosted runners have no GPU. Run them yourself before you open a pull request that touches the renderer, the readers or the writers.
+Continuous integration builds the project for Debug and Release, runs the `cpu` tests and checks the install step. It runs the `gpu` tests on lavapipe (software Vulkan 1.4) under the sanitizers. A hardware GPU run is still needed before you open a pull request that touches the renderer, the readers or the writers.
 
 The `forward_regression_test` program (`gpu` label) renders four fixed, seeded scenes and compares an FNV-1a hash of each output image's exact bytes with the constants in its `kExpected` table. Any change to the forward pass's output bits fails it until the change is acknowledged. The stored hashes are compared only on the reference device and driver recorded in the test (`kReference`). On any other GPU or driver the test still checks determinism and prints a `[SKIP]` line instead of comparing. To move the reference, run `--print` on the new machine and update `kReference` and `kExpected` in one commit. A device or driver change alone needs no "Numerics" entry. If a numerics change is intentional, run `sabercat_forward_regression_test --print` to get the new hashes, update the table in the same commit, and add a "Numerics" entry to `CHANGELOG.md` describing the change and its measured effect. A `NONDETERMINISM` line means two renders of one scene disagreed within one process. That is a driver or race problem, not a numerics change.
 

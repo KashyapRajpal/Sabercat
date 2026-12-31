@@ -176,8 +176,8 @@ The F5 fixture (a dense 1600-Gaussian tile) probes every 4th pixel of tile 0 (64
 
 ## Tests on CPU devices and under the sanitizers
 
-CI runs the GPU tests on Mesa lavapipe, a CPU (software) Vulkan device, and the sanitizer jobs
-run every test: `tests/sanitizer-excluded.txt` lists no test. A test that needs something the
+CI runs the GPU tests on Mesa lavapipe, a CPU (software) Vulkan device. The sanitizer jobs
+run every test, the apps' self-tests and the Viewer smoke tests included: `tests/sanitizer-excluded.txt` lists no test. `compare_selftest` runs in the Windows job only (Compare is Windows-only). A test that needs something the
 device lacks skips that case and says so, instead of failing:
 
 - **Depth MAX resolve.** MSAA above 1x needs it. The mesh tests probe the capability once and skip
@@ -202,6 +202,8 @@ skipped says so in its result line, for example
 not mistaken for a full one. A skip is not a failure and does not change the exit code.
 
 To run a sanitizer build locally, see [Sanitizer builds](building.md#sanitizer-builds).
+
+**Apps under the sanitizers.** Studio and Compare run their `--selftest` under the sanitizers. The Viewer runs `--diagnostic-seconds` through `viewer_smoke` and `viewer_smoke_mesh`, which exit 1 on a start-up load error, a frame error or no presented frame. The GUI loops of Studio and Compare are not covered yet (planned for 1.3.1). Compare is Windows-only, so it gets AddressSanitizer and no UBSan or LeakSanitizer. MSVC AddressSanitizer does not support OpenMP, so Compare's FLIP loops run on one thread there.
 
 ## Synchronization validation runs
 

@@ -11,8 +11,8 @@ from source on Windows. For using the built library in your own project, see
 | OS | Windows 10 or 11, x64 |
 | Compiler | Visual Studio 2022 (MSVC, C++20) |
 | CMake | 3.22 or newer |
-| Vulkan SDK | 1.3 or newer. 1.4.309.0 is the tested version. |
-| GPU | Vulkan 1.3, see [GPU requirements](#gpu-requirements) |
+| Vulkan SDK | 1.4.303 or newer. 1.4.309.0 is the tested version. |
+| GPU | Vulkan 1.4, see [GPU requirements](#gpu-requirements) |
 | Git | With submodule support. The repository has one submodule, `external/spz`. |
 | Network | Needed the first time you configure. CMake downloads dependencies (see below). |
 
@@ -32,7 +32,7 @@ the first one that is missing.
 
 | Requirement | Why |
 |-------------|-----|
-| Vulkan 1.3 | Core API version the library uses. |
+| Vulkan 1.4 | Core API version the library requires. |
 | 256 or more compute invocations per workgroup | Shader workgroup size. |
 | 32-bit float buffer atomics (`VK_EXT_shader_atomic_float`) | Needed for the backward pass (training). The viewer and Studio do not need it. |
 | Ray query (acceleration structures, `rayQuery` and buffer device address) | Optional. It is used for ray-traced shadows and visibility baking. Without it, those options are disabled. |
@@ -182,10 +182,28 @@ cmake --build build-asan --config RelWithDebInfo
 ```
 
 A sanitizer build is for diagnosis and CI only, never for packages: `cmake --install`
-refuses it. On Windows, put the folder of `clang_rt.asan_dynamic-x86_64.dll` (in the
-Visual Studio `VC\Tools\MSVC\<version>\bin\Hostx64\x64` folder) on `PATH` before you
-run the tests. CI runs both builds on Mesa lavapipe and runs every test: the cases that
-lavapipe cannot run skip themselves (see [testing.md](testing.md#tests-on-cpu-devices-and-under-the-sanitizers)).
+refuses it. On Windows, the executables also need the ASan runtime on `PATH` (see below).
+CI runs both builds on Mesa lavapipe. The sanitizer jobs run every test, the apps' self-tests and
+the Viewer smoke tests included: `tests/sanitizer-excluded.txt` lists no test, and the cases that
+lavapipe cannot run skip themselves (see
+[testing.md](testing.md#tests-on-cpu-devices-and-under-the-sanitizers)). `compare_selftest` runs on
+Windows only, because Compare is Windows-only.
+
+On Windows, an ASan executable needs `clang_rt.asan_dynamic-x86_64.dll` from the MSVC toolset that built
+it. Without it the loader raises a "System Error" dialog for every test executable. Find it through
+`vswhere` and `Microsoft.VCToolsVersion.default.txt` and prepend it to `PATH` for the current session only.
+This is the same as the CI step:
+
+```powershell
+$vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+$install = & $vswhere -latest -property installationPath
+$version = (Get-Content (Join-Path $install 'VC\Auxiliary\Build\Microsoft.VCToolsVersion.default.txt') -TotalCount 1).Trim()
+$env:PATH = (Join-Path $install "VC\Tools\MSVC\$version\bin\Hostx64\x64") + ";$env:PATH"
+where.exe clang_rt.asan_dynamic-x86_64.dll   # must print the path before you run anything
+```
+
+Do not add the folder to the permanent `PATH`: it is tied to the toolset version, and LLVM ships a DLL with the
+same name.
 
 ## Tests
 
@@ -195,7 +213,7 @@ CTest is the single test list. Two labels split it:
   (orbit camera, Studio project model, app-state JSON, app policy). No Vulkan
   device is needed. CI runs these after every build.
 - `gpu` (`tests/integration`): the `*_test` programs in `examples/`, plus
-  `studio_selftest`. They need a GPU with Vulkan 1.3.
+  `studio_selftest`, `compare_selftest`, the Viewer smoke tests and the syncval runs. They need a Vulkan 1.4 device.
 
 ```powershell
 ctest --test-dir build -C Release -L cpu --output-on-failure
@@ -203,9 +221,9 @@ ctest --test-dir build -C Release -L gpu --output-on-failure
 ```
 
 The continuous integration workflow (`.github/workflows/build.yml`) builds the
-project, runs the `cpu` tests and checks the install step. Hosted runners have
-no GPU, so the `gpu` tests are not run in CI. Run them on a machine with a GPU
-before you change the library.
+project, runs the `cpu` tests and checks the install step. It runs every `gpu` test on Mesa lavapipe (software Vulkan 1.4) under the sanitizers. The regression hashes and timing bounds are compared only on the reference GPU.
+Run the `gpu` tests on a machine with a GPU
+before you change the renderer, the readers or the writers, and before a release.
 
 The tests use their own fixtures. A few also run an extra check on a local
 scene under `assets\` when one is present, and skip it otherwise.
@@ -266,7 +284,7 @@ To add a platform, such as Android:
 | Configure fails while downloading | No network, or a proxy blocks GitHub or storage.googleapis.com. Configure again once the download works. |
 | `external/spz` is empty | The submodule was not cloned. Run `git submodule update --init --recursive`. |
 | The zlib DLL cannot be found at start-up | Run the program from its build or install `bin` folder, where the DLL is copied. |
-| Start-up error about the device or a Vulkan feature | The GPU or driver does not meet the requirements above. Update the driver or use a GPU that supports Vulkan 1.3. |
+| Start-up error about the device or a Vulkan feature | The GPU or driver does not meet the requirements above. Update the driver or use a GPU that supports Vulkan 1.4. |
 | Start-up error about 256 compute invocations | The GPU reports fewer than 256 invocations per workgroup. It is not supported. |
 | A build folder with a non-ASCII name fails while compiling shaders | `/utf-8` (MSVC) makes the compiler targets handle such a path, but `slangc` cannot write its output into a non-ASCII folder. This predates the `/utf-8` option. Build in a folder with an ASCII name. |
 | Many `[validation]` lines | Expected only with the validation layer on. Read the first message; it names the object and the call. |
