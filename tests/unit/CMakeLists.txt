@@ -200,8 +200,11 @@ if(TARGET sabercat_compare_core)
     target_compile_definitions(sabercat_compare_flip_reference PRIVATE
         SABERCAT_FLIP_IMAGES_DIR="${flip_source_dir}/images")
     # omp.h is used by the thread-count check in compare_flip_reference.cpp.
-    if(MSVC)
+    if(MSVC AND NOT SABERCAT_SANITIZE)
         set_source_files_properties(compare_flip_reference.cpp PROPERTIES COMPILE_OPTIONS "/openmp")
+    elseif(MSVC)
+        # MSVC AddressSanitizer does not support OpenMP; the thread comparison is skipped.
+        target_compile_definitions(sabercat_compare_flip_reference PRIVATE SABERCAT_NO_OPENMP_UNDER_SANITIZER=1)
     endif()
     if(TARGET zlib)
         add_custom_command(TARGET sabercat_compare_flip_reference POST_BUILD

@@ -125,6 +125,10 @@ void testCompareFlipReference(Context & ctx)
                                 std::memcmp(hdrSingle.exposureMap.data(), hdrMulti.exposureMap.data(),
                                             hdrSingle.exposureMap.size() * sizeof(float)) == 0);
             UNIT_CHECK_NEAR(ctx, ldrSingle.meanError, 0.159693, 1e-6);
+#elif defined(SABERCAT_NO_OPENMP_UNDER_SANITIZER)
+            // MSVC AddressSanitizer does not support OpenMP, so the sanitizer build runs the loops on one
+            // thread and has nothing to compare.
+            std::cout << "[SKIP] thread-count comparison: OpenMP is off in the sanitizer build" << std::endl;
 #else
             // Without OpenMP the thread comparison cannot run, so the check fails.
             UNIT_CHECK(ctx, false);

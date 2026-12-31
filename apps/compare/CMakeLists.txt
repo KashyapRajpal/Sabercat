@@ -55,8 +55,10 @@ add_library(sabercat_compare_core STATIC
 )
 # FLIP.h (flip_metric.cpp is the only file that includes it) runs its per-pixel
 # loops under '#pragma omp parallel for'. MSVC needs /openmp for them; the loops
-# have no reductions, so the output does not depend on the thread count.
-if(MSVC)
+# have no reductions, so the output does not depend on the thread count. MSVC's
+# AddressSanitizer does not support OpenMP (Microsoft "AddressSanitizer known issues"),
+# so sanitizer builds leave it off and the loops run on one thread.
+if(MSVC AND NOT SABERCAT_SANITIZE)
     set_source_files_properties(flip_metric.cpp PROPERTIES COMPILE_OPTIONS "/openmp")
 endif()
 target_include_directories(sabercat_compare_core
