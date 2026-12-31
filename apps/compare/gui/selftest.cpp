@@ -12,6 +12,7 @@
 #include "shader_dir.h"
 
 #include "app_util.h"
+#include "build_info.h"
 #include "orbit_camera.h"
 
 #include "compare_layout.h"
@@ -4443,6 +4444,15 @@ void checkLiveEdgeCases(GpuContext & context, sabercat::Renderer & host, const S
     }();
 }
 
+// True when timing checks would measure nothing useful: a CPU (software) Vulkan device such as lavapipe, or an
+// AddressSanitizer build. Those checks only print numbers, so they are skipped there.
+bool timingChecksSkipped(sabercat::Renderer & host)
+{
+    VkPhysicalDeviceProperties properties{};
+    vkGetPhysicalDeviceProperties(host.physicalDevice(), &properties);
+    return sabercat::app::kAddressSanitizer || properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU;
+}
+
 // Library decision, printed only: the Viewer and the Differentiable forward of one scene at 640x360 (is
 // the color bit-identical, which buffers does each leave valid), and the median forward time of each mode
 // at 960x540 and 1920x1080. Never fails, except for an exception that escapes.
@@ -4505,6 +4515,13 @@ void checkLiveViewerVsDifferentiable(GpuContext & context, sabercat::Renderer & 
                           depthThrew ? "yes" : "no", imageThrew ? "yes" : "no");
     }
 
+    if (timingChecksSkipped(host))
+    {
+        std::cout << "[SKIP] live viewer vs differentiable timing (960x540, 1920x1080): timing only, skipped on a "
+                     "software device or in a sanitizer build\n";
+        return;
+    }
+
     // Median of 30 timed forwards per mode (two untimed warm-up forwards first).
     const uint32_t sizes[2][2] = {{960, 540}, {1920, 1080}};
     for (const auto & size : sizes)
@@ -4555,6 +4572,11 @@ void checkLivePerformance(GpuContext & context, sabercat::Renderer & host, const
                           Compositor & compositor, MetricsGpu & metrics)
 {
     const std::string scenePath = liveScenePath(files);
+    if (timingChecksSkipped(host))
+    {
+        std::cout << "[SKIP] live performance: timing only, skipped on a software device or in a sanitizer build\n";
+        return;
+    }
     const int frames = liveFrameCount();
     const uint32_t sizes[2][2] = {{960, 540}, {1920, 1080}};
     for (const auto & size : sizes)
