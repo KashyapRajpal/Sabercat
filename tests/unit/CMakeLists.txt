@@ -109,6 +109,10 @@ if(TARGET sabercat_compare)
         -DWORK=${CMAKE_CURRENT_BINARY_DIR}/cli_hdr_work
         -P ${CMAKE_CURRENT_SOURCE_DIR}/../compare_golden/run_cli_checks.cmake)
     set_tests_properties(test_cli_hdr PROPERTIES LABELS cpu TIMEOUT 600)
+    if(SABERCAT_SANITIZE)
+        # Single-threaded FLIP (no OpenMP under MSVC AddressSanitizer) on a two-core CI runner.
+        set_tests_properties(test_cli_hdr PROPERTIES TIMEOUT 1800)
+    endif()
 endif()
 
 # Source scan of the read-only Viewer (apps/viewer/*.cpp): no project write path and no editing
@@ -213,6 +217,9 @@ if(TARGET sabercat_compare_core)
     endif()
     add_test(NAME compare_flip_reference COMMAND $<TARGET_FILE:sabercat_compare_flip_reference>)
     set_tests_properties(compare_flip_reference PROPERTIES LABELS cpu TIMEOUT 900)
+    if(SABERCAT_SANITIZE)
+        set_tests_properties(compare_flip_reference PROPERTIES TIMEOUT 2700)
+    endif()
 endif()
 
 # The renderer library is static, but its spz dependency is a shared zlib: the
