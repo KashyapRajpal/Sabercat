@@ -275,8 +275,14 @@ jobs:
           "VK_DRIVER_FILES=$icd" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
           "VK_ICD_FILENAMES=$icd" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
           $env:VK_DRIVER_FILES = $icd
-          vulkaninfo --summary | Tee-Object -FilePath vulkaninfo-summary.txt
-          if (-not (Select-String -Path vulkaninfo-summary.txt -Pattern 'apiVersion\s*=\s*1\.[4-9]')) { throw 'lavapipe is below the Vulkan 1.4 floor' }
+          # The Vulkan loader ignores VK_DRIVER_FILES and VK_ICD_FILENAMES in an elevated process, and
+          # the hosted runner runs as administrator. The loader also reads ICDs from the registry, so
+          # register the driver there as well (a DWORD value of 0 means enabled).
+          $key = 'HKLM:\SOFTWARE\Khronos\Vulkan\Drivers'
+          if (-not (Test-Path $key)) { New-Item -Path $key -Force | Out-Null }
+          New-ItemProperty -Path $key -Name $icd -Value 0 -PropertyType DWord -Force | Out-Null
+          vulkaninfo --summary 2>&1 | Tee-Object -FilePath vulkaninfo-summary.txt
+          if (-not (Test-Path vulkaninfo-summary.txt) -or -not (Select-String -Path vulkaninfo-summary.txt -Pattern 'apiVersion\s*=\s*1\.[4-9]')) { throw 'lavapipe is below the Vulkan 1.4 floor or was not found' }
 
       - name: Configure
         run: cmake -S . -B build -G "Visual Studio 17 2022" -A x64 -DSABERCAT_SANITIZE=address
