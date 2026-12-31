@@ -184,8 +184,8 @@ cmake --build build-asan --config RelWithDebInfo
 A sanitizer build is for diagnosis and CI only, never for packages: `cmake --install`
 refuses it. On Windows, put the folder of `clang_rt.asan_dynamic-x86_64.dll` (in the
 Visual Studio `VC\Tools\MSVC\<version>\bin\Hostx64\x64` folder) on `PATH` before you
-run the tests. CI runs both builds on Mesa lavapipe; the tests it skips are listed in
-`tests/sanitizer-excluded.txt`.
+run the tests. CI runs both builds on Mesa lavapipe and runs every test: the cases that
+lavapipe cannot run skip themselves (see [testing.md](testing.md#tests-on-cpu-devices-and-under-the-sanitizers)).
 
 ## Tests
 

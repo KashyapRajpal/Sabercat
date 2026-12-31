@@ -174,6 +174,35 @@ prove that a backward kernel change leaves every gradient unchanged: dump with t
 
 The F5 fixture (a dense 1600-Gaussian tile) probes every 4th pixel of tile 0 (64 probes): the full 256 would take the test past its time budget.
 
+## Tests on CPU devices and under the sanitizers
+
+CI runs the GPU tests on Mesa lavapipe, a CPU (software) Vulkan device, and the sanitizer jobs
+run every test: `tests/sanitizer-excluded.txt` lists no test. A test that needs something the
+device lacks skips that case and says so, instead of failing:
+
+- **Depth MAX resolve.** MSAA above 1x needs it. The mesh tests probe the capability once and skip
+  the MSAA cases on a device without it (software devices such as lavapipe lack it). MSAA 1x always
+  runs.
+- **Compute dispatch limit.** `compute_test` splits its 4 Mi element run into consecutive
+  dispatches when one dispatch would exceed `maxComputeWorkGroupCount`.
+- **Allocation limit.** The large case in `edit_test` skips when its single buffer exceeds the
+  device's single-allocation limit or its largest memory heap.
+- **Shading rate.** `device_test` expects `VK_KHR_fragment_shading_rate` only when the GPU offers
+  the attachment bit, and skips the checks that need it otherwise.
+- **Timing bounds.** The 1M-triangle BLAS bound in `mesh_shadow_test` and the transparent-merge
+  gate in `mesh_glass_test` are skipped on a CPU device and in an AddressSanitizer build. The
+  measurement still runs and prints.
+- **Numeric bounds.** `mesh_render_test` (depth bounds) and `mesh_oit_test` (nearest-depth bounds)
+  use looser, per-case bounds on a CPU device, because software rasterization differs from a
+  hardware GPU in the last bits. A hardware GPU keeps the tight bounds.
+
+A skipped case prints a `[SKIP]` line with its reason. A test that passes with some cases
+skipped says so in its result line, for example
+`[PASS] MSAA 4 (partial: 2 sub-case(s) skipped, no depth MAX resolve)`, so a partial pass is
+not mistaken for a full one. A skip is not a failure and does not change the exit code.
+
+To run a sanitizer build locally, see [Sanitizer builds](building.md#sanitizer-builds).
+
 ## Synchronization validation runs
 
 Two ctest entries, `borrowed_test_syncval` and `renderer_test_syncval` (labels `gpu` and
