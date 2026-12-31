@@ -92,7 +92,7 @@ if(TARGET sabercat_borrowed_test)
     add_test(NAME borrowed_test_syncval
         COMMAND $<TARGET_FILE:sabercat_borrowed_test>
         WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
-    set_tests_properties(borrowed_test_syncval PROPERTIES LABELS "gpu;syncval" TIMEOUT 900
+    set_tests_properties(borrowed_test_syncval PROPERTIES LABELS "gpu;syncval" TIMEOUT ${_sabercat_timeout}
         FAIL_REGULAR_EXPRESSION "\\[validation\\]|SYNC-HAZARD"
         ENVIRONMENT "VK_LAYER_ENABLES=VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT")
 endif()
@@ -101,7 +101,7 @@ if(TARGET sabercat_renderer_test)
     add_test(NAME renderer_test_syncval
         COMMAND $<TARGET_FILE:sabercat_renderer_test>
         WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
-    set_tests_properties(renderer_test_syncval PROPERTIES LABELS "gpu;syncval" TIMEOUT 900
+    set_tests_properties(renderer_test_syncval PROPERTIES LABELS "gpu;syncval" TIMEOUT ${_sabercat_timeout}
         FAIL_REGULAR_EXPRESSION "\\[validation\\]|SYNC-HAZARD|Validation layer requested but not available"
         ENVIRONMENT "VK_LAYER_ENABLES=VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT")
 endif()
@@ -120,7 +120,7 @@ if(TARGET sabercat_scene_suite_test)
         COMMAND $<TARGET_FILE:sabercat_scene_suite_test>
                 --report ${CMAKE_BINARY_DIR}/tests/scene_suite/report.json
         WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
-    set_tests_properties(scene_suite_test PROPERTIES LABELS gpu TIMEOUT 900 SKIP_RETURN_CODE 77
+    set_tests_properties(scene_suite_test PROPERTIES LABELS gpu TIMEOUT ${_sabercat_timeout} SKIP_RETURN_CODE 77
         FAIL_REGULAR_EXPRESSION "\\[validation\\]")
 endif()
 
@@ -131,7 +131,7 @@ if(TARGET sabercat_studio)
     add_test(NAME studio_selftest
         COMMAND $<TARGET_FILE:sabercat_studio> --selftest
                 ${CMAKE_BINARY_DIR}/tests/studio_selftest-$<CONFIG>)
-    set_tests_properties(studio_selftest PROPERTIES LABELS "gpu;apps" TIMEOUT 900
+    set_tests_properties(studio_selftest PROPERTIES LABELS "gpu;apps" TIMEOUT ${_sabercat_timeout}
         FAIL_REGULAR_EXPRESSION "\\[validation\\]")
 endif()
 
@@ -142,7 +142,7 @@ if(TARGET sabercat_compare)
     add_test(NAME compare_selftest
         COMMAND $<TARGET_FILE:sabercat_compare> --selftest
                 ${CMAKE_BINARY_DIR}/tests/compare_selftest-$<CONFIG>)
-    set_tests_properties(compare_selftest PROPERTIES LABELS "gpu;apps" TIMEOUT 900
+    set_tests_properties(compare_selftest PROPERTIES LABELS "gpu;apps" TIMEOUT ${_sabercat_timeout}
         FAIL_REGULAR_EXPRESSION "\\[validation\\]")
 endif()
 
