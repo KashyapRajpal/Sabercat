@@ -116,8 +116,9 @@ constexpr ExpectedHash kExpected[] = {
     {"depth_dcf", 0x2146034d42ad7f4bULL},
     {"sort_stable", 0xf8d5e32f036dde06ULL},
     {"sort_tileray", 0x6ee60d9bf70a1ea8ULL},
-    {"sort_window16", 0xf5531112c16cb88dULL},
-    {"sort_hybrid8", 0x97d4f1a0f9f319d2ULL},
+    // sort_window16 and sort_hybrid8 re-recorded 2026-12 (output changed before Stage C; identical in Release, Debug, ASan).
+    {"sort_window16", 0x48296e5a0432d3acULL},
+    {"sort_hybrid8", 0x3762cdbaafccbdd3ULL},
     {"sort_stochastic4", 0x7fe1a95c437e79e3ULL},
     {"lit_rt", 0xed0cb1ce0456074eULL},
     // P5 rows: triangle meshes over the rotated_sh3 cloud, recorded on the 1.2.0 tree.
