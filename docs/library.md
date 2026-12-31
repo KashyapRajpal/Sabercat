@@ -78,8 +78,20 @@ if (!renderer.initialize({}, /*enableValidation=*/true, shaderDir))
     // Vulkan bring-up failed. The reason is in the log.
 }
 // ... use the renderer ...
-renderer.shutdown();   // the destructor releases the same objects
+renderer.shutdown();   // optional: the destructor does the same
 ```
+
+`shutdown()` and the destructor run the same teardown, and a second call does
+nothing. It waits for the queues Sabercat submits to, frees the passes and the
+per-frame objects, then the swapchain and its image views, calls
+`onSurfaceRelease` (so the surface can be destroyed), and shuts the device
+down. The swapchain objects belong to the renderer, so they are freed on every
+path, including an `initialize()` that failed partway. Destroy the renderer
+before the Vulkan loader or the window system goes away. The
+`onSurfaceRelease` callback runs during teardown, so what it captures must
+outlive the renderer, and an exception it throws is swallowed. On a borrowed
+device the host's device and instance survive, and only Sabercat's own objects
+are destroyed.
 
 `initialize()` takes three arguments:
 
@@ -401,6 +413,8 @@ const sabercat::SceneBounds b = renderer.sceneBounds();
 reallocates the image, so the last forward is invalidated, and the image view
 handle changes. Set a camera whose intrinsics match the new size. It throws
 while a surface is attached, because the swapchain decides the size there.
+If the resize throws, nothing has changed: `width()`, `height()` and the image
+keep their old values. The renderer size always equals the forward image size.
 
 ## Forward and backward
 
@@ -1343,6 +1357,14 @@ buffers. It is the rule set for both owned and borrowed devices.
 - **Other queues need a host wait.** If your work uses a different queue, wait
   for it on the host before calling Sabercat. Sabercat's completion covers
   the other direction.
+- **Waits cover Sabercat's queues only.** When Sabercat must be idle (swapchain
+  recreation, frame rebuilds, debug-view resizes, `shutdown()` and the
+  destructor) it waits on `graphicsQueue()` and `submitQueue()`, not on the
+  whole device. If your context lends queues that you also submit to (for
+  instance, the same queue for your own work), that work is waited for too,
+  but Sabercat does not wait for a different queue that you use on another
+  thread. Do not submit to such a queue while a resize or teardown is
+  running, or wait for it yourself first.
 - **Exclusive sharing.** Sabercat's buffers use `VK_SHARING_MODE_EXCLUSIVE`.
   Queue family ownership transfers are not part of this contract.
 - **External synchronization.** `VkQueue` is externally synchronized, and
@@ -1352,7 +1374,7 @@ buffers. It is the rule set for both owned and borrowed devices.
 - **No thread affinity.** A Sabercat call may come from any thread, but one
   call at a time per renderer, and per set of renderers sharing a queue.
   Keep GLFW and your UI on their own required thread. `Logger` is
-  thread-safe; call `Logger::setLevel()` before other threads log.
+  thread-safe, and `Logger::setLevel()` may be called from any thread.
 - **`present()` is asynchronous.** Unlike the other calls it can return before
   its GPU work finishes. That work runs on `graphicsQueue()`, and every later
   submission to `computeQueue()`, Sabercat's or yours, is ordered after it.
@@ -1411,7 +1433,9 @@ Errors reach the caller in one of three ways.
 | Loaders, writers, `ProjectIO`, and most other calls | Throw `std::runtime_error` |
 
 `Logger` writes messages with levels `debug`, `info`, `warning`, `error` and
-`critical`. `Logger::setLevel()` sets the threshold.
+`critical`. `Logger::setLevel()` sets the threshold. It may be called from any
+thread: the level is read and written atomically (relaxed), so a message logged
+at the same moment uses the old or the new level.
 
 The borrowing checks run before any state changes. A `borrowGaussians()` call
 that fails leaves the current scene in place. The C ABI makes the same
