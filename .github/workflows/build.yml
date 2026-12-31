@@ -241,13 +241,13 @@ jobs:
   windows-asan:
     runs-on: windows-2022
     # The ASan build on a 2-core runner is slow (the GPU tests alone take over an hour), so the
-    # tests run in three shards. ctest -I 1,,3 runs every third test starting at the first, -I 2,,3
-    # and -I 3,,3 the others. The CPU tests run in shard 1 only.
-    timeout-minutes: 120
+    # tests run in four shards. ctest -I 1,,4 runs every fourth test starting at the first, and -I 2,,4
+    # to -I 4,,4 the others. The CPU tests run in shard 1 only.
+    timeout-minutes: 150
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3]
+        shard: [1, 2, 3, 4]
     env:
       MESA_VERSION: 26.3.3
       MESA_SHA256: 13e1eac06eae95235d9fc539479e76249aae620073db2a9f3724c25a4d92f48c
@@ -323,10 +323,10 @@ jobs:
           if ($names) {
             $regex = '^(' + (@($names) -join '|') + ')$'
             Write-Host "excluded: $regex"
-            ctest --test-dir build -C RelWithDebInfo -L gpu -I "$($env:SHARD),,3" -E $regex --output-on-failure
+            ctest --test-dir build -C RelWithDebInfo -L gpu -I "$($env:SHARD),,4" -E $regex --output-on-failure
           } else {
             Write-Host 'excluded: nothing'
-            ctest --test-dir build -C RelWithDebInfo -L gpu -I "$($env:SHARD),,3" --output-on-failure
+            ctest --test-dir build -C RelWithDebInfo -L gpu -I "$($env:SHARD),,4" --output-on-failure
           }
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
