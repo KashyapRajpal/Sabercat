@@ -14,7 +14,7 @@ It ships as:
 - `sabercat_studio`, a layer editor with Gaussian selection, transform, delete, duplicate and undo, project files, and PLY / GLB / SPZ export, and
 - `sabercat_compare`, an image and scene comparer with PSNR, FLIP and HDR-FLIP metrics, in a window or on the command line.
 
-Sabercat 1.1.1 is the current release. Windows 10/11 (x64) with Visual Studio 2022 is the tested platform.
+Sabercat 1.3.0 is the current release. Windows 10/11 (x64) with Visual Studio 2022 is the tested platform.
 
 ![Sabercat feature reel](docs/media/sabercat-demo.gif)
 
@@ -61,7 +61,7 @@ The design decisions that shape the engine, with measured results. Timings are o
   - GLB export reloads untransformed layers bit for bit.
   - Layer transforms are restricted to translation, rotation and uniform scale. Under those, means, rotations, scales and spherical-harmonic bands transform without approximation.
   - Saves write a temporary file and rename it, so a failed save never corrupts a project.
-- **Verified with numbers, not screenshots.** Every kernel has a C++ reference. The forward pass matches it to a worst color error of 1.2e-7 and a depth error of 0. Gradients agree to within fp32-atomic rounding. The 46 GPU tests fail on any Vulkan validation message.
+- **Verified with numbers, not screenshots.** Every kernel has a C++ reference. The forward pass matches it to a worst color error of 1.2e-7 and a depth error of 0. Gradients agree to within fp32-atomic rounding. The 51 GPU tests fail on any Vulkan validation message.
 - **Long GPU work stays responsive.** The visibility bake sizes its submissions to a time budget, so a dense scene never trips the Windows GPU timeout. The batches never drop below a floor, since a smaller batch would only add submissions without finishing sooner.
 
 ## Requirements
@@ -186,13 +186,13 @@ The prebuilt release zip and the `add_subdirectory` alternative are described in
 
 ## Tests
 
-The 46 GPU tests are the 44 example programs (`examples/*_test` and `examples/trainer_example`) plus `studio_selftest` and `compare_selftest`. `scene_suite_test` skips unless a scene suite is supplied (see [docs/testing.md](docs/testing.md)). They are registered with CTest in `tests/integration`. They need a Vulkan 1.4 GPU, so run them on a local machine:
+The 51 GPU tests (label `gpu`) are the 45 example programs (`examples/*_test` and `examples/trainer_example`), `studio_selftest`, `compare_selftest`, the Viewer smoke tests `viewer_smoke` and `viewer_smoke_mesh`, and `borrowed_test_syncval` and `renderer_test_syncval`, which rerun two of the programs with synchronization validation. `scene_suite_test` skips unless a scene suite is supplied (see [docs/testing.md](docs/testing.md)). They are registered with CTest in `tests/integration`. They need a Vulkan 1.4 device. Run them on a local GPU:
 
 ```powershell
 ctest --test-dir build -C Release --output-on-failure
 ```
 
-A test fails when its output contains a `[validation]` line. Continuous integration builds the project but does not run these tests, because hosted runners have no GPU.
+A test fails when its output contains a `[validation]` line. Continuous integration also runs them on Mesa lavapipe, a software Vulkan 1.4 device, under AddressSanitizer on Windows and Linux (with UndefinedBehaviorSanitizer and LeakSanitizer on Linux). Cases that need a feature lavapipe lacks skip themselves, and the regression hashes are compared only on the reference GPU, so run the suite on a GPU before a release.
 
 The 9 CPU tests (label `cpu`) need no GPU: `command_buffer_test`, `mesh_io_test`, `c_abi_layout_test`, `spirv_manifest_test`, `unit_test`, `compare_flip_reference`, `test_cli_golden`, `test_cli_hdr` and `viewer_readonly_scan`. Run them with `ctest --test-dir build -C Release -L cpu`. Continuous integration runs them.
 

@@ -6,17 +6,22 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [1.3.0] - 2026-12-30
 
+This release raises the minimum to Vulkan 1.4, so it is 1.3.0 and not a patch release. The C++ API, the C ABI and the CMake package are unchanged, and `find_package(Sabercat 1.0)` still finds it. Sabercat 1.2.0 remains the release for Vulkan 1.3 GPUs.
+
 ### Added
 
 - `DebugVisualizer::discardRecordedLayout(frameIndex)`: marks a frame slot's debug-view image as not yet transitioned, so a frame dropped by a failed `present()` does not leave a stale layout. It is a non-virtual, ABI-compatible addition.
-- CI builds Sabercat and runs the CPU tests and the GPU tests, on Mesa lavapipe, under AddressSanitizer on Linux (with UBSan) and on Windows (MSVC, which has no UBSan or LeakSanitizer). The C ABI test (`c_api_test`) is among them. The `SABERCAT_SANITIZE` CMake option turns the sanitizers on for a local build. It is off by default, and `cmake --install` refuses a sanitizer build, so one is never packaged. Every test runs under the sanitizers: the cases that lavapipe cannot run skip themselves (see [docs/testing.md](docs/testing.md)), and `tests/sanitizer-excluded.txt` lists no test.
+- CI builds Sabercat and runs the CPU tests and the GPU tests, on Mesa lavapipe, under AddressSanitizer on Linux (with UBSan) and on Windows (MSVC, which has no UBSan or LeakSanitizer). The C ABI test (`c_api_test`) is among them. The `SABERCAT_SANITIZE` CMake option turns the sanitizers on for a local build. It is off by default, and `cmake --install` refuses a sanitizer build, so one is never packaged. Every test runs under the sanitizers, the apps' self-tests and the Viewer smoke tests included: `tests/sanitizer-excluded.txt` lists no test, and the cases that lavapipe cannot run skip themselves (see [docs/testing.md](docs/testing.md)). `compare_selftest` runs on Windows only, because Compare is Windows-only. `scene_suite_test` reports itself skipped unless a scene suite is supplied.
 - A Linux CPU job in CI, and a POSIX package script that writes a `.tar.gz` with a `manifest.json`. The SPIR-V manifest check takes a per-platform overlay for kernels whose bytes differ.
 - `Renderer::attachSurface()` refuses a graphics queue family that differs from the family of the queue Sabercat submits to, because presentation across families is not supported. It throws, and the renderer stays unattached.
 - Tests that need a feature a device lacks now skip that case and say so, instead of failing or being excluded: depth MAX resolve for MSAA, the shading-rate extension, and an allocation larger than the device limit. A test that skips some cases prints `[PASS] <name> (partial: N sub-case(s) skipped, ...)`. On CPU (software) devices such as lavapipe, the numeric bounds that only a hardware GPU meets are relaxed case by case, and the timing bounds are skipped, as they are in AddressSanitizer builds. The measurements still run and print. See [docs/testing.md](docs/testing.md).
+- `backward_regression_test`: hashes every gradient buffer of the backward pass over seeded fixtures, checks that two runs agree bit for bit, and on the reference device compares against stored hashes. `--dump` and `--compare` prove that a backward kernel change leaves every gradient unchanged.
+- Two synchronization-validation runs, `borrowed_test_syncval` and `renderer_test_syncval` (labels `gpu` and `syncval`), rerun the borrowed and renderer tests with the validation layer's synchronization validation. A `SYNC-HAZARD` fails them.
+- `viewer_smoke` and `viewer_smoke_mesh`: the Viewer opens a splat file and a mesh file with validation and renders for a few seconds. A load or frame error fails the test. The Viewer's diagnostic mode now exits 1 on a start-up load error, a frame error or no presented frame.
 
 ### Changed
 
-- **Vulkan 1.4 is the minimum.** The owned device, borrowed contexts and the C ABI need Vulkan 1.4 (SDK 1.4.303 or newer headers). A borrowed context or `SabercatDeviceInfo` below 1.4 is rejected with an error that names both versions. The owned device picks a discrete GPU first, then an integrated one, then a CPU device.
+- **Breaking requirement: Vulkan 1.4 is the minimum.** The owned device, borrowed contexts and the C ABI need Vulkan 1.4 (SDK 1.4.303 or newer headers). A borrowed context or `SabercatDeviceInfo` below 1.4 is rejected with an error that names both versions. The owned device picks a discrete GPU first, then an integrated one, then a CPU device.
 - **One queue on a Sabercat-created device.** It creates one queue, from the first family that has graphics and compute, and uses it for presentation and every other submission. `computeQueue()`, `graphicsQueue()` and `submitQueue()` return the same queue, and `DeviceFeatures::hasDedicatedComputeQueue` is false there. A GPU with no such family falls back to the first graphics family and the first compute family; headless work runs and presenting is refused.
 - **Borrowed contexts with two queues.** When a context lends separate graphics (present) and compute queues of one family, `present()` signals a semaphore and a small submit on the compute queue waits on it, so work submitted after `present()` runs after the present. With one queue no extra objects are created.
 - `present()` is asynchronous: its GPU work runs on `graphicsQueue()`, and every later submission to `computeQueue()` is ordered after it.
@@ -26,6 +31,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - Reader and shader files open through UTF-8 paths on Windows (`.ply`, `.splat`, `.ksplat`, OBJ and shader files), so a non-ASCII folder name works. The installed shader folder is resolved the same way. The examples read `SABERCAT_SHADER_DIR` as UTF-8, and MSVC compiles Sabercat's own sources with `/utf-8`.
 - **Queue-scoped waits.** Sabercat waits on the queues it submits to (`graphicsQueue()` and `submitQueue()`) instead of calling `vkDeviceWaitIdle()`, in swapchain recreation, frame rebuilds, debug-view resizes and teardown. It does not wait for queues the host uses on other threads, so a host that shares a device must not submit to its own queues during a recreate. See [docs/library.md](docs/library.md).
 - **Present bridge.** On a borrowed context with two queues, the bridge submit that orders later compute work after `present()` carries no command buffer, so it needs no per-frame command objects.
+- `backward_rasterize` composites the color and depth behind each contributor with one accumulator, updated after the contributor's alpha gradient is formed. Shader and header comments describe behavior instead of naming other implementations.
+- The Viewer and Studio default MSAA count is 1x on a device without depth MAX resolve (it was 4x unlit or 2x lit up to the device maximum, which made every mesh frame fail on such a device, for example Mesa lavapipe).
+- Compare's FLIP code runs single-threaded in AddressSanitizer builds on MSVC, which does not support OpenMP; release builds are unchanged.
 
 ### Fixed
 
@@ -44,7 +52,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Numerics
 
-- `forward_regression_test` hashes for `sort_window16` and `sort_hybrid8` were re-recorded. The output of those two sort modes changed before the threading work; the new values are identical in Release, Debug and AddressSanitizer builds. All other hashes are unchanged.
+- Changed: the `forward_regression_test` hashes of `sort_window16` and `sort_hybrid8` were re-recorded on the reference RTX 5070 Ti. With the Vulkan 1.4 instance, the driver fuses the color accumulation of `tile_rasterize_window` (`accumulated += transmittance * alpha * color`) into a fused multiply-add, which the SPIR-V allows. 28.6k of 196.6k output floats differ, by at most 3-4 ULP (largest absolute difference 1.79e-7). Alpha and the sort order are bit-identical, the kernel's SPIR-V is unchanged, and the result is the same on every run. The other 15 hashes are unchanged.
+- Unchanged: every gradient. `backward_rasterize` has new SPIR-V (see Changed), and its gradients are bit-identical to 1.2.0, per contribution, on an RTX 5070 Ti and on lavapipe, as `backward_regression_test` checks. Every other kernel shipped in 1.2.0 is byte-identical, as `spirv_manifest_test` checks.
 
 ## [1.2.0] - 2026-12-16
 
