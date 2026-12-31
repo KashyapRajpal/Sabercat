@@ -312,6 +312,8 @@ jobs:
         run: ctest --test-dir build -C RelWithDebInfo -L cpu --output-on-failure
 
       - name: GPU tests
+        # Runs even when the CPU tests failed, so one run shows every failure.
+        if: ${{ !cancelled() }}
         env:
           SHARD: ${{ matrix.shard }}
         shell: pwsh
