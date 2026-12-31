@@ -9,8 +9,9 @@ between releases. What ships today is in [CHANGELOG.md](CHANGELOG.md) and
 | --- | --- |
 | 1.1 | Evaluation tooling; a sorting study against popping; release packages built in CI; repository checks (headers, secrets, local paths); Zip64 and an SPZ writer; Studio editing (first part of S2) |
 | 1.2 (done) | Hybrid rendering (triangles and splats together) with dynamic rendering, OBJ import, triangle edge anti-aliasing (MSAA), opt-in variable rate shading and opt-in weighted blended OIT; Studio mesh layers and the transform gizmo, with project format version 2 |
-| 1.3 | Material system: a shared material table, a layered model, glTF materials and KTX2 textures |
-| 1.4 | Reflections: reflection rays through the splats, a high-frequency environment and one-bounce reflections |
+| 1.3 (done) | Threading and queue safety, the Vulkan 1.4 floor, sanitizer CI on a software Vulkan device, a Linux CI build |
+| 1.4 | Material system: a shared material table, a layered model, glTF materials and KTX2 textures |
+| 1.5 | Reflections: reflection rays through the splats, a high-frequency environment and one-bounce reflections |
 | 2.0 | Volumetric and neural rendering |
 
 Sabercat Studio phases land during 1.x as they are ready (see
@@ -88,7 +89,7 @@ correct blending between the two.
 - **Order-independent transparency (opt-in).** Weighted blended OIT for unlit
   transparent triangles. It is approximate, so the sorted lists stay the
   default.
-- **Moved to 1.3 or later:** the hardware-rasterized splat evaluation (splats
+- **Moved to 1.4 or later:** the hardware-rasterized splat evaluation (splats
   drawn as quads through the graphics pipeline) and the splat per-tile shading
   rate. The per-tile prototype was not built.
 - Candidates after 1.2: forward-lit order-independent transparency (lit glass
@@ -104,7 +105,7 @@ gizmo. Projects are saved in format version 2. The Viewer is view-only.
 | --- | --- |
 | Hybrid rendering | Opaque and transparent triangles composite with splats to match a CPU reference compositor on test scenes, within a stated tolerance |
 
-## 1.3: material system
+## 1.4: material system
 
 **Material system.** Extends the per-Gaussian metallic, roughness and base
 color values with a material table that splats and triangles share.
@@ -122,7 +123,7 @@ color values with a material table that splats and triangles share.
 | --- | --- |
 | Material system | Every material layer matches a CPU port of the shading model; glTF materials round-trip through import and export |
 
-## 1.4: reflections
+## 1.5: reflections
 
 **Reflections.**
 
@@ -161,7 +162,7 @@ Studio phases are described in [docs/studio-design.md](docs/studio-design.md).
 | S2 | Editing. In 1.1: GPU layer merge (layer transforms applied by a kernel instead of on the host), box, sphere and rectangle selection, transform, delete, duplicate, undo. Later in 1.x: lasso, polygon and brush selection, a screen-space outline around the selected splats, a gizmo | Every operation matches a CPU reference on a synthetic cloud. Undo restores the buffers bit-exactly |
 | S3 | Trainer plugin: time-sliced training and refine-to-photo inside Studio, with an index remap after edits | A capture trains while the viewport stays interactive. Editing during training keeps the optimizer state consistent |
 | S4 | Generation: a generator plugin interface, a sidecar backend, then an in-process backend | One image becomes splats inside Studio. Both backends render the same result within a stated tolerance |
-| S5 | Material painting and relight export: a brush for material parameters (base color, roughness, metallic, normals, and the material system's layers from 1.3), a vendor glTF extension for relight data, and PLY attributes that other 3DGS tools read | A painted, relit scene exports and reloads with identical streams |
+| S5 | Material painting and relight export: a brush for material parameters (base color, roughness, metallic, normals, and the material system's layers from 1.4), a vendor glTF extension for relight data, and PLY attributes that other 3DGS tools read | A painted, relit scene exports and reloads with identical streams |
 
 Studio items that are not yet in a phase:
 
@@ -179,21 +180,21 @@ section of [docs/studio-design.md](docs/studio-design.md).
 
 - **Occlusion culling** in the forward pass. Deferred when the frustum and
   LOD culling landed.
-- **Threading and scheduling follow-ups.** The 1.2.1 release fixes the
+- **Threading and scheduling follow-ups.** The 1.3.0 release fixes the
   queue and teardown lifetime risks found in a threading audit. What it
-  leaves is listed here. The items for 1.3 and later are recommendations
+  leaves is listed here. The items for 1.4 and later are recommendations
   and wait for measurements.
-  - 1.3: present fences through `VK_EXT_swapchain_maintenance1` on devices
+  - 1.4: present fences through `VK_EXT_swapchain_maintenance1` on devices
     Sabercat creates, so the presentation engine's use of the per-image
     semaphores and the swapchain is waited on formally. Borrowed contexts
     would need a new feature declaration.
-  - 1.3: background parse and decode for Viewer load, Studio import and
+  - 1.4: background parse and decode for Viewer load, Studio import and
     Compare image open (uploads and scene replacement stay on the owner
     thread), and Studio save and export from an immutable snapshot.
-  - 1.3: fewer host waits inside a frame, with the public synchronous
+  - 1.4: fewer host waits inside a frame, with the public synchronous
     contract unchanged.
-  - 1.4: a resumable visibility bake with progress and cancellation.
-  - After 1.3, with measurements: parallel secondary-buffer recording and
+  - 1.5: a resumable visibility bake with progress and cancellation.
+  - After 1.4, with measurements: parallel secondary-buffer recording and
     async compute on a second queue. Timeline semaphores come with async
     compute, because borrowed contexts would need a new feature declaration.
     Compare video decode and prefetch belong to the Compare app. A UI and
@@ -203,7 +204,23 @@ section of [docs/studio-design.md](docs/studio-design.md).
   (MSVC's `/utf-8` fixes the compiler targets, not `slangc`). Build in an ASCII folder for now. A
   fix needs a `slangc` change or a build step that writes to an ASCII temporary folder. See the
   Troubleshooting table in [docs/building.md](docs/building.md).
-- **Linux.** CI builds Sabercat on Linux (GCC 12 and Clang) and runs the CPU tests, the sanitizer job runs the GPU tests on Mesa lavapipe, and a POSIX script packages a `.tar.gz`. Linux is not a supported release target yet: it is untested on real GPUs, and the native file dialogs and Browse button are Windows-only.
+
+## Platforms
+
+- **macOS.** The first macOS release runs on Vulkan 1.3 through the Vulkan
+  loader, with LunarG's KosmicKrisp driver (Apple silicon, macOS 26 or later)
+  or MoltenVK (macOS 14 or later). macOS builds require Vulkan 1.3; Windows and
+  Linux require Vulkan 1.4. Ray-traced shadows, the visibility bake and
+  variable rate shading are not available on macOS unless the driver adds
+  them. Intel Macs run through MoltenVK on a best-effort basis, with no release
+  target. The Viewer, Studio and Compare ship as `.app` bundles. Aimed at a 1.x
+  minor release, with no number yet.
+- **Metal (later).** A native Metal backend for Apple silicon, so macOS gets
+  ray tracing and does not depend on a Vulkan layer. It needs a rendering
+  abstraction inside the library, planned for the 2.0 cycle, and then lands in
+  2.x minor releases. The C ABI keeps its current functions and gains
+  Metal-specific ones.
+- **Linux.** CI builds Sabercat on Linux (GCC 12 and Clang) and runs the CPU tests, the sanitizer job runs the GPU tests on Mesa lavapipe, and a POSIX script packages a `.tar.gz`. Linux is not a supported release target yet: it is untested on real GPUs, and the native file dialogs and Browse button are Windows-only. Compare is Windows-only.
 
 ## Formats
 
@@ -225,7 +242,6 @@ Formats that the readers do not load yet:
 
 ## Not planned
 
-- macOS.
 - Mesh authoring. (Hybrid rendering in 1.2 renders imported triangle meshes;
   it does not edit them.)
 - Cloud services.

@@ -37,7 +37,7 @@ struct TextureTransform // 24 B
     uint32_t enabled = 0;
 };
 
-// Minimal glTF core PBR material. 1.3 appends fields with defaults, so use member
+// Minimal glTF core PBR material. 1.4 appends fields with defaults, so use member
 // names, not positional aggregate initialization.
 struct Material
 {
