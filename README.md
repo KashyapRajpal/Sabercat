@@ -4,7 +4,7 @@
 
 Sabercat is a GPU engine for 3D Gaussian splats. It renders splat scenes in real time, computes gradients through the renderer for training, and relights scenes with ray-traced shadows cast by the splats themselves.
 
-All GPU work runs as Vulkan 1.3 compute. There is no graphics pipeline and no render pass; the kernels are written in Slang and the host in C++20. Every stage is checked numerically against an independent CPU reference. Sabercat is built to be embedded: a trainer or an application can hand it its own Vulkan device and Gaussian buffers, and Sabercat renders and differentiates them in place, without copies.
+All GPU work runs as Vulkan 1.4 compute. There is no graphics pipeline and no render pass; the kernels are written in Slang and the host in C++20. Every stage is checked numerically against an independent CPU reference. Sabercat is built to be embedded: a trainer or an application can hand it its own Vulkan device and Gaussian buffers, and Sabercat renders and differentiates them in place, without copies.
 
 It ships as:
 
@@ -29,7 +29,7 @@ Prebuilt packages are on the [Releases page](https://github.com/KashyapRajpal/Sa
 | [sabercat-1.2.0-win64-apps.zip](https://github.com/KashyapRajpal/Sabercat/releases/download/v1.2.0/sabercat-1.2.0-win64-apps.zip) | Trying Sabercat: the Viewer, Studio and Compare, ready to run |
 | [sabercat-1.2.0-win64.zip](https://github.com/KashyapRajpal/Sabercat/releases/download/v1.2.0/sabercat-1.2.0-win64.zip) | Developers: the library, C ABI, headers and CMake package (see [docs/consuming.md](docs/consuming.md)) |
 
-You need Windows 10 or 11 (x64) and a GPU driver with Vulkan 1.3. Unzip the apps package and run `bin\Release\sabercat_viewer.exe`, `bin\Release\sabercat_studio.exe` or `bin\Release\sabercat_compare.exe`. `README.txt` in the zip covers how to run the apps and where to report problems.
+You need Windows 10 or 11 (x64) and a GPU driver with Vulkan 1.4. Unzip the apps package and run `bin\Release\sabercat_viewer.exe`, `bin\Release\sabercat_studio.exe` or `bin\Release\sabercat_compare.exe`. `README.txt` in the zip covers how to run the apps and where to report problems.
 
 ## Features
 
@@ -69,10 +69,10 @@ The design decisions that shape the engine, with measured results. Timings are o
 | Item | Requirement |
 | --- | --- |
 | OS | Windows 10 or 11, x64 |
-| GPU | Vulkan 1.3. Compute workgroups of at least 256 invocations. 32-bit float atomics for the backward pass. Ray query is optional and enables ray-traced shadows and the visibility bake. |
+| GPU | Vulkan 1.4. Compute workgroups of at least 256 invocations. 32-bit float atomics for the backward pass. Ray query is optional and enables ray-traced shadows and the visibility bake. |
 | Compiler | Visual Studio 2022 (C++20) |
 | CMake | 3.22 or newer |
-| Vulkan SDK | 1.3 or newer (1.4.309.0 is tested). It provides `slangc` (build time only) and the validation layer (optional, run time only). |
+| Vulkan SDK | 1.4.303 or newer (1.4.309.0 is tested). It provides `slangc` (build time only) and the validation layer (optional, run time only). |
 | Network | Configure downloads zlib, libwebp, nlohmann_json and Dear ImGui with CMake `FetchContent`. GLFW is used from the system when installed, and fetched otherwise. GLM and VMA come from the Vulkan SDK when it ships them, and are fetched otherwise (`-DSABERCAT_FETCH_HEADER_DEPS=ON` always fetches). |
 
 ## Build
@@ -186,7 +186,7 @@ The prebuilt release zip and the `add_subdirectory` alternative are described in
 
 ## Tests
 
-The 46 GPU tests are the 44 example programs (`examples/*_test` and `examples/trainer_example`) plus `studio_selftest` and `compare_selftest`. `scene_suite_test` skips unless a scene suite is supplied (see [docs/testing.md](docs/testing.md)). They are registered with CTest in `tests/integration`. They need a Vulkan 1.3 GPU, so run them on a local machine:
+The 46 GPU tests are the 44 example programs (`examples/*_test` and `examples/trainer_example`) plus `studio_selftest` and `compare_selftest`. `scene_suite_test` skips unless a scene suite is supplied (see [docs/testing.md](docs/testing.md)). They are registered with CTest in `tests/integration`. They need a Vulkan 1.4 GPU, so run them on a local machine:
 
 ```powershell
 ctest --test-dir build -C Release --output-on-failure
