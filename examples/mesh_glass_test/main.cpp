@@ -2057,6 +2057,13 @@ void casePerformance()
         {
             throw std::runtime_error("this device cannot run mesh rendering");
         }
+        // The numbers are printed only (the gate is skipped on a software device and under ASan),
+        // and the 1080p size takes longer than the test timeout there.
+        if (size.width > 960 && kAddressSanitizerBuild && isSoftwareDevice(*renderer))
+        {
+            std::printf("  [SKIP] %s: software device in an AddressSanitizer build\n", size.label);
+            continue;
+        }
         // One splat behind the camera, so the ForwardPass runs and stamps its stage timings. It
         // contributes nothing to the image.
         GaussianSet behind;

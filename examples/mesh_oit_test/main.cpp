@@ -582,6 +582,19 @@ bool skipMsaaCase(const std::string & name, uint32_t msaa)
     return true;
 }
 
+// True in an AddressSanitizer build, whose instrumentation makes wall-clock timing meaningless.
+#if defined(__SANITIZE_ADDRESS__)
+constexpr bool kAddressSanitizerBuild = true;
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer)
+constexpr bool kAddressSanitizerBuild = true;
+#else
+constexpr bool kAddressSanitizerBuild = false;
+#endif
+#else
+constexpr bool kAddressSanitizerBuild = false;
+#endif
+
 // True when the renderer runs on a CPU (software) Vulkan device, such as lavapipe.
 bool isSoftwareDevice(const Renderer & renderer)
 {
@@ -2085,6 +2098,17 @@ double meanForwardMs(Renderer & renderer)
 void caseErrorReport()
 {
 #ifdef NDEBUG
+    // A report that prints numbers; under AddressSanitizer on a software device it takes longer
+    // than the test timeout.
+    if (kAddressSanitizerBuild)
+    {
+        auto probe = makeRenderer(64, 64);
+        if (isSoftwareDevice(*probe))
+        {
+            std::printf("[SKIP] error report: software device in an AddressSanitizer build\n");
+            return;
+        }
+    }
     const std::filesystem::path root = std::filesystem::temp_directory_path() / "sabercat_oit_report";
     std::printf("error report: raw captures in %s\n", root.string().c_str());
 
