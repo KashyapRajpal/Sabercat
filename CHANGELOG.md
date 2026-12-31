@@ -9,9 +9,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ### Added
 
 - `DebugVisualizer::discardRecordedLayout(frameIndex)`: marks a frame slot's debug-view image as not yet transitioned, so a frame dropped by a failed `present()` does not leave a stale layout. It is a non-virtual, ABI-compatible addition.
-- CI builds Sabercat and runs the CPU tests and the GPU tests, on Mesa lavapipe, under AddressSanitizer on Linux (with UBSan) and on Windows (MSVC, which has no UBSan or LeakSanitizer). The C ABI test (`c_api_test`) is among them. The `SABERCAT_SANITIZE` CMake option turns the sanitizers on for a local build. It is off by default, and `cmake --install` refuses a sanitizer build, so one is never packaged. The tests that lavapipe cannot run are listed in `tests/sanitizer-excluded.txt`.
+- CI builds Sabercat and runs the CPU tests and the GPU tests, on Mesa lavapipe, under AddressSanitizer on Linux (with UBSan) and on Windows (MSVC, which has no UBSan or LeakSanitizer). The C ABI test (`c_api_test`) is among them. The `SABERCAT_SANITIZE` CMake option turns the sanitizers on for a local build. It is off by default, and `cmake --install` refuses a sanitizer build, so one is never packaged. Every test runs under the sanitizers: the cases that lavapipe cannot run skip themselves (see [docs/testing.md](docs/testing.md)), and `tests/sanitizer-excluded.txt` lists no test.
 - A Linux CPU job in CI, and a POSIX package script that writes a `.tar.gz` with a `manifest.json`. The SPIR-V manifest check takes a per-platform overlay for kernels whose bytes differ.
 - `Renderer::attachSurface()` refuses a graphics queue family that differs from the family of the queue Sabercat submits to, because presentation across families is not supported. It throws, and the renderer stays unattached.
+- Tests that need a feature a device lacks now skip that case and say so, instead of failing or being excluded: depth MAX resolve for MSAA, the shading-rate extension, and an allocation larger than the device limit. A test that skips some cases prints `[PASS] <name> (partial: N sub-case(s) skipped, ...)`. On CPU (software) devices such as lavapipe, the numeric bounds that only a hardware GPU meets are relaxed case by case, and the timing bounds are skipped, as they are in AddressSanitizer builds. The measurements still run and print. See [docs/testing.md](docs/testing.md).
 
 ### Changed
 
@@ -19,10 +20,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - **One queue on a Sabercat-created device.** It creates one queue, from the first family that has graphics and compute, and uses it for presentation and every other submission. `computeQueue()`, `graphicsQueue()` and `submitQueue()` return the same queue, and `DeviceFeatures::hasDedicatedComputeQueue` is false there. A GPU with no such family falls back to the first graphics family and the first compute family; headless work runs and presenting is refused.
 - **Borrowed contexts with two queues.** When a context lends separate graphics (present) and compute queues of one family, `present()` signals a semaphore and a small submit on the compute queue waits on it, so work submitted after `present()` runs after the present. With one queue no extra objects are created.
 - `present()` is asynchronous: its GPU work runs on `graphicsQueue()`, and every later submission to `computeQueue()` is ordered after it.
-- `Logger` is documented as thread-safe: log timestamps use `localtime_s` or `localtime_r`. Call `Logger::setLevel()` before other threads log.
+- `Logger` is thread-safe: log timestamps use `localtime_s` or `localtime_r`, and `Logger::setLevel()` may be called from any thread. The level is read and written atomically (relaxed), so a message logged during the change uses the old or the new level.
 - The apps close their file dialogs before teardown, so a dialog still open at exit no longer outlives the window it belongs to. The Browse button is hidden where native dialogs are not available (anywhere but Windows). The Viewer and Studio check GLFW start-up and report a named error instead of continuing.
 - Vulkan debug callbacks in the library and the apps no longer throw and tolerate a missing message. The known-harmless AMD switchable-graphics layer warning is no longer printed.
-- Reader and shader files open through UTF-8 paths on Windows (`.ply`, `.splat`, `.ksplat`, OBJ and shader files), so a non-ASCII folder name works. The installed shader folder is resolved the same way.
+- Reader and shader files open through UTF-8 paths on Windows (`.ply`, `.splat`, `.ksplat`, OBJ and shader files), so a non-ASCII folder name works. The installed shader folder is resolved the same way. The examples read `SABERCAT_SHADER_DIR` as UTF-8, and MSVC compiles Sabercat's own sources with `/utf-8`.
+- **Queue-scoped waits.** Sabercat waits on the queues it submits to (`graphicsQueue()` and `submitQueue()`) instead of calling `vkDeviceWaitIdle()`, in swapchain recreation, frame rebuilds, debug-view resizes and teardown. It does not wait for queues the host uses on other threads, so a host that shares a device must not submit to its own queues during a recreate. See [docs/library.md](docs/library.md).
+- **Present bridge.** On a borrowed context with two queues, the bridge submit that orders later compute work after `present()` carries no command buffer, so it needs no per-frame command objects.
 
 ### Fixed
 
@@ -31,6 +34,13 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - A failed `attachSurface()` leaves the renderer unattached, with the caller still owning the surface and `onSurfaceRelease` never called.
 - The first swapchain barrier now chains to the image-acquire wait, which synchronization validation had reported as a hazard.
 - A compute-only borrowed context (a compute queue and no graphics queue) now reports `hasDedicatedComputeQueue` as false. It was true before, because a missing graphics queue counted as different from the compute queue.
+- A `present()` that fails after acquiring a swapchain image but before its submit no longer leaves the acquire semaphore signaled and unconsumed: a wait-only batch consumes it before the frames are rebuilt.
+- The destructor of `Renderer` now releases everything `shutdown()` does, in the same order: it waits for Sabercat's queues, frees the passes, the frame objects and the swapchain, calls `onSurfaceRelease`, then shuts the device down. The swapchain, its image views and the frame objects belong to the renderer, so they are freed even when `initialize()` failed partway. Calling `shutdown()` and then destroying the renderer is safe.
+- A failed `setImageSize()`, surface resize or attach no longer leaves the forward image, the debug-view images and the renderer size disagreeing: nothing changes when the forward resize throws, and a failed debug-view resize is retried at the next debug use.
+- One-shot submits (`immediateSubmit()` and the forward and mesh passes' internal submits) no longer free a command buffer the GPU may still be reading when a fence wait fails. They wait for the queue to go idle first, and if that also fails they leak the command buffer and retire its pool.
+- The apps' Dear ImGui layer releases each setup step through a guard, so a failed `init` undoes only what had completed. Its `shutdown()` is safe to call twice, and it clears the UI render callback.
+- The C ABI error path no longer throws: the error-reporting function is `noexcept`, so a failure while reporting a failure cannot escape across the C boundary.
+- Comments and `docs/architecture.md` say that `immediateSubmit()` is synchronous one-shot work and no longer refer to load time.
 
 ## [1.2.0] - 2026-12-16
 
