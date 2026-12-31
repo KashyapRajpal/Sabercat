@@ -71,7 +71,9 @@ bool resolveValidation(bool validationFlag, bool noValidationFlag);
 SceneBounds unionBounds(const SceneBounds & a, const SceneBounds & b);
 
 // The MSAA count used until the user picks one: 4x unlit, 2x with lighting, limited by the device.
-uint32_t defaultMsaaSamples(bool lighting, uint32_t maxSamples);
+// Mesh rendering with more than one sample needs the depth MAX resolve (DeviceFeatures::depthResolveMax),
+// so a device without it gets 1.
+uint32_t defaultMsaaSamples(bool lighting, uint32_t maxSamples, bool depthResolveMax);
 
 // Whether the renderer can present a debug view for the next frame. With visible triangle meshes
 // some views do not exist (renderDebugView and present() throw for them), so the Viewer shows Final

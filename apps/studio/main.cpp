@@ -130,12 +130,14 @@ std::vector<std::string> utf8Arguments(int argc, char * argv[])
 }
 
 // Studio has no antialiasing control in 1.2.0: the mesh MSAA count is the Viewer's default
-// (app::defaultMsaaSamples: 4x unlit, 2x lit, capped by the device). It is re-read every frame,
+// (app::defaultMsaaSamples: 4x unlit, 2x lit, capped by the device, and 1x without depth MAX
+// resolve). It is re-read every frame,
 // so a change of the lighting state takes effect in the frame it happens.
 void applyDefaultMeshMsaa(Renderer & renderer)
 {
     const uint32_t wanted = defaultMsaaSamples(renderer.lightingEnabled(),
-                                               renderer.sabercatDevice().features().maxMsaaSamples);
+                                               renderer.sabercatDevice().features().maxMsaaSamples,
+                                               renderer.sabercatDevice().features().depthResolveMax);
     MeshRenderSettings settings = renderer.meshRenderSettings();
     if (settings.msaaSamples != wanted)
     {

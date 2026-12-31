@@ -178,8 +178,12 @@ SceneBounds unionBounds(const SceneBounds & a, const SceneBounds & b)
     return out;
 }
 
-uint32_t defaultMsaaSamples(bool lighting, uint32_t maxSamples)
+uint32_t defaultMsaaSamples(bool lighting, uint32_t maxSamples, bool depthResolveMax)
 {
+    if (!depthResolveMax)
+    {
+        return 1u;
+    }
     const uint32_t wanted = lighting ? 2u : 4u;
     uint32_t chosen = 1u;
     for (const uint32_t samples : {2u, 4u, 8u})

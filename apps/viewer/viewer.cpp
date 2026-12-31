@@ -1462,7 +1462,9 @@ int main(int argc, char * argv[])
                     ImGui::TextDisabled("Applies to all meshes");
                     // Settings. The edits go through applyMeshSettings, which validates them.
                     MeshRenderSettings meshEdit = renderer.meshRenderSettings();
-                    const uint32_t maxSamples = renderer.sabercatDevice().features().maxMsaaSamples;
+                    const DeviceFeatures & deviceFeatures = renderer.sabercatDevice().features();
+                    // Mesh MSAA above 1x needs the depth MAX resolve, so a device without it offers 1x only.
+                    const uint32_t maxSamples = deviceFeatures.depthResolveMax ? deviceFeatures.maxMsaaSamples : 1u;
                     bool meshChanged = false;
                     char msaaLabel[16];
                     std::snprintf(msaaLabel, sizeof(msaaLabel), "%ux", meshEdit.msaaSamples);
@@ -1679,7 +1681,8 @@ int main(int argc, char * argv[])
                 if (!msaaUserChosen)
                 {
                     MeshRenderSettings current = renderer.meshRenderSettings();
-                    const uint32_t wanted = defaultMsaaSamples(lit, renderer.sabercatDevice().features().maxMsaaSamples);
+                    const uint32_t wanted = defaultMsaaSamples(lit, renderer.sabercatDevice().features().maxMsaaSamples,
+                                                               renderer.sabercatDevice().features().depthResolveMax);
                     if (current.msaaSamples != wanted)
                     {
                         current.msaaSamples = wanted;

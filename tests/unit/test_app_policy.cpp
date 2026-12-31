@@ -6,6 +6,7 @@
 #include "unit_test.h"
 
 #include "app_policy.h"
+#include "app_util.h"
 #include "asset_scan.h"
 
 #include <algorithm>
@@ -110,6 +111,20 @@ void testSceneScan(Context & ctx)
     fs::remove_all(root, ec);
 }
 
+// The default MSAA count: 1x without the depth MAX resolve, else 4x unlit and 2x lit, capped by the device.
+void testDefaultMsaaSamples(Context & ctx)
+{
+    UNIT_CHECK(ctx, app::defaultMsaaSamples(false, 8, false) == 1u);
+    UNIT_CHECK(ctx, app::defaultMsaaSamples(true, 8, false) == 1u);
+    UNIT_CHECK(ctx, app::defaultMsaaSamples(false, 4, false) == 1u);
+    UNIT_CHECK(ctx, app::defaultMsaaSamples(false, 8, true) == 4u);
+    UNIT_CHECK(ctx, app::defaultMsaaSamples(true, 8, true) == 2u);
+    UNIT_CHECK(ctx, app::defaultMsaaSamples(false, 2, true) == 2u);
+    UNIT_CHECK(ctx, app::defaultMsaaSamples(false, 1, true) == 1u);
+    UNIT_CHECK(ctx, app::defaultMsaaSamples(true, 1, true) == 1u);
+    UNIT_CHECK(ctx, app::defaultMsaaSamples(true, 0, true) == 1u);
+}
+
 // The viewer's scene list: most recent first, no duplicates.
 void testScenePathList(Context & ctx)
 {
@@ -146,6 +161,7 @@ void testAppPolicy(Context & ctx)
     testShaderDirOrder(ctx);
     testSceneScan(ctx);
     testScenePathList(ctx);
+    testDefaultMsaaSamples(ctx);
 }
 
 } // namespace sabercat::unit
