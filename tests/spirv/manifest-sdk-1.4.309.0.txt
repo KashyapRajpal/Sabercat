@@ -5,7 +5,7 @@
 # kernel. Regenerate only after an intentional kernel change, with
 # -DRECORD=1 and the same -D arguments as the spirv_manifest_test ctest entry.
 3091fada116a243c26526bac1369202c8ebdd43ba1be1deadf62b8c64799d21f  backward_project.comp.spv
-# backward_rasterize changed in 1.2.1 (behind-composite rewrite), gradients bit-identical to 1.2.0 on the gated devices.
+# backward_rasterize changed in 1.3.0 (behind-composite rewrite), gradients bit-identical to 1.2.0 on the gated devices.
 e286d8096da3b735af23fe0aa5fceab88669a3a7c730eae5bb1cafd5b29e2cda  backward_rasterize.comp.spv
 9a7ae54997d8db51e41f15e662fe7f90c2cca2579bba692651ed56636aa4fe77  bake_visibility.comp.spv
 d4f1faea9c1056bea9404c8b5a20ef143a1c0d4428bb51e2b4750338960869b1  compare_composite.comp.spv  optional

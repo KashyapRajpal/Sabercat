@@ -116,7 +116,9 @@ constexpr ExpectedHash kExpected[] = {
     {"depth_dcf", 0x2146034d42ad7f4bULL},
     {"sort_stable", 0xf8d5e32f036dde06ULL},
     {"sort_tileray", 0x6ee60d9bf70a1ea8ULL},
-    // sort_window16 and sort_hybrid8 re-recorded 2026-12 (output changed before Stage C; identical in Release, Debug, ASan).
+    // sort_window16 and sort_hybrid8 re-recorded for 1.3.0: with the Vulkan 1.4 instance the driver
+    // fuses the color accumulation in tile_rasterize_window into an FMA (allowed, the SPIR-V has no
+    // NoContraction). At most 3-4 ULP per channel, alpha bit-identical; the same in Release, Debug and ASan.
     {"sort_window16", 0x48296e5a0432d3acULL},
     {"sort_hybrid8", 0x3762cdbaafccbdd3ULL},
     {"sort_stochastic4", 0x7fe1a95c437e79e3ULL},

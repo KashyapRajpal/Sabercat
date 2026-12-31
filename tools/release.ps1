@@ -724,7 +724,7 @@ if ($Publish -or $PushTag)
     # --quiet throughout: git reports progress on stderr, which Windows
     # PowerShell turns into errors when the caller redirects output.
     Invoke-Git @('fetch', '--quiet', '--tags', $Remote) | Out-Null
-    if (RefExists "refs/tags/$ReleaseTag") { Fail "tag $ReleaseTag already exists -- bump project(Sabercat VERSION ...) in CMakeLists.txt in its own commit (a patch bump keeps consumers' version requests valid; a minor bump needs them raised)" }
+    if (RefExists "refs/tags/$ReleaseTag") { Fail "tag $ReleaseTag already exists -- bump project(Sabercat VERSION ...) in CMakeLists.txt in its own commit (a minor or patch bump keeps find_package(Sabercat 1.0) valid; only a major bump needs consumers to raise their request)" }
     foreach ($ref in @('refs/heads/stable', "refs/remotes/$Remote/stable"))
     {
         if (RefExists $ref)

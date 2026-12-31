@@ -3,5 +3,5 @@
 
 # UndefinedBehaviorSanitizer suppressions for the Linux sanitizer CI job (linux-sanitize).
 # Starts empty. Entries take the form <check>:<function or file pattern>, and each one
-# carries a short plain reason and either "to be fixed before 1.2.1" or "tracked in ROADMAP for 1.3".
+# carries a short plain reason and either "to be fixed before 1.3.0" or "tracked in ROADMAP for 1.4".
 # Used through UBSAN_OPTIONS=suppressions=<this file>.

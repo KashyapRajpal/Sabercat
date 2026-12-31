@@ -3,7 +3,7 @@
 
 # Tests that the sanitizer CI jobs (linux-sanitize, windows-asan) do not run. One CTest
 # test name per line, optionally followed by "# reason". A reason is a short plain
-# cause, then "to be fixed before 1.2.1". Blank lines and lines that start with # are
+# cause, then "to be fixed before 1.3.0". Blank lines and lines that start with # are
 # ignored. The workflow joins the names into one ctest -E regex. Applies to the
 # sanitizer jobs only: the normal local and release runs still run every test.
 
