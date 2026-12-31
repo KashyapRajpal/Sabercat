@@ -8,7 +8,10 @@ name: build
 # hosted GitHub runners have no GPU, and the examples/*_test programs (registered with
 # CTest in tests/integration) need a Vulkan 1.4 device. The linux-sanitize and
 # windows-asan jobs run them on Mesa lavapipe (software Vulkan 1.4) under the
-# sanitizers. Run them locally on a GPU with:
+# sanitizers. Those jobs run every GPU test, including the apps' self-tests and the Viewer
+# smoke tests; only names in tests/sanitizer-excluded.txt and tests/lavapipe-excluded.txt are
+# excluded. compare_selftest exists on Windows only (Compare is Windows-only).
+# Run them locally on a GPU with:
 #   ctest --test-dir build -C Release -L gpu --output-on-failure
 
 on:
@@ -143,7 +146,8 @@ jobs:
           retention-days: 14
 
   # AddressSanitizer + UndefinedBehaviorSanitizer on Linux. Runs the CPU tests and,
-  # on Mesa lavapipe (software Vulkan 1.4), the GPU tests. Sanitizer builds are for CI
+  # on Mesa lavapipe (software Vulkan 1.4), every GPU test, including the apps' self-tests and
+  # the Viewer smoke tests (compare_selftest exists on Windows only). Sanitizer builds are for CI
   # only and are never packaged. Suppressions and exclusions live in tools/sanitizers/
   # and tests/sanitizer-excluded.txt (and tests/lavapipe-excluded.txt, when present).
   linux-sanitize:
@@ -199,8 +203,9 @@ jobs:
         run: ctest --test-dir build -L cpu --output-on-failure 2>&1 | tee ctest-cpu.log
 
       # The GPU tests run on lavapipe under Xvfb. The Wayland variables are blanked so the
-      # windowed tests open their window on the X11 display that Xvfb provides. studio_selftest, compare_selftest and
-      # scene_suite_test are excluded; the rest come from the exclusion files.
+      # windowed tests open their window on the X11 display that Xvfb provides. Every test runs,
+      # the apps' self-tests and the Viewer smoke tests included; only names listed in
+      # tests/sanitizer-excluded.txt and tests/lavapipe-excluded.txt (none today) are excluded.
       - name: GPU tests
         env:
           WAYLAND_DISPLAY: ''
@@ -208,9 +213,13 @@ jobs:
         run: |
           excl=$(cat tests/sanitizer-excluded.txt tests/lavapipe-excluded.txt 2>/dev/null \
             | sed 's/#.*//; s/[[:space:]]//g' | grep . | paste -sd'|' || true)
-          regex="^(studio_selftest|compare_selftest|scene_suite_test${excl:+|$excl})\$"
-          echo "excluded: $regex"
-          xvfb-run -a ctest --test-dir build -L gpu -E "$regex" --output-on-failure 2>&1 | tee ctest-gpu.log
+          if [ -n "$excl" ]; then
+            echo "excluded: ^($excl)\$"
+            xvfb-run -a ctest --test-dir build -L gpu -E "^($excl)\$" --output-on-failure 2>&1 | tee ctest-gpu.log
+          else
+            echo "excluded: nothing"
+            xvfb-run -a ctest --test-dir build -L gpu --output-on-failure 2>&1 | tee ctest-gpu.log
+          fi
 
       - name: Upload logs on failure
         if: failure()
@@ -227,7 +236,8 @@ jobs:
           retention-days: 14
 
   # MSVC AddressSanitizer on Windows. MSVC ASan has no UBSan and no LeakSanitizer.
-  # The GPU tests run on the MSVC build of Mesa lavapipe, pinned by release and SHA-256.
+  # Every GPU test runs on the MSVC build of Mesa lavapipe, pinned by release and SHA-256,
+  # including the apps' self-tests and the Viewer smoke tests.
   windows-asan:
     runs-on: windows-2022
     # The ASan build on a 2-core runner is slow (the GPU tests alone take over an hour), so the
@@ -308,10 +318,14 @@ jobs:
         run: |
           $names = Get-Content tests/sanitizer-excluded.txt, tests/lavapipe-excluded.txt -ErrorAction SilentlyContinue |
             ForEach-Object { ($_ -replace '#.*', '').Trim() } | Where-Object { $_ }
-          $all = @('studio_selftest', 'compare_selftest', 'scene_suite_test') + @($names)
-          $regex = '^(' + ($all -join '|') + ')$'
-          Write-Host "excluded: $regex"
-          ctest --test-dir build -C RelWithDebInfo -L gpu -I "$($env:SHARD),,2" -E $regex --output-on-failure
+          if ($names) {
+            $regex = '^(' + (@($names) -join '|') + ')$'
+            Write-Host "excluded: $regex"
+            ctest --test-dir build -C RelWithDebInfo -L gpu -I "$($env:SHARD),,2" -E $regex --output-on-failure
+          } else {
+            Write-Host 'excluded: nothing'
+            ctest --test-dir build -C RelWithDebInfo -L gpu -I "$($env:SHARD),,2" --output-on-failure
+          }
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Upload logs on failure
