@@ -4,7 +4,7 @@ All notable changes to Sabercat are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [1.3.0] - 2026-12-30
 
 ### Added
 
@@ -41,6 +41,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - The apps' Dear ImGui layer releases each setup step through a guard, so a failed `init` undoes only what had completed. Its `shutdown()` is safe to call twice, and it clears the UI render callback.
 - The C ABI error path no longer throws: the error-reporting function is `noexcept`, so a failure while reporting a failure cannot escape across the C boundary.
 - Comments and `docs/architecture.md` say that `immediateSubmit()` is synchronous one-shot work and no longer refer to load time.
+
+### Numerics
+
+- `forward_regression_test` hashes for `sort_window16` and `sort_hybrid8` were re-recorded. The output of those two sort modes changed before the threading work; the new values are identical in Release, Debug and AddressSanitizer builds. All other hashes are unchanged.
 
 ## [1.2.0] - 2026-12-16
 
@@ -213,6 +217,7 @@ First public release.
 
 Numerical behavior is covered by `forward_regression_test`, which stores hashes of the forward output. Any change that alters a stored hash gets an entry under Numerics in the release that makes it.
 
+[1.3.0]: https://github.com/KashyapRajpal/Sabercat/compare/v1.2.0...v1.3.0
 [1.2.0]: https://github.com/KashyapRajpal/Sabercat/compare/v1.1.1...v1.2.0
 [1.1.1]: https://github.com/KashyapRajpal/Sabercat/compare/v1.1.0...v1.1.1
 [1.1.0]: https://github.com/KashyapRajpal/Sabercat/compare/v1.0.1...v1.1.0
