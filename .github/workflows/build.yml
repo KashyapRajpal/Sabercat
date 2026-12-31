@@ -230,7 +230,14 @@ jobs:
   # The GPU tests run on the MSVC build of Mesa lavapipe, pinned by release and SHA-256.
   windows-asan:
     runs-on: windows-2022
-    timeout-minutes: 60
+    # The ASan build on a 2-core runner is slow (the GPU tests alone take over an hour), so the
+    # tests run in two shards. ctest -I 1,,2 runs every second test starting at the first, -I 2,,2
+    # the others. The CPU tests run in shard 1 only.
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2]
     env:
       MESA_VERSION: 26.3.3
       MESA_SHA256: 13e1eac06eae95235d9fc539479e76249aae620073db2a9f3724c25a4d92f48c
@@ -291,9 +298,12 @@ jobs:
         run: cmake --build build --config RelWithDebInfo --parallel
 
       - name: Unit tests
+        if: matrix.shard == 1
         run: ctest --test-dir build -C RelWithDebInfo -L cpu --output-on-failure
 
       - name: GPU tests
+        env:
+          SHARD: ${{ matrix.shard }}
         shell: pwsh
         run: |
           $names = Get-Content tests/sanitizer-excluded.txt, tests/lavapipe-excluded.txt -ErrorAction SilentlyContinue |
@@ -301,14 +311,14 @@ jobs:
           $all = @('studio_selftest', 'compare_selftest', 'scene_suite_test') + @($names)
           $regex = '^(' + ($all -join '|') + ')$'
           Write-Host "excluded: $regex"
-          ctest --test-dir build -C RelWithDebInfo -L gpu -E $regex --output-on-failure
+          ctest --test-dir build -C RelWithDebInfo -L gpu -I "$($env:SHARD),,2" -E $regex --output-on-failure
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Upload logs on failure
         if: failure()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: windows-asan-logs
+          name: windows-asan-logs-${{ matrix.shard }}
           path: |
             vulkaninfo-summary.txt
             build/Testing/Temporary/LastTest.log
