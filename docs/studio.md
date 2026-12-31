@@ -597,7 +597,7 @@ mixed glTF is added as two layers in one undo step, and the check covers that.
 It prints `studio selftest OK` and exits with 0 on success. On failure it
 prints the reason and exits with 1. Its files are written to `outDir`.
 
-The self-test needs a GPU with Vulkan 1.3.
+The self-test needs a GPU with Vulkan 1.4.
 
 ## Known limitations
 

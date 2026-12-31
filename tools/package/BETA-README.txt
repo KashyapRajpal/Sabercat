@@ -17,7 +17,7 @@ many soft, semi-transparent points). The package has three apps:
 REQUIREMENTS
 ------------
   - Windows 10 or Windows 11, 64-bit
-  - A GPU with a driver that supports Vulkan 1.3. If the app does not start,
+  - A GPU with a driver that supports Vulkan 1.4. If the app does not start,
     update the graphics driver first (NVIDIA, AMD or Intel download page).
   - Nothing to install. No SDK, no runtime download: the Visual C++ runtime is
     included in this folder.

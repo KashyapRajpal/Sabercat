@@ -12,7 +12,7 @@ Related documents:
 - [library.md](library.md), [c-api.md](c-api.md): the public APIs.
 - [formats.md](formats.md): file formats and their conventions.
 
-Platform: Windows 10/11 x64, Vulkan 1.3, Visual Studio 2022.
+Platform: Windows 10/11 x64, Vulkan 1.4, Visual Studio 2022.
 
 ---
 
@@ -105,7 +105,7 @@ have. Each capability has a `Need` value: `None`, `IfSupported` or `Required`.
 
 Always checked:
 
-- Vulkan 1.3 or later.
+- Vulkan 1.4 or later.
 - At least 256 compute invocations per workgroup. Vulkan guarantees only 128,
   and `tile_rasterize` needs 256.
 
@@ -1727,5 +1727,5 @@ upsample, and then time it and score it with FLIP against the full-rate render o
 1080p. It is a new splat kernel, so it needs a full per-tile walk (projection, sorted list walk
 and compositing) that mirrors `tile_rasterize.slang`, plus host dispatch and a comparison run. The work
 was not started in 1.2, so no number is recorded here.
-The hardware-rasterized splat evaluation is moved to 1.3 or later, and this prototype is the
+The hardware-rasterized splat evaluation is moved to 1.4 or later, and this prototype is the
 follow-up if the per-tile rate is wanted. Nothing ships in the library API.

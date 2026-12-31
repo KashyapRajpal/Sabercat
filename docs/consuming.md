@@ -27,8 +27,8 @@ package is the recommended route. It needs no Sabercat build on your side.
 | Windows 10 or 11, x64 | The package and the tested platform |
 | Visual Studio 2022 (MSVC v143), x64 | Building your application. The package is built with the same toolset. |
 | CMake 3.22 or later | `find_package(Sabercat ...)` |
-| Vulkan SDK 1.3 or later | Your configure step. The package's config runs `find_dependency(Vulkan)`. |
-| A GPU and driver with Vulkan 1.3 | Running your application |
+| Vulkan SDK 1.4.303 or later | Your configure step. The package's config runs `find_dependency(Vulkan)`. |
+| A GPU and driver with Vulkan 1.4 | Running your application |
 
 The Vulkan SDK is needed at configure time, because `SabercatConfig.cmake` looks
 up Vulkan. The package's own shaders are compiled SPIR-V, so `slangc` is not
@@ -210,4 +210,4 @@ powershell -ExecutionPolicy Bypass -File <prefix>\selftest\selftest.ps1
 ```
 
 The run fails on a non-zero exit code or on any `[validation]` line. It needs a
-GPU with Vulkan 1.3.
+GPU with Vulkan 1.4.
