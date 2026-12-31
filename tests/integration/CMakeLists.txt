@@ -63,13 +63,19 @@ set(_sabercat_integration_tests
 # given a timeout, so a hang fails instead of stalling the run. The timeout is
 # 900 s because the Debug builds (-O0, validation layer) are several times slower
 # than Release on the large synthetic scenes.
+# A sanitizer build on a software device (the CI sanitizer jobs, on two cores) runs the large
+# synthetic scenes several times slower, so the limit is three times as long there.
+set(_sabercat_timeout 900)
+if(SABERCAT_SANITIZE)
+    set(_sabercat_timeout 2700)
+endif()
 foreach(_sabercat_t IN LISTS _sabercat_integration_tests)
     if(TARGET sabercat_${_sabercat_t})
         # Run from the source root so the relative asset paths resolve.
         add_test(NAME ${_sabercat_t}
             COMMAND $<TARGET_FILE:sabercat_${_sabercat_t}>
             WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
-        set_tests_properties(${_sabercat_t} PROPERTIES LABELS gpu TIMEOUT 900
+        set_tests_properties(${_sabercat_t} PROPERTIES LABELS gpu TIMEOUT ${_sabercat_timeout}
             FAIL_REGULAR_EXPRESSION "\\[validation\\]")
     elseif(SABERCAT_BUILD_EXAMPLES AND SABERCAT_HAVE_GLFW)
         message(FATAL_ERROR "tests/integration: ${_sabercat_t} is listed, but sabercat_${_sabercat_t} is not a target")
