@@ -198,7 +198,12 @@ section of [docs/studio-design.md](docs/studio-design.md).
     compute, because borrowed contexts would need a new feature declaration.
     Compare video decode and prefetch belong to the Compare app. A UI and
     render thread split is not planned.
-- **Linux.** Not planned for 1.x; possible later (Vulkan keeps the door open). Only Windows is built, tested and packaged today.
+- **Shader compile in a non-ASCII build folder.** `slangc` cannot write its output into a
+  folder whose path is not ASCII, so a build tree in such a folder fails while compiling shaders
+  (MSVC's `/utf-8` fixes the compiler targets, not `slangc`). Build in an ASCII folder for now. A
+  fix needs a `slangc` change or a build step that writes to an ASCII temporary folder. See the
+  Troubleshooting table in [docs/building.md](docs/building.md).
+- **Linux.** CI builds Sabercat on Linux (GCC 12 and Clang) and runs the CPU tests, the sanitizer job runs the GPU tests on Mesa lavapipe, and a POSIX script packages a `.tar.gz`. Linux is not a supported release target yet: it is untested on real GPUs, and the native file dialogs and Browse button are Windows-only.
 
 ## Formats
 
