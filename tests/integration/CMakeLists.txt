@@ -125,7 +125,7 @@ if(TARGET sabercat_studio)
     add_test(NAME studio_selftest
         COMMAND $<TARGET_FILE:sabercat_studio> --selftest
                 ${CMAKE_BINARY_DIR}/tests/studio_selftest-$<CONFIG>)
-    set_tests_properties(studio_selftest PROPERTIES LABELS gpu TIMEOUT 900
+    set_tests_properties(studio_selftest PROPERTIES LABELS "gpu;apps" TIMEOUT 900
         FAIL_REGULAR_EXPRESSION "\\[validation\\]")
 endif()
 
@@ -136,6 +136,29 @@ if(TARGET sabercat_compare)
     add_test(NAME compare_selftest
         COMMAND $<TARGET_FILE:sabercat_compare> --selftest
                 ${CMAKE_BINARY_DIR}/tests/compare_selftest-$<CONFIG>)
-    set_tests_properties(compare_selftest PROPERTIES LABELS gpu TIMEOUT 900
+    set_tests_properties(compare_selftest PROPERTIES LABELS "gpu;apps" TIMEOUT 900
+        FAIL_REGULAR_EXPRESSION "\\[validation\\]")
+endif()
+
+# The Viewer's own diagnostic mode as a smoke test: open a file, render for at least 3 seconds and 3 frames
+# with validation on. Exit code 1 (and a failing test) for a start-up load error, no presented frame, or
+# any frame exception. --no-log keeps the session log out of CI machines.
+if(TARGET sabercat_viewer)
+    # A unit quad as an OBJ, written at configure time, for the mesh path of the Viewer smoke test.
+    file(WRITE ${CMAKE_BINARY_DIR}/tests/viewer_smoke/quad.obj
+        "v -0.5 -0.5 0\nv 0.5 -0.5 0\nv 0.5 0.5 0\nv -0.5 0.5 0\nf 1 2 3\nf 1 3 4\n")
+
+    add_test(NAME viewer_smoke
+        COMMAND $<TARGET_FILE:sabercat_viewer> --validation --no-log --diagnostic-seconds 3
+                ${PROJECT_SOURCE_DIR}/examples/ksplat_reader_test/fixtures/splat_transform_minimal.splat
+        WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
+    set_tests_properties(viewer_smoke PROPERTIES LABELS "gpu;apps" TIMEOUT 300
+        FAIL_REGULAR_EXPRESSION "\\[validation\\]")
+
+    add_test(NAME viewer_smoke_mesh
+        COMMAND $<TARGET_FILE:sabercat_viewer> --validation --no-log --diagnostic-seconds 3
+                ${CMAKE_BINARY_DIR}/tests/viewer_smoke/quad.obj
+        WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
+    set_tests_properties(viewer_smoke_mesh PROPERTIES LABELS "gpu;apps" TIMEOUT 300
         FAIL_REGULAR_EXPRESSION "\\[validation\\]")
 endif()

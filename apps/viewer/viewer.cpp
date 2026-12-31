@@ -739,10 +739,20 @@ int main(int argc, char * argv[])
             }
         } dialogDrain{openDialog};
 
+        // Diagnostic-mode state, shared by the start-up load, the frame loop and the exit
+        // check after it. See the loop exit below.
+        uint32_t diagnosticFrames = 0;
+        bool diagnosticFailed = false;
+
         // Startup: the scene named on the command line, or the first asset. loadPath frames it.
         if (!currentScenePath.empty())
         {
             loadPath(currentScenePath);
+            if (diagnosticSeconds > 0.0 && !loadErrorMessage.empty())
+            {
+                diagnosticFailed = true;
+                Logger::error("Viewer diagnostic: the start-up scene did not load");
+            }
         }
 
         // Dynamic LOD, off by default -- see LODParams' comment
@@ -799,7 +809,13 @@ int main(int argc, char * argv[])
             glfwPollEvents();
 
             double now = glfwGetTime();
-            if (diagnosticSeconds > 0.0 && now - diagnosticStart >= diagnosticSeconds)
+            // On a slow software device the first frame can take seconds, so the elapsed
+            // time alone is not enough: the run also needs three presented frames. The
+            // hard cap ends a minimized or stuck window that never presents.
+            if (diagnosticSeconds > 0.0
+                && (diagnosticFailed
+                    || (now - diagnosticStart >= diagnosticSeconds && diagnosticFrames >= 3)
+                    || now - diagnosticStart >= diagnosticSeconds + 120.0))
             {
                 break;
             }
@@ -1710,6 +1726,7 @@ int main(int argc, char * argv[])
             if (diagnosticSeconds > 0.0)
             {
                 ++sampleFrames;
+                ++diagnosticFrames;
                 forwardSeconds += presentStart - forwardStart;
                 presentSeconds += workEnd - presentStart;
                 maxWorkSeconds = std::max(maxWorkSeconds, workEnd - now);
@@ -1736,6 +1753,17 @@ int main(int argc, char * argv[])
                 std::this_thread::sleep_until(
                     frameStart + std::chrono::duration<double>(1.0 / maxFps));
             }
+        }
+
+        if (diagnosticSeconds > 0.0 && (diagnosticFailed || diagnosticFrames < 3))
+        {
+            Logger::error("Viewer diagnostic FAILED: " + std::to_string(diagnosticFrames)
+                          + " frames presented");
+            result = 1;
+        }
+        else if (diagnosticSeconds > 0.0)
+        {
+            Logger::info("Viewer diagnostic passed: " + std::to_string(diagnosticFrames) + " frames");
         }
     }
     catch (const std::exception & e)
