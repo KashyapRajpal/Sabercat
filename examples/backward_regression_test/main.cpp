@@ -40,7 +40,9 @@
 // toolchain. Host math is exact, or uses the exp and log that the copied sources already use.
 //
 // Stored hashes are checked only on the reference device (kReference). Elsewhere the determinism
-// check still runs and the hash comparison is reported as [SKIP].
+// check still runs and the hash comparison is reported as [SKIP]. On a software device in an
+// AddressSanitizer build only the rows in kSanitizerSubset run (each with its full two-run comparison),
+// because all 50 exceed the CI timeout there.
 //
 // Usage:
 //   sabercat_backward_regression_test                  run every row twice; check kExpected
@@ -234,6 +236,7 @@ struct DeviceIdentity
     uint32_t vendorID = 0;
     uint32_t deviceID = 0;
     uint32_t driverVersion = 0;
+    bool software = false;  // a CPU (software) Vulkan device, such as lavapipe
     std::string name;
 };
 
@@ -245,6 +248,7 @@ DeviceIdentity identify(const Device & device)
     id.vendorID = properties.vendorID;
     id.deviceID = properties.deviceID;
     id.driverVersion = properties.driverVersion;
+    id.software = properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU;
     id.name = properties.deviceName;
     return id;
 }
@@ -253,6 +257,51 @@ bool matchesReference(const DeviceIdentity & id)
 {
     return id.vendorID == kReference.vendorID && id.deviceID == kReference.deviceID
            && id.driverVersion == kReference.driverVersion;
+}
+
+// True in an AddressSanitizer build, where the rows run an order of magnitude slower.
+#if defined(__SANITIZE_ADDRESS__)
+constexpr bool kAddressSanitizerBuild = true;
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer)
+constexpr bool kAddressSanitizerBuild = true;
+#else
+constexpr bool kAddressSanitizerBuild = false;
+#endif
+#else
+constexpr bool kAddressSanitizerBuild = false;
+#endif
+
+// The rows a software device runs in a sanitizer build (the full 50 take longer than the CI timeout
+// there). One row per fixture, so every fixture shape, both antialiasing settings, SH degrees 1 and 3,
+// odd and large sizes, the 5000-Gaussian rotated camera, the alpha cap, the stacks and the dense tile
+// (more than 1024 contributors) are covered, and the modes rotate so every depth layout (none, 1, 2, 4)
+// and the depth-only mode (no color gradient) each run at least twice. Each row keeps its full
+// two-run comparison. A GPU or a non-sanitizer build runs all rows.
+constexpr const char * kSanitizerSubset[] = {
+    "f1_off_sh3.color",
+    "f1_aa_sh1.depth1",
+    "f2_aa_sh3.depth2",
+    "f3_scatter97x61_off_sh3.depth4",
+    "f3_scatter256_off_sh3.depthonly",
+    "f3_random5000_off_sh3.depth1",
+    "f3_random5000_aa_sh3.depth2",
+    "f4a_cap_aa_sh3.depth4",
+    "f4b_stack_off_sh3.depthonly",
+    "f5_tile_off_sh3.color",
+};
+constexpr size_t kSanitizerSubsetCount = sizeof(kSanitizerSubset) / sizeof(kSanitizerSubset[0]);
+
+bool inSanitizerSubset(const std::string & row)
+{
+    for (const char * name : kSanitizerSubset)
+    {
+        if (row == name)
+        {
+            return true;
+        }
+    }
+    return false;
 }
 
 // ---- Fixture generators ----
@@ -1786,6 +1835,19 @@ int main(int argc, char ** argv)
         }
 
         const std::vector<Fixture> fixtures = buildFixtures();
+        const bool subset = action == Action::Check && kAddressSanitizerBuild && id.software;
+        size_t subsetRan = 0;
+        if (subset)
+        {
+            std::string names;
+            for (const char * name : kSanitizerSubset)
+            {
+                names += names.empty() ? "" : ", ";
+                names += name;
+            }
+            std::printf("[NOTE] software device in a sanitizer build: running %zu of %zu rows (subset: %s)\n",
+                        kSanitizerSubsetCount, kExpectedCount, names.c_str());
+        }
         Report report;
         checkForwardReuse(device, findFixture(fixtures, "f1_off_sh3"), report);
         checkStackStructure(device, findFixture(fixtures, "f4b_stack_off_sh3"), report);
@@ -1812,6 +1874,14 @@ int main(int argc, char ** argv)
             for (const Mode & mode : kModes)
             {
                 const std::string row = std::string(fixture.tag) + "." + mode.name;
+                if (subset)
+                {
+                    if (!inSanitizerSubset(row))
+                    {
+                        continue;
+                    }
+                    ++subsetRan;
+                }
 
                 if (action == Action::Dump)
                 {
@@ -1908,7 +1978,12 @@ int main(int argc, char ** argv)
             std::fclose(indexFile);
         }
 
-        if (action == Action::Check && onReference)
+        if (subset && subsetRan != kSanitizerSubsetCount)
+        {
+            report.fail("the sanitizer subset names a row this test does not have (ran " + std::to_string(subsetRan)
+                        + " of " + std::to_string(kSanitizerSubsetCount) + ")");
+        }
+        if (action == Action::Check && onReference && !subset)
         {
             for (size_t i = 0; i < kExpectedCount; ++i)
             {
@@ -1938,6 +2013,12 @@ int main(int argc, char ** argv)
         else if (onReference)
         {
             std::printf("\nbackward_regression_test: PASSED\n");
+        }
+        else if (subset)
+        {
+            std::printf("\nbackward_regression_test: PASSED (subset: %zu of %zu rows, determinism only; hashes not "
+                        "compared on this device)\n",
+                        kSanitizerSubsetCount, kExpectedCount);
         }
         else
         {
